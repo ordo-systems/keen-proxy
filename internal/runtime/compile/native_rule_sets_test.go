@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -22,30 +21,25 @@ import (
 	"github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeRuleSetsAbsentFromLegacyRouting(t *testing.T) {
 	cfg, err := model.Parse([]byte(testYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.Groups = append(cfg.Groups, model.Group{Name: "Disabled", Target: model.TargetDirect, Disabled: true})
 	in := Input{Config: cfg, RuleSetDir: "/synthetic/rules"}
 	legacy, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.NativeRuleSets = []model.NativeRuleSet{
 		{ID: "unused", Name: "Unused", Digest: fmt.Sprintf("%064x", 1)},
 		{ID: "disabled", Name: "Disabled", Digest: fmt.Sprintf("%064x", 2)},
 	}
 	cfg.Groups[len(cfg.Groups)-1].NativeRuleSets = []string{"disabled"}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := Compile(in); err != nil || !reflect.DeepEqual(got, legacy) {
-		t.Fatalf("inactive native sources changed the legacy compiler output: %v", err)
-	}
+	require.NoError(t, cfg.Validate())
+	got, err := Compile(in)
+	require.NoError(t, err, "inactive native sources changed the legacy compiler output")
+	require.Equal(t, legacy, got, "inactive native sources changed the legacy compiler output")
 }
 
 func TestNativeRuleSetPrioritiesAndScope(t *testing.T) {
@@ -73,9 +67,7 @@ clients:
   - {mac: "02:00:00:00:00:04", ip: 192.0.2.14, mode: full, target: full}
   - {mac: "02:00:00:00:00:05", ip: 192.0.2.15, mode: "off"}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	item := func(opts option.DefaultHeadlessRule) option.HeadlessRule {
 		return option.HeadlessRule{Type: C.RuleTypeDefault, DefaultOptions: opts}
@@ -99,12 +91,9 @@ clients:
 	cfg.NativeRuleSets = []model.NativeRuleSet{shared, alias, extra}
 	cfg.Groups[2].NativeRuleSets = []string{shared.ID}
 	cfg.Groups[4].NativeRuleSets = []string{shared.ID, alias.ID, extra.ID}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if MatchesDomain(cfg, "ai.google.dev") || !reflect.DeepEqual(DNSRuleSets(cfg, cached), dnsFallback) {
-		t.Fatal("native routing changed the DNS matcher or DNS-to-IP fallback")
-	}
+	require.NoError(t, cfg.Validate())
+	require.False(t, MatchesDomain(cfg, "ai.google.dev"), "native routing changed the DNS matcher")
+	require.Equal(t, dnsFallback, DNSRuleSets(cfg, cached), "native routing changed the DNS-to-IP fallback")
 
 	out, err := Compile(Input{
 		Config:           cfg,
@@ -119,40 +108,31 @@ clients:
 			"02:00:00:00:00:02": {IP: netip.MustParseAddr("192.0.2.12")},
 		}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	maps.Copy(out.RuleSets, dnsFallback)
 	out.RuleSets["geoip-ru.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")})
 	for name, raw := range out.RuleSets {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	ctx := engine.Context(t.Context())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	paths := map[string]int{}
 	for _, set := range opts.Route.RuleSet {
 		if set.Type == C.RuleSetTypeLocal && set.Format == C.RuleSetFormatBinary {
 			paths[set.LocalOptions.Path]++
 		}
 	}
-	if len(paths) != 2 || paths[model.NativeRuleSetPath(dir, shared.Digest)] != 1 || paths[model.NativeRuleSetPath(dir, extra.Digest)] != 1 {
-		t.Fatalf("expected one local binary declaration per used digest, got %v", paths)
-	}
+	require.Equal(t, map[string]int{
+		model.NativeRuleSetPath(dir, shared.Digest): 1,
+		model.NativeRuleSetPath(dir, extra.Digest):  1,
+	}, paths, "expected one local binary declaration per used digest")
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = instance.Close() })
 	rules := instance.Router().Rules()
 	for _, r := range rules {
-		if err := r.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, r.Start())
 	}
 
 	const ordinary, otherDest = "192.0.2.20", "203.0.113.20"
@@ -201,9 +181,7 @@ clients:
 				}
 				break
 			}
-			if got != tc.outbound {
-				t.Fatalf("route = %q, want %q", got, tc.outbound)
-			}
+			require.Equal(t, tc.outbound, got, "route")
 		})
 	}
 }
@@ -211,16 +189,10 @@ clients:
 func writeNativeRuleSet(t *testing.T, dir, id string, rules ...option.HeadlessRule) model.NativeRuleSet {
 	t.Helper()
 	var data bytes.Buffer
-	if err := srs.Write(&data, option.PlainRuleSet{Rules: rules}, C.RuleSetVersion3); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, srs.Write(&data, option.PlainRuleSet{Rules: rules}, C.RuleSetVersion3))
 	digest := fmt.Sprintf("%x", sha256.Sum256(data.Bytes()))
 	path := model.NativeRuleSetPath(dir, digest)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, data.Bytes(), 0o600))
 	return model.NativeRuleSet{ID: id, Name: id, Digest: digest}
 }

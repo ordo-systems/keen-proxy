@@ -4,26 +4,23 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLoadTokenRetainsExistingPlaceholder(t *testing.T) {
 	const placeholder = "synthetic test placeholder"
 	const fixture = " \t" + placeholder + "\r\n"
 	path := filepath.Join(t.TempDir(), "placeholder.txt")
-	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(fixture), 0600))
 
 	got, created, err := LoadToken(path)
-	if got != placeholder || created || err != nil {
-		t.Errorf("LoadToken: placeholder matched = %t, created = %t, error = %v; want true, false, nil",
-			got == placeholder, created, err)
-	}
+	assert.NoError(t, err)
+	assert.False(t, created)
+	assert.Equal(t, placeholder, got)
+
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != fixture {
-		t.Error("loading the existing placeholder changed its file contents")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, fixture, string(raw), "loading the existing placeholder changed its file contents")
 }

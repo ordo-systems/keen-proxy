@@ -2,14 +2,14 @@ package demo
 
 import (
 	"net/netip"
-	"reflect"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newDemoRefreshFixture() *Demo {
@@ -35,12 +35,9 @@ func TestDemoRefreshDomainsValidatesWholeBatch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newDemoRefreshFixture()
 			got, err := d.RefreshDomains(t.Context(), []string{"applied.test", tt.last}, tt.preview)
-			if err == nil || err.Error() != tt.wantError || !reflect.DeepEqual(got, daemon.DomainStatus{}) {
-				t.Errorf("refresh = (%+v, %v), want empty status and %q", got, err, tt.wantError)
-			}
-			if saved := d.domainCache.Snapshot(nil); len(saved) != 0 {
-				t.Errorf("invalid batch published %d cache records", len(saved))
-			}
+			assert.EqualError(t, err, tt.wantError, "refresh status = %+v", got)
+			assert.Equal(t, daemon.DomainStatus{}, got, "refresh status")
+			assert.Empty(t, d.domainCache.Snapshot(nil), "invalid batch published cache records")
 		})
 	}
 }
@@ -48,59 +45,49 @@ func TestDemoRefreshDomainsValidatesWholeBatch(t *testing.T) {
 func TestDemoRefreshDomainsKeepsPreviewSeparate(t *testing.T) {
 	d := newDemoRefreshFixture()
 	got, err := d.RefreshDomains(t.Context(), []string{"failure.invalid", "CDN.Applied.Test. # fixture"}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	checkDemoRefreshStatus(t, got, "demo", []string{"cdn.applied.test", "failure.invalid"})
 	if len(got.Records) == 2 {
 		checkDemoRefreshAddress(t, got.Records[0])
 		failed := got.Records[1]
-		if failed.Error != "Demo: DNS NXDOMAIN" || len(failed.Addresses) != 0 {
-			t.Errorf("synthetic negative answer = %+v, want NXDOMAIN without addresses", failed)
-		}
+		assert.Equal(t, "Demo: DNS NXDOMAIN", failed.Error, "synthetic negative answer = %+v", failed)
+		assert.Empty(t, failed.Addresses, "synthetic negative answer = %+v", failed)
 	}
-	if cached := d.Domains(); !reflect.DeepEqual(cached, got) {
-		t.Errorf("applied refresh did not publish the returned status: %+v", cached)
-	}
+	assert.Equal(t, got, d.Domains(), "applied refresh did not publish the returned status")
 	before := d.domainCache.Snapshot(nil)
 
 	const wantPreviewApplication = "preview"
 	preview, err := d.RefreshDomains(t.Context(), []string{"next.applied.test", "DRAFT.TEST."}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	checkDemoRefreshStatus(t, preview, wantPreviewApplication, []string{"draft.test", "next.applied.test"})
 	for _, record := range preview.Records {
 		checkDemoRefreshAddress(t, record)
 	}
-	if after := d.domainCache.Snapshot(nil); !reflect.DeepEqual(after, before) {
-		t.Errorf("preview changed the applied cache: before %+v, after %+v", before, after)
-	}
+	assert.Equal(t, before, d.domainCache.Snapshot(nil), "preview changed the applied cache")
 }
 
 func checkDemoRefreshStatus(t *testing.T, status daemon.DomainStatus, application string, wantNames []string) {
 	t.Helper()
-	if status.Application != application || !status.Demo || status.Conflicts == nil || len(status.Conflicts) != 0 {
-		t.Errorf("status application = %q, demo = %t, conflicts = %v; want %q, true, empty map",
-			status.Application, status.Demo, status.Conflicts, application)
-	}
+	assert.Equal(t, application, status.Application, "status application")
+	assert.True(t, status.Demo, "status demo")
+	assert.NotNil(t, status.Conflicts, "status conflicts")
+	assert.Empty(t, status.Conflicts, "status conflicts")
 	var names []string
 	for _, r := range status.Records {
 		names = append(names, r.Name)
 	}
-	if !slices.Equal(names, wantNames) {
-		t.Errorf("record names = %q, want %q", names, wantNames)
-	}
+	assert.Equal(t, wantNames, names, "record names")
 }
 
 func checkDemoRefreshAddress(t *testing.T, record domaincache.Record) {
 	t.Helper()
-	if record.Source != "demo" || record.Error != "" || len(record.Addresses) != 1 {
-		t.Errorf("record %q = %+v, want one synthetic documentation IPv4 address", record.Name, record)
+	assert.Equal(t, "demo", record.Source, "record %q", record.Name)
+	assert.Empty(t, record.Error, "record %q", record.Name)
+	if !assert.Len(t, record.Addresses, 1, "record %q = %+v, want one synthetic documentation IPv4 address", record.Name, record) {
 		return
 	}
 	addr, err := netip.ParseAddr(record.Addresses[0].IP)
-	if err != nil || !netip.MustParsePrefix("203.0.113.0/24").Contains(addr) {
-		t.Errorf("record %q address = %q, want documentation IPv4", record.Name, record.Addresses[0].IP)
+	if assert.NoError(t, err, "record %q address = %q, want documentation IPv4", record.Name, record.Addresses[0].IP) {
+		assert.True(t, netip.MustParsePrefix("203.0.113.0/24").Contains(addr), "record %q address = %q, want documentation IPv4", record.Name, record.Addresses[0].IP)
 	}
 }

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLogLevelOutageAndRotation(t *testing.T) {
@@ -19,34 +22,29 @@ func TestLogLevelOutageAndRotation(t *testing.T) {
 		j := New(Options{File: path, MaxBytes: 180, Dedup: true})
 		defer j.Close()
 		set := Set{System: j}
-		if err := os.Mkdir(path, 0700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Mkdir(path, 0700))
 		j.Add(Entry{Level: "ERROR", Message: "failed write"})
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(path))
 		set.SetLogLevel("silent")
 		j.Add(Entry{Level: "ERROR", Message: "silent"})
 		set.SetLogLevel("error")
 		time.Sleep(59 * time.Second)
 		j.Add(Entry{Level: "ERROR", Message: "during backoff"})
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("level switch bypassed backoff: %v", err)
-		}
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, "level switch bypassed backoff")
 		time.Sleep(time.Second)
 		j.Add(Entry{Level: "INFO", Message: "filtered"})
 		first := j.Add(Entry{Level: "ERROR", Message: strings.Repeat("a", 60)})
-		if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
-			t.Fatalf("unexpected rotation before second eligible event: %v", err)
-		}
+		_, err = os.Stat(path + ".1")
+		require.ErrorIs(t, err, os.ErrNotExist, "unexpected rotation before second eligible event")
 		second := j.Add(Entry{Level: "ERROR", Message: strings.Repeat("b", 60)})
 		for file, want := range map[string]Entry{path + ".1": first, path: second} {
 			raw, err := os.ReadFile(file)
+			require.NoError(t, err, "read %s", file)
 			var got Entry
-			if err != nil || json.Unmarshal(raw, &got) != nil || got.ID != want.ID || got.Message != want.Message {
-				t.Fatalf("unexpected JSONL in %s: %s (%v)", file, raw, err)
-			}
+			require.NoError(t, json.Unmarshal(raw, &got), "unmarshal %s: %s", file, raw)
+			require.Equal(t, want.ID, got.ID, "file %s", file)
+			require.Equal(t, want.Message, got.Message, "file %s", file)
 		}
 	})
 }
@@ -75,21 +73,21 @@ func TestLogLevelFiles(t *testing.T) {
 			for kind, want := range map[Kind]int{Routes: tc.routes, Audit: tc.audit, System: tc.system} {
 				j := set[kind]
 				j.Close()
-				if len(j.Find(Query{}, nil).Entries) < map[Kind]int{Routes: 1, Audit: 3, System: 3}[kind] {
-					t.Errorf("%s lost live diagnostics", kind)
-				}
+				assert.GreaterOrEqual(t, len(j.Find(Query{}, nil).Entries), map[Kind]int{Routes: 1, Audit: 3, System: 3}[kind], "%s lost live diagnostics", kind)
 				raw, err := os.ReadFile(filepath.Join(dir, string(kind)+".jsonl"))
 				if want == 0 {
-					if !os.IsNotExist(err) {
-						t.Errorf("%s file created: %s (%v)", kind, raw, err)
-					}
+					assert.ErrorIs(t, err, os.ErrNotExist, "%s file created: %s", kind, raw)
 					continue
 				}
-				text := strings.ToLower(string(raw))
-				if err != nil || strings.Count(text, "\n") != want ||
-					(kind != Routes && !strings.Contains(text, `"error"`)) ||
-					(tc.level == "warning" && !strings.Contains(text, `"warn"`)) {
-					t.Errorf("%s: want %d records at level %q, got %s (%v)", kind, want, tc.level, raw, err)
+				if assert.NoError(t, err, "%s at level %q", kind, tc.level) {
+					text := strings.ToLower(string(raw))
+					assert.Equal(t, want, strings.Count(text, "\n"), "%s: record count at level %q", kind, tc.level)
+					if kind != Routes {
+						assert.Contains(t, text, `"error"`, "%s at level %q", kind, tc.level)
+					}
+					if tc.level == "warning" {
+						assert.Contains(t, text, `"warn"`, "%s at level %q", kind, tc.level)
+					}
 				}
 			}
 		})
@@ -110,9 +108,9 @@ func TestLogLevelEquivalentSwitchKeepsDeduplication(t *testing.T) {
 			e := Entry{Level: "INFO", Message: "repeated", Time: time.Now()}
 			first := j.Add(e)
 			set.SetLogLevel(tc.to)
-			if repeat := j.Add(e); repeat.ID != first.ID || repeat.Count != 2 {
-				t.Fatalf("equivalent level split a repeated entry: first ID %d, repeat ID %d count %d", first.ID, repeat.ID, repeat.Count)
-			}
+			repeat := j.Add(e)
+			require.Equal(t, first.ID, repeat.ID, "equivalent level split a repeated entry")
+			require.Equal(t, 2, repeat.Count, "equivalent level split a repeated entry")
 		})
 	}
 }
@@ -128,14 +126,15 @@ func TestLogLevelSwitchDoesNotReplaySilentRepeats(t *testing.T) {
 	j.Add(e)
 	j.Add(e)
 	path := filepath.Join(dir, "system.jsonl")
-	if raw, err := os.ReadFile(path); err != nil || strings.Count(string(raw), "\n") != 1 {
-		t.Fatalf("silent wrote to an open file: %s (%v)", raw, err)
-	}
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(raw), "\n"), "silent wrote to an open file: %s", raw)
 	set.SetLogLevel("error")
 	j.Add(e)
-	if raw, err := os.ReadFile(path); err != nil || strings.Count(string(raw), "\n") != 2 || strings.Contains(string(raw), `"count":`) {
-		t.Fatalf("new error lost or silent repeats persisted: %s (%v)", raw, err)
-	}
+	raw, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(string(raw), "\n"), "new error lost or silent repeats persisted: %s", raw)
+	require.NotContains(t, string(raw), `"count":`, "silent repeats persisted: %s", raw)
 }
 
 func TestLogLevelSwitchWithPanelCompanions(t *testing.T) {
@@ -154,31 +153,33 @@ func TestLogLevelSwitchWithPanelCompanions(t *testing.T) {
 	j.AddConnectionError(source, message)
 	set.SetLogLevel("error")
 	active := j.Add(native)
-	if active.ID <= silent.ID || active.Count > 1 {
-		t.Errorf("first error after silent reused the old entry: ID %d, silent ID %d, count %d", active.ID, silent.ID, active.Count)
-	}
+	assert.Greater(t, active.ID, silent.ID, "first error after silent reused the old entry")
+	assert.LessOrEqual(t, active.Count, 1, "first error after silent reused the old entry")
 	j.AddConnectionError(source, message)
-	if repeat := j.Add(native); repeat.ID != active.ID || repeat.Count != 2 {
-		t.Errorf("trailing companion interrupted error-level deduplication: ID %d, count %d", repeat.ID, repeat.Count)
-	}
+	repeat := j.Add(native)
+	assert.Equal(t, active.ID, repeat.ID, "trailing companion interrupted error-level deduplication")
+	assert.Equal(t, 2, repeat.Count, "trailing companion interrupted error-level deduplication")
 
 	panel := j.Find(Query{Text: client}, Fields[System]).Entries
 	const companion = "Client connection error from " + client + ": " + message
-	if len(panel) != 2 || panel[0].Message != companion || panel[1].Message != companion {
-		t.Errorf("panel lost companion diagnostics: %+v", panel)
+	if assert.Len(t, panel, 2, "panel lost companion diagnostics") {
+		assert.Equal(t, companion, panel[0].Message)
+		assert.Equal(t, companion, panel[1].Message)
 	}
 	raw, err := os.ReadFile(path)
-	var saved Entry
-	if err != nil || json.Unmarshal(raw, &saved) != nil || saved.ID != active.ID ||
-		saved.Message != message || saved.Count > 1 || strings.Contains(string(raw), client) {
-		t.Errorf("disk should contain only the new native error, without a stale count: %s (%v)", raw, err)
+	if assert.NoError(t, err, "disk should contain only the new native error") {
+		var saved Entry
+		if assert.NoError(t, json.Unmarshal(raw, &saved), "invalid JSONL: %s", raw) {
+			assert.Equal(t, active.ID, saved.ID)
+			assert.Equal(t, message, saved.Message)
+			assert.LessOrEqual(t, saved.Count, 1)
+		}
+		assert.NotContains(t, string(raw), client)
 	}
 	var out strings.Builder
-	if err := j.Export(&out, System, time.Time{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if text := out.String(); strings.Count(text, "\n") != 2 ||
-		strings.Count(text, message+" (×2)\n") != 2 || strings.Contains(text, client) {
-		t.Errorf("export should contain both separate native counts and no companions: %s", text)
-	}
+	require.NoError(t, j.Export(&out, System, time.Time{}, nil))
+	text := out.String()
+	assert.Equal(t, 2, strings.Count(text, "\n"), "export should contain both separate native counts and no companions")
+	assert.Equal(t, 2, strings.Count(text, message+" (×2)\n"), "export should contain both separate native counts and no companions")
+	assert.NotContains(t, text, client, "export should not contain companions")
 }

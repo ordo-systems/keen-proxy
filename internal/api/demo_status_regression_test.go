@@ -7,6 +7,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoStatusRegressionRouterTimezoneJSON(t *testing.T) {
@@ -16,10 +17,9 @@ func TestDemoStatusRegressionRouterTimezoneJSON(t *testing.T) {
 		RouterTimezone         string `json:"router_timezone"`
 		RouterUTCOffsetMinutes *int   `json:"router_utc_offset_minutes"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
-	if w.Code != http.StatusOK || got.RouterTimezone != "UTC" || got.RouterUTCOffsetMinutes == nil || *got.RouterUTCOffsetMinutes != 0 {
-		t.Fatalf("demo status router timezone = %+v (HTTP %d)", got, w.Code)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.Equal(t, http.StatusOK, w.Code, "demo status router timezone = %+v", got)
+	require.Equal(t, "UTC", got.RouterTimezone, "demo status router timezone = %+v", got)
+	require.NotNil(t, got.RouterUTCOffsetMinutes, "demo status router timezone = %+v", got)
+	require.Zero(t, *got.RouterUTCOffsetMinutes, "demo status router timezone = %+v", got)
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
@@ -100,14 +101,12 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 			}
 			assertDNSOwnership := func() {
 				t.Helper()
-				if d.dns != ordinary || d.dnsScoped != scoped || d.dnsPolicy != policy ||
-					d.dnsBoundIfIndex != boundIndex || d.fakeIP.Load() != published {
-					t.Errorf("DNS listener, policy, index or published FakeIP state has the wrong owner")
-				}
-				if d.dnsResumeAfterFirewall != (tc.recovering || tc.wantFence) ||
-					d.dependenciesPending != tc.wantFence || d.planPending != tc.wantFence {
-					t.Errorf("recovery/dependencies/plan pending = %t/%t/%t", d.dnsResumeAfterFirewall, d.dependenciesPending, d.planPending)
-				}
+				assert.True(t, d.dns == ordinary && d.dnsScoped == scoped && d.dnsPolicy == policy &&
+					d.dnsBoundIfIndex == boundIndex && d.fakeIP.Load() == published,
+					"DNS listener, policy, index or published FakeIP state has the wrong owner")
+				assert.Equal(t, tc.recovering || tc.wantFence, d.dnsResumeAfterFirewall, "dnsResumeAfterFirewall")
+				assert.Equal(t, tc.wantFence, d.dependenciesPending, "dependenciesPending")
+				assert.Equal(t, tc.wantFence, d.planPending, "planPending")
 			}
 
 			var ops []string
@@ -116,12 +115,10 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 				op := strings.Join(args, " ")
 				ops = append(ops, op)
 				assertDNSOwnership()
-				if name != "fixture-iptables" || input != "" || strings.Contains(logs.String(), bindFailed) {
-					t.Errorf("unexpected operation or rebind attempted before the guard: %s %q %s", name, input, op)
-				}
-				if (ctx.Err() != nil) != tc.canceled {
-					t.Errorf("guard context error = %v, want canceled=%t", ctx.Err(), tc.canceled)
-				}
+				assert.Equal(t, "fixture-iptables", name, "unexpected operation or rebind attempted before the guard: %s %q %s", name, input, op)
+				assert.Empty(t, input, "unexpected operation or rebind attempted before the guard: %s %q %s", name, input, op)
+				assert.NotContains(t, logs.String(), bindFailed, "unexpected operation or rebind attempted before the guard: %s %q %s", name, input, op)
+				assert.Equal(t, tc.canceled, ctx.Err() != nil, "guard context error = %v, want canceled=%t", ctx.Err(), tc.canceled)
 				if op == checkPool {
 					poolChecks++
 					if tc.canceled {
@@ -138,7 +135,7 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 				if slices.Contains(detach, op) {
 					return &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 				}
-				t.Errorf("unexpected firewall operation: %s", op)
+				assert.Failf(t, "unexpected firewall operation", "%s", op)
 				return errors.New("unexpected fixture command")
 			})}
 
@@ -154,28 +151,25 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 			d.mu.Lock()
 			rebound, ready := d.prepareTopologyFakeIPLocked(ctx, topology)
 			d.mu.Unlock()
-			if rebound || ready != tc.wantReady {
-				t.Errorf("rebound/ready = %t/%t, want false/%t", rebound, ready, tc.wantReady)
-			}
+			assert.False(t, rebound, "rebound")
+			assert.Equal(t, tc.wantReady, ready, "ready")
 			assertDNSOwnership()
 			wantDetachPending := tc.wantDetach && tc.failingPoolChecks == 2
-			if d.ingressInstalled == tc.wantDetach || d.planOn != (!tc.wantDetach || wantDetachPending) || d.planDetachPending != wantDetachPending {
-				t.Errorf("installed/plan on/detach pending = %t/%t/%t", d.ingressInstalled, d.planOn, d.planDetachPending)
-			}
-			if !slices.Equal(ops, tc.wantOps) {
-				t.Errorf("firewall operations = %q, want %q", ops, tc.wantOps)
+			assert.Equal(t, !tc.wantDetach, d.ingressInstalled, "ingressInstalled")
+			assert.Equal(t, !tc.wantDetach || wantDetachPending, d.planOn, "planOn")
+			assert.Equal(t, wantDetachPending, d.planDetachPending, "planDetachPending")
+			if len(tc.wantOps) == 0 {
+				assert.Empty(t, ops, "firewall operations")
+			} else {
+				assert.Equal(t, tc.wantOps, ops, "firewall operations")
 			}
 			remaining := logs.String()
 			for _, warning := range tc.wantWarnings {
 				line, rest, _ := strings.Cut(remaining, "\n")
-				if !strings.Contains(line, warning) {
-					t.Errorf("warning = %q, want %q", line, warning)
-				}
+				assert.Contains(t, line, warning, "warning")
 				remaining = rest
 			}
-			if remaining != "" {
-				t.Errorf("unexpected warning: %s", remaining)
-			}
+			assert.Empty(t, remaining, "unexpected warning")
 		})
 	}
 }

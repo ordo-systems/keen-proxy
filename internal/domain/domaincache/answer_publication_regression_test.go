@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAnswerPublicationRegression(t *testing.T) {
@@ -33,41 +34,38 @@ func TestAnswerPublicationRegression(t *testing.T) {
 			"order.test. 4 IN A 198.51.100.3",
 			"order.test. 12 IN A 198.51.100.4",
 		), "observed", at(2))
-		if !late.Deadline.Equal(at(14)) || late.Revision != latest.Revision+1 {
-			t.Fatalf("late observation publication = %+v, want one advance with deadline %v", late, at(14))
-		}
+		require.True(t, late.Deadline.Equal(at(14)), "late observation publication = %+v, want deadline %v", late, at(14))
+		require.Equal(t, latest.Revision+1, late.Revision, "late observation publication = %+v, want one advance", late)
 		p := c.Projection(nil)
-		if len(p.Records) != 1 || p.Revision != late.Revision {
-			t.Fatalf("late publication did not match the live projection: %+v", p)
-		}
+		require.Len(t, p.Records, 1, "late publication did not match the live projection: %+v", p)
+		require.Equal(t, late.Revision, p.Revision, "late publication did not match the live projection: %+v", p)
 		r := p.Records[0]
-		if r.Source != "resolved" || r.Error != "latest attempt failed" || !r.AttemptedAt.Equal(at(5)) ||
-			!r.CheckedAt.Equal(at(4)) || !r.ObservedAt.Equal(at(2)) || !r.AnswerExpiresAt.Equal(at(24)) || !r.RenewAt.Equal(at(19)) {
-			t.Fatalf("late observation replaced the newest successful answer or attempt metadata: %+v", r)
-		}
-		if len(r.Addresses) != 3 {
-			t.Fatalf("late observation projection = %+v, want three live IPs", r.Addresses)
-		}
+		require.Equal(t, "resolved", r.Source, "late observation replaced newest answer metadata: %+v", r)
+		require.Equal(t, "latest attempt failed", r.Error, "late observation replaced attempt error: %+v", r)
+		require.True(t, r.AttemptedAt.Equal(at(5)), "late observation replaced AttemptedAt: %+v", r)
+		require.True(t, r.CheckedAt.Equal(at(4)), "late observation replaced CheckedAt: %+v", r)
+		require.True(t, r.ObservedAt.Equal(at(2)), "late observation replaced ObservedAt: %+v", r)
+		require.True(t, r.AnswerExpiresAt.Equal(at(24)), "late observation replaced AnswerExpiresAt: %+v", r)
+		require.True(t, r.RenewAt.Equal(at(19)), "late observation replaced RenewAt: %+v", r)
+		require.Len(t, r.Addresses, 3, "late observation projection = %+v, want three live IPs", r.Addresses)
 		want := []Address{
 			{IP: "198.51.100.1", ExpiresAt: at(8)},
 			{IP: "198.51.100.2", ExpiresAt: at(24)},
 			{IP: "198.51.100.4", ExpiresAt: at(14)},
 		}
 		for i, a := range want {
-			if r.Addresses[i].IP != a.IP || !r.Addresses[i].ExpiresAt.Equal(a.ExpiresAt) {
-				t.Fatalf("address %d = %+v, want %s expiring at %v", i, r.Addresses[i], a.IP, a.ExpiresAt)
-			}
+			require.Equal(t, a.IP, r.Addresses[i].IP, "address %d = %+v", i, r.Addresses[i])
+			require.True(t, r.Addresses[i].ExpiresAt.Equal(a.ExpiresAt), "address %d = %+v, want expiry %v", i, r.Addresses[i], a.ExpiresAt)
 		}
 
 		now, afterRead = at(8), at(8)
 		stale := c.ObserveAtState(name, answer("order.test. 60 IN A 198.51.100.5"), "resolved", at(3))
-		if stale.Revision != late.Revision || !stale.Deadline.IsZero() {
-			t.Fatalf("stale service answer changed the publication: %+v", stale)
-		}
+		require.Equal(t, late.Revision, stale.Revision, "stale service answer changed the publication: %+v", stale)
+		require.True(t, stale.Deadline.IsZero(), "stale service answer changed the publication: %+v", stale)
 		p = c.Projection(nil)
-		if p.Revision != late.Revision+1 || len(p.Records) != 1 || len(p.Records[0].Addresses) != 2 {
-			t.Fatalf("the next read did not publish the independent expiry: %+v", p)
-		}
+		require.Equal(t, late.Revision+1, p.Revision, "the next read did not publish the independent expiry: %+v", p)
+		require.Len(t, p.Records, 1, "the next read did not publish the independent expiry: %+v", p)
+		require.Len(t, p.Records[0].Addresses, 2, "the next read did not publish the independent expiry: %+v", p)
 	})
 
 	t.Run("late merge preserves either answer limit", func(t *testing.T) {
@@ -88,9 +86,9 @@ func TestAnswerPublicationRegression(t *testing.T) {
 				c.ObserveAt("limit.test", tc.latest, "resolved", at(2))
 				c.ObserveAt("limit.test", tc.late, "observed", at(1))
 				records := c.Snapshot(nil)
-				if len(records) != 1 || !records[0].Limited || len(records[0].Addresses) != 32 {
-					t.Fatalf("over-limit answer was not retained as limited: %+v", records)
-				}
+				require.Len(t, records, 1, "over-limit answer was not retained as limited: %+v", records)
+				require.True(t, records[0].Limited, "over-limit answer was not retained as limited: %+v", records)
+				require.Len(t, records[0].Addresses, 32, "over-limit answer was not retained as limited: %+v", records)
 			})
 		}
 	})
@@ -124,22 +122,19 @@ func TestAnswerPublicationRegression(t *testing.T) {
 				m.Answer = append([]dns.RR{invalid, wrongClass}, m.Answer...)
 				pub := c.ObserveAtState("alias.test", m, "observed", at(0))
 				records := c.Snapshot(nil)
-				if len(records) != 1 {
-					t.Fatalf("alias record not published: %+v", records)
-				}
+				require.Len(t, records, 1, "alias record not published: %+v", records)
 				r := records[0]
-				if len(r.Addresses) != 32 || r.Limited != tc.limited || !r.HadAddresses {
-					t.Fatalf("wire-order cap or expiry boundary violated: %+v", r)
-				}
-				if expiry, ok := addressExpiry(r, "203.0.113.250"); !ok || !expiry.Equal(at(12)) {
-					t.Fatalf("the early live A did not retain the chain TTL: %v, %v", expiry, ok)
-				}
-				if _, ok := addressExpiry(r, "203.0.113.251"); ok {
-					t.Fatal("a duplicate extended the first A's expired TTL")
-				}
-				if !r.AnswerExpiresAt.Equal(at(3)) || !r.RenewAt.Equal(start.Add(1500*time.Millisecond)) || !pub.Deadline.Equal(at(12)) {
-					t.Fatalf("cached and published answer timing disagreed: expiry=%v renew=%v publication=%+v", r.AnswerExpiresAt, r.RenewAt, pub)
-				}
+				require.Len(t, r.Addresses, 32, "wire-order cap or expiry boundary violated: %+v", r)
+				require.Equal(t, tc.limited, r.Limited, "wire-order cap or expiry boundary violated: %+v", r)
+				require.True(t, r.HadAddresses, "wire-order cap or expiry boundary violated: %+v", r)
+				expiry, ok := addressExpiry(r, "203.0.113.250")
+				require.True(t, ok, "the early live A did not retain the chain TTL: %v", expiry)
+				require.True(t, expiry.Equal(at(12)), "the early live A did not retain the chain TTL: %v", expiry)
+				_, ok = addressExpiry(r, "203.0.113.251")
+				require.False(t, ok, "a duplicate extended the first A's expired TTL")
+				require.True(t, r.AnswerExpiresAt.Equal(at(3)), "cached and published answer timing disagreed: expiry=%v renew=%v publication=%+v", r.AnswerExpiresAt, r.RenewAt, pub)
+				require.True(t, r.RenewAt.Equal(start.Add(1500*time.Millisecond)), "cached and published answer timing disagreed: expiry=%v renew=%v publication=%+v", r.AnswerExpiresAt, r.RenewAt, pub)
+				require.True(t, pub.Deadline.Equal(at(12)), "cached and published answer timing disagreed: expiry=%v renew=%v publication=%+v", r.AnswerExpiresAt, r.RenewAt, pub)
 			})
 		}
 	})
@@ -163,28 +158,24 @@ func TestAnswerPublicationRegression(t *testing.T) {
 			"window.test. 8 IN A 203.0.113.3",
 		), "resolved", now)
 		p := c.Projection(nil)
-		if len(p.Records) != 1 {
-			t.Fatalf("window record not published: %+v", p)
-		}
+		require.Len(t, p.Records, 1, "window record not published: %+v", p)
 		r := p.Records[0]
-		if !r.OpeningAt.Equal(at(5)) || !r.OpeningUntil.Equal(at(8)) || !p.PromotionDeadline.IsZero() {
-			t.Fatalf("opening = %v..%v, pending promotion = %v; want %v..%v with no pending promotion", r.OpeningAt, r.OpeningUntil, p.PromotionDeadline, at(5), at(8))
-		}
+		require.True(t, r.OpeningAt.Equal(at(5)), "opening = %v..%v, want %v..%v", r.OpeningAt, r.OpeningUntil, at(5), at(8))
+		require.True(t, r.OpeningUntil.Equal(at(8)), "opening = %v..%v, want %v..%v", r.OpeningAt, r.OpeningUntil, at(5), at(8))
+		require.True(t, p.PromotionDeadline.IsZero(), "pending promotion = %v, want zero", p.PromotionDeadline)
 		now = at(5)
 		p = c.Projection(nil)
-		if len(p.Records) != 1 {
-			t.Fatalf("window record lost during promotion: %+v", p)
-		}
+		require.Len(t, p.Records, 1, "window record lost during promotion: %+v", p)
 		r = p.Records[0]
-		if expiry, ok := addressExpiry(r, "203.0.113.4"); !ok || !expiry.Equal(at(17)) {
-			t.Fatalf("the first still-live reserve was not promoted: %+v", r)
-		}
-		if _, ok := addressExpiry(r, "203.0.113.3"); ok {
-			t.Fatal("the shortest-lived reserve jumped ahead of the first live reserve")
-		}
-		if p.Promotions != 1 || !p.PromotionDeadline.Equal(at(17)) || !r.OpeningAt.IsZero() || !r.OpeningUntil.IsZero() {
-			t.Fatalf("promotion or disappearance of the opening window was lost: %+v", p)
-		}
+		expiry, ok := addressExpiry(r, "203.0.113.4")
+		require.True(t, ok, "the first still-live reserve was not promoted: %+v", r)
+		require.True(t, expiry.Equal(at(17)), "the first still-live reserve was not promoted: %+v", r)
+		_, ok = addressExpiry(r, "203.0.113.3")
+		require.False(t, ok, "the shortest-lived reserve jumped ahead of the first live reserve")
+		require.Equal(t, uint64(1), p.Promotions, "promotion or disappearance of the opening window was lost: %+v", p)
+		require.True(t, p.PromotionDeadline.Equal(at(17)), "promotion or disappearance of the opening window was lost: %+v", p)
+		require.True(t, r.OpeningAt.IsZero(), "promotion or disappearance of the opening window was lost: %+v", p)
+		require.True(t, r.OpeningUntil.IsZero(), "promotion or disappearance of the opening window was lost: %+v", p)
 	})
 
 	t.Run("opening deadlines are not iteration order", func(t *testing.T) {
@@ -214,9 +205,8 @@ func TestAnswerPublicationRegression(t *testing.T) {
 				c.ObserveAt("extrema.test", answer(visible...), "observed", start)
 				c.ObserveAt("extrema.test", answer(reserve...), "resolved", start)
 				d := c.DeadlineMetadata(nil)
-				if !d.OpeningAt.Equal(at(tc.wantAt)) || !d.OpeningUntil.Equal(at(tc.wantUntil)) {
-					t.Fatalf("opening = %v..%v, want %v..%v", d.OpeningAt, d.OpeningUntil, at(tc.wantAt), at(tc.wantUntil))
-				}
+				require.True(t, d.OpeningAt.Equal(at(tc.wantAt)), "opening = %v..%v, want %v..%v", d.OpeningAt, d.OpeningUntil, at(tc.wantAt), at(tc.wantUntil))
+				require.True(t, d.OpeningUntil.Equal(at(tc.wantUntil)), "opening = %v..%v, want %v..%v", d.OpeningAt, d.OpeningUntil, at(tc.wantAt), at(tc.wantUntil))
 			})
 		}
 	})

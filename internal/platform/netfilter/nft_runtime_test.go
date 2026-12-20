@@ -6,11 +6,12 @@ import (
 	"errors"
 	"net/netip"
 	"os/exec"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type nftTestCall struct {
@@ -75,20 +76,19 @@ func TestNFTTablePresent(t *testing.T) {
 			}
 			f := &Firewall{Run: r}
 			got, err := f.NFTTablePresent(context.Background())
-			if got != tc.present || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("NFTTablePresent = (%v, %v); want (%v, %v)", got, err, tc.present, tc.wantErr)
+			require.Equal(t, tc.present, got)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
 			}
 			want := []nftTestCall{{args: nftTestPlainInventory}}
 			if tc.text != "" || tc.detailErr != nil {
 				want = append(want, nftTestCall{args: nftTestText})
 			}
-			if !reflect.DeepEqual(r.calls, want) {
-				t.Fatalf("legacy presence used unexpected queries: %v", r.calls)
-			}
+			require.Equal(t, want, r.calls, "legacy presence used unexpected queries")
 			r.calls = nil
-			if err := f.PreflightNFT(context.Background(), nftRuntimeTestPlan()); !errors.Is(err, noJSON) {
-				t.Fatalf("native preflight without JSON error = %v; want %v", err, noJSON)
-			}
+			require.ErrorIs(t, f.PreflightNFT(context.Background(), nftRuntimeTestPlan()), noJSON, "native preflight without JSON")
 		})
 	}
 }
@@ -115,33 +115,30 @@ func TestNFTApplyTransactions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &nftTestRunner{out: map[string]string{nftTestInventory: tc.inventory}, errs: tc.errs}
 			f := &Firewall{Run: r}
-			if err := f.Apply(context.Background(), nftRuntimeTestPlan()); !errors.Is(err, tc.wantErr) {
-				t.Fatalf("Apply = %v; want %v", err, tc.wantErr)
+			err := f.Apply(context.Background(), nftRuntimeTestPlan())
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
 			}
 			want := []string{nftTestInventory}
 			if tc.wantCheck {
 				want = append(want, "nft -c -f -")
-				if len(r.calls) < 2 {
-					t.Fatalf("no validation command: %v", r.calls)
-				}
-				if input := r.calls[1].input; !strings.HasPrefix(input, tc.prefix+"create table ip keenproxy {") ||
-					strings.Contains(input, "delete table ip keenproxy") {
-					t.Fatalf("check is not scoped to the expected exclusive create/replacement: %q", input)
-				}
+				require.GreaterOrEqual(t, len(r.calls), 2, "no validation command: %v", r.calls)
+				input := r.calls[1].input
+				require.True(t, strings.HasPrefix(input, tc.prefix+"create table ip keenproxy {"), "check is not scoped to the expected exclusive create/replacement: %q", input)
+				require.NotContains(t, input, "delete table ip keenproxy", "check is not scoped to the expected exclusive create/replacement: %q", input)
 			}
 			if tc.wantApply {
 				want = append(want, "nft -f -")
-				if len(r.calls) < 3 || r.calls[2].input != r.calls[1].input {
-					t.Fatal("would commit a different batch from the one validated")
-				}
+				require.GreaterOrEqual(t, len(r.calls), 3, "would commit a different batch from the one validated")
+				require.Equal(t, r.calls[1].input, r.calls[2].input, "would commit a different batch from the one validated")
 			}
 			var got []string
 			for _, call := range r.calls {
 				got = append(got, call.args)
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("commands = %v; want %v", got, want)
-			}
+			require.Equal(t, want, got, "commands")
 		})
 	}
 }
@@ -174,8 +171,11 @@ func TestNFTTProxyCapability(t *testing.T) {
 			if tc.apply {
 				check = f.Apply
 			}
-			if err := check(t.Context(), p); !errors.Is(err, tc.wantErr) {
-				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			err := check(t.Context(), p)
+			if tc.wantErr == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, tc.wantErr)
 			}
 
 			const validate, commit = "nft -c -f -", "nft -f -"
@@ -191,23 +191,22 @@ func TestNFTTProxyCapability(t *testing.T) {
 			for _, call := range r.calls {
 				got = append(got, call.args)
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("commands = %v, want %v", got, want)
-			}
+			require.Equal(t, want, got, "commands")
 
 			actual := r.calls[1].input
-			if !strings.HasPrefix(actual, "delete table ip handle 42\n") ||
-				strings.Contains(actual, expression) == tc.wantProbe {
-				t.Fatalf("unexpected transaction checked: %s", actual)
+			require.True(t, strings.HasPrefix(actual, "delete table ip handle 42\n"), "unexpected transaction checked: %s", actual)
+			if tc.wantProbe {
+				require.NotContains(t, actual, expression, "unexpected transaction checked: %s", actual)
+			} else {
+				require.Contains(t, actual, expression, "unexpected transaction checked: %s", actual)
 			}
 			if tc.wantProbe {
 				probe := r.calls[2].input
-				if !strings.HasPrefix(probe, actual) || !strings.Contains(probe[len(actual):], expression) {
-					t.Fatalf("probe did not extend the checked replacement transaction with TPROXY: %s", probe)
-				}
+				require.True(t, strings.HasPrefix(probe, actual), "probe did not extend the checked replacement transaction with TPROXY: %s", probe)
+				require.Contains(t, probe[len(actual):], expression, "probe did not extend the checked replacement transaction with TPROXY: %s", probe)
 			}
-			if got[len(got)-1] == commit && r.calls[len(got)-1].input != actual {
-				t.Fatal("commit changed the checked transaction or included the probe rule")
+			if got[len(got)-1] == commit {
+				require.Equal(t, actual, r.calls[len(got)-1].input, "commit changed the checked transaction or included the probe rule")
 			}
 		})
 	}
@@ -257,19 +256,22 @@ func TestNFTStatusReadsLiveHooksAndRules(t *testing.T) {
 				want[name] = false
 			}
 			present, hooks, err := f.NFTStatus(ctx, plan)
-			if present != tc.present || !reflect.DeepEqual(hooks, want) ||
-				(err != nil) != (tc.wantReason == "nft_output_unsupported") {
-				t.Fatalf("NFTStatus = (%t, %v, %v); want (%t, %v), reason %q", present, hooks, err, tc.present, want, tc.wantReason)
+			require.Equal(t, tc.present, present)
+			require.Equal(t, want, hooks)
+			if tc.wantReason == "nft_output_unsupported" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
 			failure := f.Check(ctx, plan)
-			if tc.wantReason == "" && failure != nil ||
-				tc.wantReason != "" && (failure == nil || failure.Reason != tc.wantReason) {
-				t.Fatalf("Check = %+v; want reason %q", failure, tc.wantReason)
+			if tc.wantReason == "" {
+				require.Nil(t, failure)
+			} else {
+				require.NotNil(t, failure)
+				require.Equal(t, tc.wantReason, failure.Reason)
 			}
 			for _, call := range r.calls {
-				if call.args != nftTestInventory && call.args != nftTestLive {
-					t.Fatalf("status is not read-only: %+v", call)
-				}
+				require.Contains(t, []string{nftTestInventory, nftTestLive}, call.args, "status is not read-only: %+v", call)
 			}
 		})
 	}
@@ -289,12 +291,10 @@ func TestNFTRulesMatchRedirectPort(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := []string{"meta l4proto tcp redirect to :" + tc.renderedPort}
 			var live [][]nftExpr
-			if err := json.Unmarshal([]byte(`[[{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":6}},{"redirect":{"port":`+tc.livePort+`}}]]`), &live); err != nil {
-				t.Fatal(err)
-			}
-			if matched, err := nftRulesMatch(want, live); err != nil || matched != tc.want {
-				t.Fatalf("match %v with live port %s = %t, %v; want %t", want, tc.livePort, matched, err, tc.want)
-			}
+			require.NoError(t, json.Unmarshal([]byte(`[[{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":6}},{"redirect":{"port":`+tc.livePort+`}}]]`), &live))
+			matched, err := nftRulesMatch(want, live)
+			require.NoError(t, err, "match %v with live port %s", want, tc.livePort)
+			require.Equal(t, tc.want, matched, "match %v with live port %s", want, tc.livePort)
 		})
 	}
 }
@@ -303,27 +303,19 @@ func TestNFTPreflightAndDetach(t *testing.T) {
 	ctx := context.Background()
 	r := &nftTestRunner{out: map[string]string{nftTestInventory: nftTestOwnedInventory}}
 	f := &Firewall{Run: r}
-	if err := f.PreflightNFT(ctx, nftRuntimeTestPlan()); err != nil {
-		t.Fatal(err)
-	}
-	if len(r.calls) != 2 || r.calls[1].args != "nft -c -f -" {
-		t.Fatalf("preflight executed %v", r.calls)
-	}
+	require.NoError(t, f.PreflightNFT(ctx, nftRuntimeTestPlan()))
+	require.Len(t, r.calls, 2)
+	require.Equal(t, "nft -c -f -", r.calls[1].args)
 
 	r.calls = nil
-	if err := f.Detach(ctx, Plan{Backend: model.FirewallBackendNFTables}); err != nil {
-		t.Fatal(err)
-	}
-	if len(r.calls) != 2 || r.calls[1] != (nftTestCall{args: "nft -f -", input: "delete table ip handle 42\n"}) {
-		t.Fatalf("detach executed %v", r.calls)
-	}
+	require.NoError(t, f.Detach(ctx, Plan{Backend: model.FirewallBackendNFTables}))
+	require.Len(t, r.calls, 2)
+	require.Equal(t, nftTestCall{args: "nft -f -", input: "delete table ip handle 42\n"}, r.calls[1])
 
 	r.calls = nil
 	r.out[nftTestInventory] = `{"nftables":[{"table":{"family":"ip","name":"unrelated","handle":7}}]}`
-	if err := f.Remove(ctx, Plan{Backend: model.FirewallBackendNFTables}); err != nil || len(r.calls) != 1 {
-		t.Fatalf("remove with no owned table = %v, calls %v", err, r.calls)
-	}
-	if err := f.PreflightNFT(ctx, nftRuntimeTestPlan()); err == nil || len(r.calls) != 2 {
-		t.Fatalf("preflight without fw4 = %v, calls %v", err, r.calls)
-	}
+	require.NoError(t, f.Remove(ctx, Plan{Backend: model.FirewallBackendNFTables}))
+	require.Len(t, r.calls, 1)
+	require.Error(t, f.PreflightNFT(ctx, nftRuntimeTestPlan()))
+	require.Len(t, r.calls, 2)
 }

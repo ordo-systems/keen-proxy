@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +18,8 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -35,49 +36,36 @@ func TestFailoverUnknownPreservesActiveAndBlocksHysteresis(t *testing.T) {
 	// Case 1: DNS failure alone never moves an active chain to Direct.
 	hs := map[string]*health{"vpn": {}}
 	hs["vpn"].recordUnknown("probe address probe.example did not resolve: SERVFAIL", t0)
-	if got := pick(chain, "vpn", hs, t0.Add(5*time.Minute), downAfter, upAfter); got != "vpn" {
-		t.Fatalf("unknown state switched active chain to %q", got)
-	}
+	require.Equal(t, "vpn", pick(chain, "vpn", hs, t0.Add(5*time.Minute), downAfter, upAfter), "unknown state switched active chain")
 
 	// Case 2: A prior confirmed failure followed by unknown DNS cycles must not
 	// accumulate time toward downAfter and must not move to Direct.
 	hs["vpn"] = &health{}
 	hs["vpn"].record(false, 0, "dial timeout", t0)
 	hs["vpn"].recordUnknown("probe address probe.example did not resolve: SERVFAIL", t0.Add(15*time.Second))
-	if got := pick(chain, "vpn", hs, t0.Add(2*time.Minute), downAfter, upAfter); got != "vpn" {
-		t.Fatalf("unknown after prior failure switched active chain to %q", got)
-	}
+	require.Equal(t, "vpn", pick(chain, "vpn", hs, t0.Add(2*time.Minute), downAfter, upAfter), "unknown after prior failure switched active chain")
 	// Last confirmed health result stays separate from the inconclusive diagnostic.
-	if !hs["vpn"].known || hs["vpn"].ok || hs["vpn"].err != "dial timeout" || hs["vpn"].probeErr == "" {
-		t.Fatalf("unexpected health state: %+v", hs["vpn"])
-	}
+	require.True(t, hs["vpn"].known, "unexpected health state: %+v", hs["vpn"])
+	require.False(t, hs["vpn"].ok, "unexpected health state: %+v", hs["vpn"])
+	require.Equal(t, "dial timeout", hs["vpn"].err, "unexpected health state: %+v", hs["vpn"])
+	require.NotEmpty(t, hs["vpn"].probeErr, "unexpected health state: %+v", hs["vpn"])
 
 	// Case 3: Confirmed failure after an unknown period restarts downAfter from
 	// the new confirmed failure, then switches to Direct once downAfter elapses.
 	tFail := t0.Add(2 * time.Minute)
 	hs["vpn"].record(false, 0, "connection refused", tFail)
-	if got := pick(chain, "vpn", hs, tFail.Add(downAfter-time.Second), downAfter, upAfter); got != "vpn" {
-		t.Fatalf("switched before fresh downAfter elapsed: %q", got)
-	}
-	if got := pick(chain, "vpn", hs, tFail.Add(downAfter), downAfter, upAfter); got != model.TargetDirect {
-		t.Fatalf("confirmed failure did not switch to direct after downAfter: %q", got)
-	}
+	require.Equal(t, "vpn", pick(chain, "vpn", hs, tFail.Add(downAfter-time.Second), downAfter, upAfter), "switched before fresh downAfter elapsed")
+	require.Equal(t, model.TargetDirect, pick(chain, "vpn", hs, tFail.Add(downAfter), downAfter, upAfter), "confirmed failure did not switch to direct after downAfter")
 
 	// Case 4: Recovery after failover honors upAfter and unknown time does not count.
 	tUp := tFail.Add(downAfter + time.Second)
 	hs["vpn"].record(true, 10*time.Millisecond, "", tUp)
 	hs["vpn"].recordUnknown("probe address probe.example did not resolve: SERVFAIL", tUp.Add(30*time.Second))
-	if got := pick(chain, model.TargetDirect, hs, tUp.Add(5*time.Minute), downAfter, upAfter); got != model.TargetDirect {
-		t.Fatalf("unknown state satisfied upAfter and switched to %q", got)
-	}
+	require.Equal(t, model.TargetDirect, pick(chain, model.TargetDirect, hs, tUp.Add(5*time.Minute), downAfter, upAfter), "unknown state satisfied upAfter")
 	tUp2 := tUp.Add(5 * time.Minute)
 	hs["vpn"].record(true, 10*time.Millisecond, "", tUp2)
-	if got := pick(chain, model.TargetDirect, hs, tUp2.Add(upAfter-time.Second), downAfter, upAfter); got != model.TargetDirect {
-		t.Fatalf("recovered before fresh upAfter elapsed: %q", got)
-	}
-	if got := pick(chain, model.TargetDirect, hs, tUp2.Add(upAfter), downAfter, upAfter); got != "vpn" {
-		t.Fatalf("confirmed recovery did not return to vpn after upAfter: %q", got)
-	}
+	require.Equal(t, model.TargetDirect, pick(chain, model.TargetDirect, hs, tUp2.Add(upAfter-time.Second), downAfter, upAfter), "recovered before fresh upAfter elapsed")
+	require.Equal(t, "vpn", pick(chain, model.TargetDirect, hs, tUp2.Add(upAfter), downAfter, upAfter), "confirmed recovery did not return to vpn after upAfter")
 }
 
 func TestFailoverInfoExposesUnknownDiagnosticSeparately(t *testing.T) {
@@ -100,9 +88,12 @@ func TestFailoverInfoExposesUnknownDiagnosticSeparately(t *testing.T) {
 	d.mu.Unlock()
 
 	got := hs["vpn"]
-	if !got.OK || !got.Unknown || got.Latency != 25 || got.Error != "" || got.ProbeError == "" || !got.ProbeChecked.Equal(t0.Add(10*time.Second)) {
-		t.Fatalf("unexpected ConnHealth snapshot: %+v", got)
-	}
+	require.True(t, got.OK, "unexpected ConnHealth snapshot: %+v", got)
+	require.True(t, got.Unknown, "unexpected ConnHealth snapshot: %+v", got)
+	require.Equal(t, int64(25), got.Latency, "unexpected ConnHealth snapshot: %+v", got)
+	require.Empty(t, got.Error, "unexpected ConnHealth snapshot: %+v", got)
+	require.NotEmpty(t, got.ProbeError, "unexpected ConnHealth snapshot: %+v", got)
+	require.True(t, got.ProbeChecked.Equal(t0.Add(10*time.Second)), "unexpected ConnHealth snapshot: %+v", got)
 }
 
 func TestResolveProbeHostUsesProtectedDNSWithoutSystemFallback(t *testing.T) {
@@ -150,15 +141,10 @@ func TestResolveProbeHostUsesProtectedDNSWithoutSystemFallback(t *testing.T) {
 	t.Cleanup(func() { d.dns.Close() })
 
 	addr, err := d.resolveProbeHost(context.Background(), "probe.example", 0)
-	if err != nil {
-		t.Fatalf("resolveProbeHost failed: %v", err)
-	}
-	if addr.ip != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("resolved %v, want 127.0.0.1", addr.ip)
-	}
-	if protectedHits.Load() == 0 || systemHits.Load() != 0 {
-		t.Fatalf("hits protected=%d system=%d", protectedHits.Load(), systemHits.Load())
-	}
+	require.NoError(t, err, "resolveProbeHost failed")
+	require.Equal(t, netip.MustParseAddr("127.0.0.1"), addr.ip)
+	require.NotZero(t, protectedHits.Load(), "hits protected=%d system=%d", protectedHits.Load(), systemHits.Load())
+	require.Zero(t, systemHits.Load(), "hits protected=%d system=%d", protectedHits.Load(), systemHits.Load())
 
 	// 2. When protected upstream fails (unreachable port), resolveProbeHost must
 	// return probeDNSError and must NOT consult the system fallback resolver.
@@ -176,12 +162,8 @@ func TestResolveProbeHostUsesProtectedDNSWithoutSystemFallback(t *testing.T) {
 
 	_, err = dDead.resolveProbeHost(context.Background(), "probe.example", 0)
 	var dnsErr *probeDNSError
-	if !errors.As(err, &dnsErr) {
-		t.Fatalf("expected probeDNSError, got %v", err)
-	}
-	if systemHits.Load() != 0 {
-		t.Fatalf("system fallback resolver was queried %d times", systemHits.Load())
-	}
+	require.ErrorAs(t, err, &dnsErr, "expected probeDNSError")
+	require.Zero(t, systemHits.Load(), "system fallback resolver was queried")
 }
 
 func TestProbeLiteralIPAndProtectedDNSFixture(t *testing.T) {
@@ -191,28 +173,21 @@ func TestProbeLiteralIPAndProtectedDNSFixture(t *testing.T) {
 	defer srv.Close()
 
 	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	// Start a minimal daemon engine with a direct outbound.
 	d := newDirectProbeDaemon(t)
 
 	// 1. Literal IP probe works even with d.dns == nil.
-	if _, err := d.probe(context.Background(), "direct", fmt.Sprintf("http://127.0.0.1:%s/generate_204", portStr)); err != nil {
-		t.Fatalf("literal IP probe failed: %v", err)
-	}
+	_, err = d.probe(context.Background(), "direct", fmt.Sprintf("http://127.0.0.1:%s/generate_204", portStr))
+	require.NoError(t, err, "literal IP probe failed")
 
 	// 2. Named probe with no protected DNS returns probeDNSError (unknown).
 	_, err = d.probe(context.Background(), "direct", fmt.Sprintf("http://probe.example:%s/generate_204", portStr))
 	var dnsErr *probeDNSError
-	if !errors.As(err, &dnsErr) {
-		t.Fatalf("expected probeDNSError without protected DNS, got %v", err)
-	}
+	require.ErrorAs(t, err, &dnsErr, "expected probeDNSError without protected DNS")
 
 	// 3. Named probe with local protected DNS fixture succeeds.
 	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
@@ -234,17 +209,14 @@ func TestProbeLiteralIPAndProtectedDNSFixture(t *testing.T) {
 	d.mu.Unlock()
 	t.Cleanup(func() { d.dns.Close() })
 
-	if _, err := d.probe(context.Background(), "direct", fmt.Sprintf("http://probe.example:%s/generate_204", portStr)); err != nil {
-		t.Fatalf("protected DNS probe failed: %v", err)
-	}
+	_, err = d.probe(context.Background(), "direct", fmt.Sprintf("http://probe.example:%s/generate_204", portStr))
+	require.NoError(t, err, "protected DNS probe failed")
 }
 
 func startTestUDPResolver(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := &dns.Server{PacketConn: pc, Handler: handler}
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
@@ -254,18 +226,14 @@ func startTestUDPResolver(t *testing.T, handler dns.HandlerFunc) string {
 func splitHostPort(t *testing.T, addr string) (string, uint16) {
 	t.Helper()
 	ap, err := netip.ParseAddrPort(addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return ap.Addr().String(), ap.Port()
 }
 
 func closedUDPPort(t *testing.T) uint16 {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, port := splitHostPort(t, pc.LocalAddr().String())
 	_ = pc.Close()
 	return port
@@ -286,9 +254,8 @@ func newMultiDirectProbeDaemon(t *testing.T, ids ...string) *Daemon {
 	}
 	d := &Daemon{}
 	raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[%s]}`, strings.Join(outbounds, ","))
-	if _, err := d.eng.Apply([]byte(raw)); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply([]byte(raw))
+	require.NoError(t, err)
 	t.Cleanup(func() { d.eng.Close() })
 	d.live.Store(cfg)
 	return d
@@ -326,18 +293,12 @@ func TestResolveProbeHostAcceptsMixedCaseQuestion(t *testing.T) {
 	t.Cleanup(func() { d.dns.Close() })
 
 	addr, err := d.resolveProbeHost(context.Background(), "probe.example", 0)
-	if err != nil {
-		t.Fatalf("mixed-case question was rejected: %v", err)
-	}
-	if addr.ip != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("resolved %v, want 127.0.0.1", addr.ip)
-	}
+	require.NoError(t, err, "mixed-case question was rejected")
+	require.Equal(t, netip.MustParseAddr("127.0.0.1"), addr.ip)
 
 	_, err = d.resolveProbeHost(context.Background(), "mismatch.example", 0)
 	var dnsErr *probeDNSError
-	if !errors.As(err, &dnsErr) {
-		t.Fatalf("expected probeDNSError for mismatched question name, got %v", err)
-	}
+	require.ErrorAs(t, err, &dnsErr, "expected probeDNSError for mismatched question name")
 }
 
 func TestProbeAllResolvesNamedTargetOncePerCycle(t *testing.T) {
@@ -349,13 +310,9 @@ func TestProbeAllResolvesNamedTargetOncePerCycle(t *testing.T) {
 	defer srv.Close()
 
 	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	probeURL := fmt.Sprintf("http://probe.example:%s/generate_204", portStr)
 	members := []string{"m1", "m2", "m3"}
 	d := newMultiDirectProbeDaemon(t, members...)
@@ -383,17 +340,13 @@ func TestProbeAllResolvesNamedTargetOncePerCycle(t *testing.T) {
 	t.Cleanup(func() { d.dns.Close() })
 
 	results := d.probeAll(context.Background(), members, model.Failover{URL: probeURL, Interval: 5}, 0)
-	if got := dnsHits.Load(); got != 1 {
-		t.Fatalf("DNS exchanges = %d, want 1", got)
-	}
-	if got := httpHits.Load(); got != int32(len(members)) {
-		t.Fatalf("HTTP probes = %d, want %d", got, len(members))
-	}
+	require.Equal(t, int32(1), dnsHits.Load(), "DNS exchanges")
+	require.Equal(t, int32(len(members)), httpHits.Load(), "HTTP probes")
 	for _, id := range members {
 		r, ok := results[id]
-		if !ok || r.err != nil || r.unknown {
-			t.Fatalf("member %s unexpected result: %+v (present=%v)", id, r, ok)
-		}
+		require.True(t, ok, "member %s missing from results", id)
+		require.NoError(t, r.err, "member %s unexpected result: %+v", id, r)
+		require.False(t, r.unknown, "member %s unexpected result: %+v", id, r)
 	}
 
 	// 2. On DNS failure for an uncached host, all members record unknown without starting outbound HTTP dials.
@@ -417,17 +370,13 @@ func TestProbeAllResolvesNamedTargetOncePerCycle(t *testing.T) {
 
 	uncachedURL := fmt.Sprintf("http://uncached.example:%s/generate_204", portStr)
 	results = d.probeAll(context.Background(), members, model.Failover{URL: uncachedURL, Interval: 5}, 0)
-	if got := failDNSHits.Load(); got != 1 {
-		t.Fatalf("failed DNS exchanges = %d, want 1", got)
-	}
-	if got := httpHits.Load(); got != 0 {
-		t.Fatalf("HTTP probes started on DNS failure = %d, want 0", got)
-	}
+	require.Equal(t, int32(1), failDNSHits.Load(), "failed DNS exchanges")
+	require.Zero(t, httpHits.Load(), "HTTP probes started on DNS failure")
 	for _, id := range members {
 		r, ok := results[id]
-		if !ok || !r.unknown || r.err == nil {
-			t.Fatalf("member %s expected unknown error, got %+v (present=%v)", id, r, ok)
-		}
+		require.True(t, ok, "member %s missing from results", id)
+		require.True(t, r.unknown, "member %s expected unknown error, got %+v", id, r)
+		require.Error(t, r.err, "member %s expected unknown error, got %+v", id, r)
 	}
 }
 
@@ -441,13 +390,9 @@ func TestProbeAllSeparatesDNSAndOutboundDeadlines(t *testing.T) {
 	defer srv.Close()
 
 	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	probeURL := fmt.Sprintf("http://probe.example:%s/generate_204", portStr)
 
 	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
@@ -473,31 +418,25 @@ func TestProbeAllSeparatesDNSAndOutboundDeadlines(t *testing.T) {
 	// 1. Slow-but-successful DNS (180ms < 300ms) still leaves the outbound its full
 	// 300ms budget (180ms < 300ms), even though combined time (360ms) exceeds 300ms.
 	res := d.probeAllWithTimeouts(context.Background(), []string{"vpn"}, probeURL, 0, 300*time.Millisecond, 300*time.Millisecond)
-	if r := res["vpn"]; r.err != nil || r.unknown {
-		t.Fatalf("slow-but-successful DNS caused outbound probe failure: %+v", r)
-	}
+	r := res["vpn"]
+	require.NoError(t, r.err, "slow-but-successful DNS caused outbound probe failure: %+v", r)
+	require.False(t, r.unknown, "slow-but-successful DNS caused outbound probe failure: %+v", r)
 	hs := map[string]*health{"vpn": {}}
 	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	hs["vpn"].record(res["vpn"].err == nil, res["vpn"].latency, errText(res["vpn"].err), t0)
-	if got := pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(time.Minute), 30*time.Second, 60*time.Second); got != "vpn" {
-		t.Fatalf("healthy outbound after slow DNS switched to %q", got)
-	}
+	require.Equal(t, "vpn", pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(time.Minute), 30*time.Second, 60*time.Second), "healthy outbound after slow DNS switched")
 
 	// 2. When DNS exceeds its bounded deadline for an uncached host, record
 	// unknown without starting outbound HTTP dials and never switch to Direct.
 	httpHits.Store(0)
 	uncachedURL := fmt.Sprintf("http://uncached-timeout.example:%s/generate_204", portStr)
 	res = d.probeAllWithTimeouts(context.Background(), []string{"vpn"}, uncachedURL, 0, 60*time.Millisecond, 300*time.Millisecond)
-	if r := res["vpn"]; !r.unknown || r.err == nil {
-		t.Fatalf("DNS timeout expected unknown error, got %+v", r)
-	}
-	if got := httpHits.Load(); got != 0 {
-		t.Fatalf("HTTP probe started after DNS timeout = %d, want 0", got)
-	}
+	r = res["vpn"]
+	require.True(t, r.unknown, "DNS timeout expected unknown error, got %+v", r)
+	require.Error(t, r.err, "DNS timeout expected unknown error, got %+v", r)
+	require.Zero(t, httpHits.Load(), "HTTP probe started after DNS timeout")
 	hs["vpn"].recordUnknown(errText(res["vpn"].err), t0.Add(10*time.Second))
-	if got := pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(5*time.Minute), 30*time.Second, 60*time.Second); got != "vpn" {
-		t.Fatalf("DNS timeout switched active chain to %q", got)
-	}
+	require.Equal(t, "vpn", pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(5*time.Minute), 30*time.Second, 60*time.Second), "DNS timeout switched active chain")
 }
 
 func TestProbeAllOnlyReusesCurrentDNSAnswer(t *testing.T) {
@@ -584,42 +523,41 @@ func TestProbeAllOnlyReusesCurrentDNSAnswer(t *testing.T) {
 			if !tt.cold {
 				r := probe(probeURL)
 				if tt.delayRoute {
-					if !r.unknown || r.err == nil || httpHits.Load() != 0 {
-						t.Fatalf("answer expired before first probe: %+v, HTTP hits=%d", r, httpHits.Load())
-					}
-				} else if r.err != nil || r.unknown || httpHits.Load() != 1 {
-					t.Fatalf("fresh DNS should allow one probe: %+v, HTTP hits=%d", r, httpHits.Load())
+					require.True(t, r.unknown, "answer expired before first probe: %+v, HTTP hits=%d", r, httpHits.Load())
+					require.Error(t, r.err, "answer expired before first probe: %+v, HTTP hits=%d", r, httpHits.Load())
+					require.Zero(t, httpHits.Load(), "answer expired before first probe: %+v", r)
+				} else {
+					require.NoError(t, r.err, "fresh DNS should allow one probe: %+v, HTTP hits=%d", r, httpHits.Load())
+					require.False(t, r.unknown, "fresh DNS should allow one probe: %+v, HTTP hits=%d", r, httpHits.Load())
+					require.Equal(t, int32(1), httpHits.Load(), "fresh DNS should allow one probe: %+v", r)
 				}
 			}
 			if tt.replaceDNS {
 				d.dns = newDNS()
 			}
 			if tt.changeHost {
-				if r := probe(strings.Replace(probeURL, "probe.example", "other.example", 1)); !r.unknown {
-					t.Fatalf("new hostname got a confirmed probe: %+v", r)
-				}
+				r := probe(strings.Replace(probeURL, "probe.example", "other.example", 1))
+				require.True(t, r.unknown, "new hostname got a confirmed probe: %+v", r)
 			}
 			dnsUp.Store(false)
 			httpHits.Store(0)
 			r := probe(probeURL)
 			if tt.warm {
-				if r.err != nil || r.unknown || httpHits.Load() != 1 {
-					t.Fatalf("still-valid answer should allow one warm probe: %+v, HTTP hits=%d", r, httpHits.Load())
-				}
+				require.NoError(t, r.err, "still-valid answer should allow one warm probe: %+v, HTTP hits=%d", r, httpHits.Load())
+				require.False(t, r.unknown, "still-valid answer should allow one warm probe: %+v, HTTP hits=%d", r, httpHits.Load())
+				require.Equal(t, int32(1), httpHits.Load(), "still-valid answer should allow one warm probe: %+v", r)
 				return
 			}
-			if !r.unknown || r.err == nil || httpHits.Load() != 0 {
-				t.Fatalf("want unknown without outbound probe: %+v, HTTP hits=%d", r, httpHits.Load())
-			}
+			require.True(t, r.unknown, "want unknown without outbound probe: %+v, HTTP hits=%d", r, httpHits.Load())
+			require.Error(t, r.err, "want unknown without outbound probe: %+v, HTTP hits=%d", r, httpHits.Load())
+			require.Zero(t, httpHits.Load(), "want unknown without outbound probe: %+v", r)
 			now := time.Now()
 			h := &health{}
 			if !tt.cold {
 				h.record(false, 0, "dial timeout", now.Add(-time.Minute))
 			}
 			h.recordUnknown(errText(r.err), now)
-			if got := pick([]string{"vpn", model.TargetDirect}, "vpn", map[string]*health{"vpn": h}, now, 30*time.Second, time.Minute); got != "vpn" {
-				t.Fatalf("unknown DNS switched the chain to %q", got)
-			}
+			require.Equal(t, "vpn", pick([]string{"vpn", model.TargetDirect}, "vpn", map[string]*health{"vpn": h}, now, 30*time.Second, time.Minute), "unknown DNS switched the chain")
 		})
 	}
 }
@@ -651,9 +589,7 @@ func TestProbeHostRejectsAnswerFromReplacedResolver(t *testing.T) {
 	for range 2 {
 		_, err := d.resolveProbeTarget(t.Context(), "http://probe.example/", 0)
 		var dnsErr *probeDNSError
-		if !errors.As(err, &dnsErr) {
-			t.Fatalf("expected unknown after resolver replacement, got %v", err)
-		}
+		require.ErrorAs(t, err, &dnsErr, "expected unknown after resolver replacement")
 	}
 }
 
@@ -694,9 +630,8 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 			d.failover.allDown = map[string]bool{}
 			oldCfg := d.cfg
 			raw := `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"vpn"},{"type":"direct","tag":"keep"},{"type":"direct","tag":"direct"},{"type":"selector","tag":"fc-vpn","outbounds":["vpn","direct"],"default":"vpn"}]}`
-			if _, err := d.eng.Apply([]byte(raw)); err != nil {
-				t.Fatal(err)
-			}
+			_, err := d.eng.Apply([]byte(raw))
+			require.NoError(t, err)
 			dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
 				resp := new(dns.Msg).SetReply(r)
 				resp.Answer = []dns.RR{&dns.A{
@@ -724,55 +659,51 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 			select {
 			case <-entered:
 			case <-ctx.Done():
-				t.Fatal("outbound HTTP probe never started")
+				require.FailNow(t, "outbound HTTP probe never started")
 			}
 
-			d.mu.Lock()
-			switch dependency {
-			case "engine":
-				// This publishes a distinct engine generation with the same chain.
-				restarted, err := d.eng.Apply([]byte(raw + "\n"))
-				if err != nil || !restarted {
-					d.mu.Unlock()
-					t.Fatalf("replace engine: restarted=%v, err=%v", restarted, err)
+			func() {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				switch dependency {
+				case "engine":
+					// This publishes a distinct engine generation with the same chain.
+					restarted, err := d.eng.Apply([]byte(raw + "\n"))
+					require.NoError(t, err, "replace engine: restarted=%v", restarted)
+					require.True(t, restarted, "replace engine: restarted=%v", restarted)
+				case "resolver":
+					d.dns = dnsfront.New(dnsfront.Config{})
+					t.Cleanup(func() { _ = d.dns.Close() })
+				case "config":
+					generation, resolver, targetGeneration := d.eng.Generation(), d.dns, d.failover.probeGenerationLocked()
+					next := d.cfg.Clone()
+					next.Revision = "fixture:new"
+					next.Connections[0].Disabled = true
+					d.cfg = next
+					d.live.Store(next)
+					require.True(t, d.eng.Generation() == generation, "config swap changed engine generation")
+					require.Same(t, resolver, d.dns, "config swap changed resolver")
+					require.Equal(t, targetGeneration, d.failover.probeGenerationLocked(), "config swap changed target generation")
 				}
-			case "resolver":
-				d.dns = dnsfront.New(dnsfront.Config{})
-				t.Cleanup(func() { _ = d.dns.Close() })
-			case "config":
-				generation, resolver, targetGeneration := d.eng.Generation(), d.dns, d.failover.probeGenerationLocked()
-				next := d.cfg.Clone()
-				next.Revision = "fixture:new"
-				next.Connections[0].Disabled = true
-				d.cfg = next
-				d.live.Store(next)
-				if d.eng.Generation() != generation || d.dns != resolver || d.failover.probeGenerationLocked() != targetGeneration {
-					d.mu.Unlock()
-					t.Fatal("config swap changed engine, resolver, or target generation")
-				}
-			}
-			d.mu.Unlock()
+			}()
 			close(replaced)
 			<-done
 			if dependency == "config" {
-				if oldCfg == d.cfg || oldCfg.Revision != "fixture:old" || oldCfg.Connections[0].Disabled ||
-					d.cfg.Revision != "fixture:new" || !d.cfg.Connections[0].Disabled {
-					t.Errorf("config swap aliased or mutated old snapshot: old=%+v new=%+v", oldCfg, d.cfg)
-				}
-				if keep := d.failover.healthLocked("keep"); keep == nil || (keep.checked.IsZero() && keep.probeChecked.IsZero()) {
-					t.Errorf("config swap cycle did not commit eligible keep health: %+v", keep)
+				assert.NotSame(t, oldCfg, d.cfg, "config swap aliased old snapshot")
+				assert.Equal(t, "fixture:old", oldCfg.Revision, "config swap mutated old snapshot")
+				assert.False(t, oldCfg.Connections[0].Disabled, "config swap mutated old snapshot")
+				assert.Equal(t, "fixture:new", d.cfg.Revision)
+				assert.True(t, d.cfg.Connections[0].Disabled)
+				keep := d.failover.healthLocked("keep")
+				if assert.NotNil(t, keep, "config swap cycle did not commit eligible keep health") {
+					assert.False(t, keep.checked.IsZero() && keep.probeChecked.IsZero(), "config swap cycle did not commit eligible keep health: %+v", keep)
 				}
 			} else {
-				if active := d.failover.activeLocked("vpn"); active != "vpn" {
-					t.Errorf("obsolete HTTP cycle switched selector to %q", active)
-				}
-				if d.failover.healthLocked("keep") != nil {
-					t.Errorf("rejected dependency cycle published keep health: %+v", d.failover.healthLocked("keep"))
-				}
+				assert.Equal(t, "vpn", d.failover.activeLocked("vpn"), "obsolete HTTP cycle switched selector")
+				assert.Nil(t, d.failover.healthLocked("keep"), "rejected dependency cycle published keep health")
 			}
-			if !h.checked.Equal(previous) || h.unknown {
-				t.Errorf("obsolete HTTP cycle changed last confirmed health: %+v", h)
-			}
+			assert.True(t, h.checked.Equal(previous), "obsolete HTTP cycle changed last confirmed health: %+v", h)
+			assert.False(t, h.unknown, "obsolete HTTP cycle changed last confirmed health: %+v", h)
 		})
 	}
 }
@@ -835,9 +766,7 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 			oldURL := strings.Replace(srv.URL, "127.0.0.1", "probe.example", 1) + "/old"
 			newURL := strings.TrimSuffix(oldURL, "/old") + "/new"
 			cfg.Failover = model.Failover{URL: oldURL, Interval: 1, DownAfter: 30, UpAfter: 60}
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
 			core, resolver := d.eng.Generation(), d.dns
 			oldGeneration := d.failover.probeGenerationLocked()
 			previous := time.Now().Add(-time.Minute)
@@ -862,7 +791,7 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 			select {
 			case <-entered:
 			case <-ctx.Done():
-				t.Fatal("old probe cycle never started")
+				require.FailNow(t, "old probe cycle never started")
 			}
 
 			draft := d.Config()
@@ -871,26 +800,20 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 			if mode == "rollback" {
 				fail := errors.New("fixture restore failure")
 				runner.errs = []error{fail}
-				if err := d.Apply(ctx, draft); !errors.Is(err, fail) {
-					t.Fatalf("want firewall failure, got %v", err)
-				}
+				require.ErrorIs(t, d.Apply(ctx, draft), fail, "want firewall failure")
 				wantURL = oldURL
 			} else {
-				if err := d.Apply(ctx, draft); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, d.Apply(ctx, draft))
 				if mode == "change back" {
 					draft = d.Config()
 					draft.Failover.URL = oldURL
-					if err := d.Apply(ctx, draft); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, d.Apply(ctx, draft))
 					wantURL = oldURL
 				}
 			}
-			if d.eng.Generation() != core || d.dns != resolver || d.Config().Failover.URL != wantURL {
-				t.Fatal("URL-only Apply must keep the same core and resolver and expose the committed URL")
-			}
+			require.True(t, d.eng.Generation() == core, "URL-only Apply must keep the same core")
+			require.Same(t, resolver, d.dns, "URL-only Apply must keep the same resolver")
+			require.Equal(t, wantURL, d.Config().Failover.URL, "URL-only Apply must expose the committed URL")
 
 			if mode != "rollback" {
 				close(release)
@@ -899,31 +822,30 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 			wantHTTPHits := int32(1)
 			if mode == "late DNS" {
 				wantHTTPHits = 0
-				if !oldResult.unknown || oldResult.err == nil {
-					t.Errorf("late DNS supplied a target for the obsolete cycle: %+v", oldResult)
-				}
+				assert.True(t, oldResult.unknown, "late DNS supplied a target for the obsolete cycle: %+v", oldResult)
+				assert.Error(t, oldResult.err, "late DNS supplied a target for the obsolete cycle: %+v", oldResult)
 			}
 			st := d.Status(t.Context())
-			if got := st.Failover["vpn"].Active; got != "vpn" {
-				t.Errorf("obsolete target switched selector to %q", got)
-			}
+			assert.Equal(t, "vpn", st.Failover["vpn"].Active, "obsolete target switched selector")
 			got, ok := st.Health["vpn"]
 			if mode == "rollback" {
-				if !ok || !got.Checked.Equal(previous) || got.Error != "old target failure" {
-					t.Errorf("rejected target erased the original health: %+v", got)
-				}
-			} else if ok {
-				t.Errorf("old target health survived URL change: %+v", got)
+				assert.True(t, ok, "rejected target erased the original health")
+				assert.True(t, got.Checked.Equal(previous), "rejected target erased the original health: %+v", got)
+				assert.Equal(t, "old target failure", got.Error, "rejected target erased the original health: %+v", got)
+			} else {
+				assert.False(t, ok, "old target health survived URL change: %+v", got)
 			}
 
 			dnsUp.Store(false)
 			r := d.probeAllWithTimeouts(t.Context(), []string{"vpn"}, wantURL, d.failover.probeGenerationLocked(), time.Second, time.Second)["vpn"]
 			if mode == "rollback" {
-				if r.err != nil || r.unknown || httpHits.Load() != 2 {
-					t.Errorf("rollback lost original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
-				}
-			} else if !r.unknown || r.err == nil || httpHits.Load() != wantHTTPHits {
-				t.Errorf("changed URL reused original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
+				assert.NoError(t, r.err, "rollback lost original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
+				assert.False(t, r.unknown, "rollback lost original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
+				assert.Equal(t, int32(2), httpHits.Load(), "rollback lost original target cache: %+v", r)
+			} else {
+				assert.True(t, r.unknown, "changed URL reused original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
+				assert.Error(t, r.err, "changed URL reused original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
+				assert.Equal(t, wantHTTPHits, httpHits.Load(), "changed URL reused original target cache: %+v", r)
 			}
 		})
 	}
@@ -942,9 +864,8 @@ func TestManualDNSRecoveryFromBackup(t *testing.T) {
 	}}
 	d.failover.setActiveLocked("feed", "b")
 	_, targets := d.dnsRecoveryChainLocked()
-	if !slices.Equal(targets, []string{"b", "a", "c"}) || !slices.Equal(d.subscriptions.subChains[0].ManualOrder, []string{"a", "c", "b"}) {
-		t.Fatalf("recovery targets %v, configured order %v", targets, d.subscriptions.subChains[0].ManualOrder)
-	}
+	require.Equal(t, []string{"b", "a", "c"}, targets, "recovery targets")
+	require.Equal(t, []string{"a", "c", "b"}, d.subscriptions.subChains[0].ManualOrder, "configured order")
 }
 
 func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
@@ -1011,9 +932,8 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 			installOutbounds := func(a, b string) {
 				t.Helper()
 				raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[%s,%s,{"type":"direct","tag":"direct"},{"type":"direct","tag":"unrelated"},{"type":"selector","tag":"fc-vpnA","outbounds":["%s"],"default":"vpnA"},{"type":"selector","tag":"fc-unrelated","outbounds":["unrelated","vpnA","direct"],"default":"vpnA"}]}`, a, b, strings.Join(chain, `","`))
-				if _, err := d.eng.Apply([]byte(raw)); err != nil {
-					t.Fatal(err)
-				}
+				_, err := d.eng.Apply([]byte(raw))
+				require.NoError(t, err)
 			}
 			good := func(id string) string { return fmt.Sprintf(`{"type":"direct","tag":%q}`, id) }
 			bad := func(id string) string {
@@ -1026,7 +946,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				if sel, isSelector := out.(adapter.OutboundGroup); ok && isSelector {
 					return sel.Selected("tcp").Tag()
 				}
-				t.Fatalf("missing selector %s", tag)
+				require.FailNowf(t, "missing selector", "%s", tag)
 				return ""
 			}
 
@@ -1057,9 +977,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				d.cfg.DNS.Connection = "feed"
 			}
 			if tt.restartDNS {
-				if err := d.startDNS(0); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, d.startDNS(0))
 			} else {
 				// The strict fixture simulates VPN transport at the local upstream;
 				// no DNS fallback is configured on this server.
@@ -1079,15 +997,14 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				d.mu.Unlock()
 				return results
 			}
-			if results := probe(time.Now()); results["vpnA"].err != nil || results["vpnB"].err != nil {
-				t.Fatalf("initial protected DNS/HTTP cycle failed: vpnA=%v vpnB=%v", results["vpnA"].err, results["vpnB"].err)
-			}
+			initResults := probe(time.Now())
+			require.NoError(t, initResults["vpnA"].err, "initial protected DNS/HTTP cycle failed")
+			require.NoError(t, initResults["vpnB"].err, "initial protected DNS/HTTP cycle failed")
 			if tt.restartDNS {
 				old := d.dns
 				d.closeDNSLocked()
-				if err := d.startDNS(0); err != nil || d.dns == old {
-					t.Fatalf("same-policy DNS restart failed: %v", err)
-				}
+				require.NoError(t, d.startDNS(0), "same-policy DNS restart failed")
+				require.NotSame(t, old, d.dns, "same-policy DNS restart did not replace resolver")
 			}
 			vpnADead.Store(true)
 			b := good("vpnB")
@@ -1101,54 +1018,42 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				firstAt = time.Time{} // the strict expiry case commits with the receipt clock
 			}
 			first := probe(firstAt)
-			if got := selected("fc-vpnA"); got != "vpnA" {
-				t.Fatalf("switched before down_after to %q", got)
-			}
+			require.Equal(t, "vpnA", selected("fc-vpnA"), "switched before down_after")
 			threshold, followup := now.Add(4*time.Second), now.Add(5*time.Second)
 			if tt.expire {
-				if first["vpnA"].unknown || first["vpnA"].err == nil || first["vpnB"].err != nil {
-					t.Fatalf("expected a real failure with a still-valid answer: %+v", first)
-				}
+				require.False(t, first["vpnA"].unknown, "expected a real failure with a still-valid answer: %+v", first)
+				require.Error(t, first["vpnA"].err, "expected a real failure with a still-valid answer: %+v", first)
+				require.NoError(t, first["vpnB"].err, "expected a real failure with a still-valid answer: %+v", first)
 				downAt := d.failover.healthLocked("vpnA").since.Add(time.Duration(d.cfg.Failover.DownAfter) * time.Second)
 				time.Sleep(time.Duration(tt.ttl) * time.Second)
 				probe(time.Time{})
-				if got := selected("fc-vpnA"); got != "vpnA" {
-					t.Fatalf("expired DNS triggered an early switch before down_after: %q", got)
-				}
+				require.Equal(t, "vpnA", selected("fc-vpnA"), "expired DNS triggered an early switch before down_after")
 				time.Sleep(time.Until(downAt.Add(25 * time.Millisecond)))
 				threshold, followup = time.Time{}, time.Time{}
 			}
 			results := probe(threshold)
-			if tt.manualFeed && results["unrelated"].recovery != recoveryNone {
-				t.Fatal("recovery probed a member outside the manual order")
+			if tt.manualFeed {
+				require.Equal(t, recoveryNone, results["unrelated"].recovery, "recovery probed a member outside the manual order")
 			}
 			wantUnrelated := "vpnA"
 			if !tt.expire && tt.ttl > 0 && !tt.restartDNS {
 				wantUnrelated = "unrelated" // ordinary fresh evidence still applies to all chains
 			}
-			if got := selected("fc-unrelated"); got != wantUnrelated {
-				t.Errorf("unrelated shared chain selected %q, want %q", got, wantUnrelated)
-			}
+			assert.Equal(t, wantUnrelated, selected("fc-unrelated"), "unrelated shared chain")
 			if wantUnrelated == "vpnA" {
 				for _, id := range ids {
-					if !d.failover.healthLocked(id).unknown {
-						t.Errorf("stale cycle reported confirmed general health for %s", id)
-					}
+					assert.True(t, d.failover.healthLocked(id).unknown, "stale cycle reported confirmed general health for %s", id)
 				}
 			}
 			if tt.allDead || tt.routerBackup {
-				if got := selected("fc-vpnA"); got != "vpnA" {
-					t.Fatalf("cycle with no eligible VPN backup switched to %q: %+v", got, results)
-				}
+				require.Equal(t, "vpnA", selected("fc-vpnA"), "cycle with no eligible VPN backup switched: %+v", results)
 				return
 			}
-			if got := selected("fc-vpnA"); got != "vpnB" {
-				t.Fatalf("failover deadlocked on %q instead of switching to vpnB: %+v", got, results)
-			}
+			require.Equal(t, "vpnB", selected("fc-vpnA"), "failover deadlocked instead of switching to vpnB: %+v", results)
 			before := dnsSuccess.Load()
-			if results := probe(followup); results["vpnB"].err != nil || dnsSuccess.Load() <= before {
-				t.Fatalf("protected DNS did not recover after selecting vpnB: %+v", results)
-			}
+			followupResults := probe(followup)
+			require.NoError(t, followupResults["vpnB"].err, "protected DNS did not recover after selecting vpnB: %+v", followupResults)
+			require.Greater(t, dnsSuccess.Load(), before, "protected DNS did not recover after selecting vpnB: %+v", followupResults)
 		})
 	}
 }

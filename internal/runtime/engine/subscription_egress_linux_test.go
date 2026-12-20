@@ -4,7 +4,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/publicip"
@@ -42,34 +42,24 @@ func TestSubscriptionEgressLinuxSocketBinding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			device, err := publicip.EgressDevice(t.Context(), netip.MustParseAddr(tc.ip), tc.lan)
-			if tc.allow && (err != nil || device == "") {
-				t.Fatalf("EgressDevice(%s) = %q, %v; want allowed", tc.ip, device, err)
-			}
-			if !tc.allow && !errors.Is(err, publicip.ErrEgressNotAllowed) {
-				t.Fatalf("EgressDevice(%s) = %q, %v; want ErrEgressNotAllowed", tc.ip, device, err)
+			if tc.allow {
+				require.NoError(t, err, "EgressDevice(%s)", tc.ip)
+				require.NotEmpty(t, device, "EgressDevice(%s)", tc.ip)
+			} else {
+				require.ErrorIs(t, err, publicip.ErrEgressNotAllowed, "EgressDevice(%s) = %q", tc.ip, device)
 			}
 		})
 	}
 
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.IPPROTO_UDP)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	file := os.NewFile(uintptr(fd), "subscription-egress-udp")
 	defer file.Close()
 	raw, err := file.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := publicip.BindEgress(t.Context(), netip.MustParseAddr("203.0.113.2"), []string{"srslan"}, raw); err != nil {
-		t.Fatalf("BindEgress UDP: %v", err)
-	}
-	if err := publicip.VerifySocketDevice(raw, "srswan"); err != nil {
-		t.Fatalf("VerifySocketDevice(srswan): %v", err)
-	}
-	if err := publicip.VerifySocketDevice(raw, "srslan"); !errors.Is(err, publicip.ErrEgressNotAllowed) {
-		t.Fatalf("VerifySocketDevice(srslan): got %v, want ErrEgressNotAllowed", err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, publicip.BindEgress(t.Context(), netip.MustParseAddr("203.0.113.2"), []string{"srslan"}, raw), "BindEgress UDP")
+	require.NoError(t, publicip.VerifySocketDevice(raw, "srswan"), "VerifySocketDevice(srswan)")
+	require.ErrorIs(t, publicip.VerifySocketDevice(raw, "srslan"), publicip.ErrEgressNotAllowed, "VerifySocketDevice(srslan)")
 	var _ syscall.RawConn = raw
 }
 
@@ -90,16 +80,13 @@ func TestSubscriptionEgressLinuxProductionDialer(t *testing.T) {
 	)
 
 	for _, rawIP := range []string{wanPeerIP, routerWANIP, onLinkWANIP, routerLAN6, onLinkLAN6} {
-		if !publicip.Allowed(netip.MustParseAddr(rawIP)) {
-			t.Fatalf("fixture IP %s must pass publicip.Allowed", rawIP)
-		}
+		require.True(t, publicip.Allowed(netip.MustParseAddr(rawIP)), "fixture IP %s must pass publicip.Allowed", rawIP)
 	}
 
 	runIP := func(args ...string) {
 		t.Helper()
-		if out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput(); err != nil {
-			t.Fatalf("ip %v: %v: %s", args, err, out)
-		}
+		out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput()
+		require.NoError(t, err, "ip %v: %s", args, out)
 	}
 
 	runIP("netns", "add", peerNS)
@@ -124,9 +111,7 @@ func TestSubscriptionEgressLinuxProductionDialer(t *testing.T) {
 
 	// Listen on the router-owned WAN IP to prove rejection happens before connect.
 	localTCP, err := net.Listen("tcp4", routerWANIP+":0")
-	if err != nil {
-		t.Fatalf("listen router WAN: %v", err)
-	}
+	require.NoError(t, err, "listen router WAN")
 	t.Cleanup(func() { _ = localTCP.Close() })
 	var localAccepted atomic.Int32
 	go func() {
@@ -143,73 +128,50 @@ func TestSubscriptionEgressLinuxProductionDialer(t *testing.T) {
 
 	e := &Engine{}
 	t.Cleanup(func() { _ = e.Close() })
-	if _, err := e.Apply([]byte(`{
+	_, err = e.Apply([]byte(`{
 		"log":{"disabled":true},
 		"outbounds":[{"type":"subscription-egress","tag":"guard","lan_interfaces":["` + lanDev + `"]}]
-	}`)); err != nil {
-		t.Fatalf("Engine.Apply: %v", err)
-	}
+	}`))
+	require.NoError(t, err, "Engine.Apply")
 	out, baseCtx, ok := e.Outbound("guard")
-	if !ok {
-		t.Fatal("missing subscription-egress outbound")
-	}
+	require.True(t, ok, "missing subscription-egress outbound")
 	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 
 	// Allowed WAN TCP path succeeds and exchanges data over the bound socket.
 	wanAddr := netip.MustParseAddr(wanPeerIP)
 	tcpConn, err := out.DialContext(ctx, "tcp", M.SocksaddrFrom(wanAddr, tcpPort))
-	if err != nil {
-		t.Fatalf("WAN TCP dial: %v", err)
-	}
+	require.NoError(t, err, "WAN TCP dial")
 	defer tcpConn.Close()
 	_ = tcpConn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := tcpConn.Write([]byte("ping")); err != nil {
-		t.Fatalf("WAN TCP write: %v", err)
-	}
+	_, err = tcpConn.Write([]byte("ping"))
+	require.NoError(t, err, "WAN TCP write")
 	buf := make([]byte, 4)
-	if _, err := io.ReadFull(tcpConn, buf); err != nil {
-		t.Fatalf("WAN TCP read: %v", err)
-	}
-	if string(buf) != "pong" {
-		t.Fatalf("WAN TCP reply = %q, want pong", buf)
-	}
+	_, err = io.ReadFull(tcpConn, buf)
+	require.NoError(t, err, "WAN TCP read")
+	require.Equal(t, "pong", string(buf), "WAN TCP reply")
 
 	// Allowed WAN connected UDP path succeeds.
 	udpConn, err := out.DialContext(ctx, "udp", M.SocksaddrFrom(wanAddr, udpPort))
-	if err != nil {
-		t.Fatalf("WAN UDP dial: %v", err)
-	}
+	require.NoError(t, err, "WAN UDP dial")
 	defer udpConn.Close()
 	_ = udpConn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := udpConn.Write([]byte("ping")); err != nil {
-		t.Fatalf("WAN UDP write: %v", err)
-	}
+	_, err = udpConn.Write([]byte("ping"))
+	require.NoError(t, err, "WAN UDP write")
 	n, err := udpConn.Read(buf)
-	if err != nil {
-		t.Fatalf("WAN UDP read: %v", err)
-	}
-	if string(buf[:n]) != "pong" {
-		t.Fatalf("WAN UDP reply = %q, want pong", buf[:n])
-	}
+	require.NoError(t, err, "WAN UDP read")
+	require.Equal(t, "pong", string(buf[:n]), "WAN UDP reply")
 
 	// Allowed WAN unconnected UDP path succeeds via ListenPacket + WriteTo.
 	pkt, err := out.ListenPacket(ctx, M.SocksaddrFrom(wanAddr, udpPort))
-	if err != nil {
-		t.Fatalf("WAN ListenPacket: %v", err)
-	}
+	require.NoError(t, err, "WAN ListenPacket")
 	defer pkt.Close()
 	_ = pkt.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := pkt.WriteTo([]byte("ping"), M.SocksaddrFrom(wanAddr, udpPort)); err != nil {
-		t.Fatalf("WAN WriteTo: %v", err)
-	}
+	_, err = pkt.WriteTo([]byte("ping"), M.SocksaddrFrom(wanAddr, udpPort))
+	require.NoError(t, err, "WAN WriteTo")
 	n, _, err = pkt.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("WAN ReadFrom: %v", err)
-	}
-	if string(buf[:n]) != "pong" {
-		t.Fatalf("WAN packet reply = %q, want pong", buf[:n])
-	}
+	require.NoError(t, err, "WAN ReadFrom")
+	require.Equal(t, "pong", string(buf[:n]), "WAN packet reply")
 
 	// Rejected router-owned WAN, on-link WAN, and LAN global IPv6 paths are
 	// blocked before connect/send on TCP, UDP, ListenPacket, and WriteTo.
@@ -229,61 +191,48 @@ func TestSubscriptionEgressLinuxProductionDialer(t *testing.T) {
 			if c != nil {
 				_ = c.Close()
 			}
-			if !errors.Is(err, errSubscriptionDestination) {
-				t.Fatalf("%s %s: got %v, want errSubscriptionDestination", network, tc.name, err)
-			}
+			require.ErrorIs(t, err, errSubscriptionDestination, "%s %s", network, tc.name)
 		}
 		p, err := out.ListenPacket(ctx, dst)
 		if p != nil {
 			_ = p.Close()
 		}
-		if !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("ListenPacket %s: got %v, want errSubscriptionDestination", tc.name, err)
-		}
-		if _, err := pkt.WriteTo([]byte("nope"), dst); !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("WriteTo %s: got %v, want errSubscriptionDestination", tc.name, err)
-		}
+		require.ErrorIs(t, err, errSubscriptionDestination, "ListenPacket %s", tc.name)
+		_, err = pkt.WriteTo([]byte("nope"), dst)
+		require.ErrorIs(t, err, errSubscriptionDestination, "WriteTo %s", tc.name)
 	}
-	if got := localAccepted.Load(); got != 0 {
-		t.Fatalf("router WAN listener accepted %d connections, want 0", got)
-	}
+	require.Zero(t, localAccepted.Load(), "router WAN listener accepted connections")
 }
 
 func startSubscriptionEgressPeerServers(t *testing.T, peerNS, bindIP string) (tcpPort, udpPort uint16) {
 	t.Helper()
 	peer, err := os.Open("/run/netns/" + peerNS)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer peer.Close()
 
 	runtime.LockOSThread()
 	home, err := os.Open("/proc/thread-self/ns/net")
 	if err != nil {
 		runtime.UnlockOSThread()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	defer home.Close()
 
 	if err := unix.Setns(int(peer.Fd()), unix.CLONE_NEWNET); err != nil {
 		runtime.UnlockOSThread()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	defer func() {
-		if err := unix.Setns(int(home.Fd()), unix.CLONE_NEWNET); err != nil {
-			t.Fatalf("restore namespace: %v", err)
-		}
+		require.NoError(t, unix.Setns(int(home.Fd()), unix.CLONE_NEWNET), "restore namespace")
 		runtime.UnlockOSThread()
 	}()
 
 	tcpLn, err := net.Listen("tcp4", bindIP+":0")
-	if err != nil {
-		t.Fatalf("peer TCP listen: %v", err)
-	}
+	require.NoError(t, err, "peer TCP listen")
 	udpConn, err := net.ListenPacket("udp4", bindIP+":0")
 	if err != nil {
 		_ = tcpLn.Close()
-		t.Fatalf("peer UDP listen: %v", err)
+		require.NoError(t, err, "peer UDP listen")
 	}
 
 	t.Cleanup(func() {

@@ -14,6 +14,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestJournalRouteOutcomeRegression(t *testing.T) {
@@ -107,23 +109,19 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 				Source: M.SocksaddrFrom(client, 5150), Network: "tcp",
 				Destination: tt.destination, DestinationAddresses: tt.addresses,
 			}, rule, tt.selection)
-			if got != tt.wantExit {
-				t.Errorf("accounting exit = %q, want %q", got, tt.wantExit)
-			}
+			assert.Equal(t, tt.wantExit, got, "accounting exit")
 			entries := d.Journal(journal.Routes).Find(journal.Query{}, nil).Entries
-			if len(entries) != 1 {
-				t.Fatalf("journal entries = %d, want 1", len(entries))
-			}
+			require.Len(t, entries, 1, "journal entries")
 			e := entries[0]
-			if e.Outbound != tt.wantExit || e.Rule != tt.wantRule || e.RuleRaw != tt.raw {
-				t.Errorf("journal exit/rule/raw = %q / %q / %q, want %q / %q / %q",
-					e.Outbound, e.Rule, e.RuleRaw, tt.wantExit, tt.wantRule, tt.raw)
-			}
-			if e.DestinationPort != 443 || e.Host != tt.wantHost || e.IP != tt.wantIP ||
-				e.Client != "192.0.2.10:5150" || e.ClientName != "Synthetic client" || e.Network != "tcp" {
-				t.Errorf("journal endpoint data = %+v, want %s/%s:443 from Synthetic client at 192.0.2.10:5150 over tcp",
-					e, tt.wantHost, tt.wantIP)
-			}
+			assert.Equal(t, tt.wantExit, e.Outbound, "journal exit")
+			assert.Equal(t, tt.wantRule, e.Rule, "journal rule")
+			assert.Equal(t, tt.raw, e.RuleRaw, "journal raw rule")
+			assert.Equal(t, uint16(443), e.DestinationPort, "journal endpoint data: %+v", e)
+			assert.Equal(t, tt.wantHost, e.Host, "journal endpoint data: %+v", e)
+			assert.Equal(t, tt.wantIP, e.IP, "journal endpoint data: %+v", e)
+			assert.Equal(t, "192.0.2.10:5150", e.Client, "journal endpoint data: %+v", e)
+			assert.Equal(t, "Synthetic client", e.ClientName, "journal endpoint data: %+v", e)
+			assert.Equal(t, "tcp", e.Network, "journal endpoint data: %+v", e)
 		})
 	}
 
@@ -161,26 +159,21 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 			d.mu.Unlock()
 			select {
 			case <-done:
-				t.Fatal("routing callback blocked while the daemon lock was held")
+				require.Fail(t, "routing callback blocked while the daemon lock was held")
 			case <-time.After(5 * time.Second):
-				t.Fatal("routing callback did not finish even after releasing the daemon lock")
+				require.Fail(t, "routing callback did not finish even after releasing the daemon lock")
 			}
 		}
 		d.apply.activeRouteMetadata.Store(candidate)
 		record()
 		entries := d.Journal(journal.Routes).Find(journal.Query{}, nil).Entries
-		if len(entries) != count+2 {
-			t.Fatalf("journal entries = %d, want %d", len(entries), count+2)
-		}
-		if entries[0].Outbound != bound || entries[len(entries)-1].Outbound != "direct" {
-			t.Fatalf("newest and oldest exits = %q, %q, want %q, direct",
-				entries[0].Outbound, entries[len(entries)-1].Outbound, bound)
-		}
+		require.Len(t, entries, count+2, "journal entries")
+		require.Equal(t, bound, entries[0].Outbound, "newest exit")
+		require.Equal(t, "direct", entries[len(entries)-1].Outbound, "oldest exit")
 		for _, e := range entries {
-			if !(e.Outbound == "direct" && e.Rule == "group \u00abAdmitted group\u00bb" ||
-				e.Outbound == bound && e.Rule == "group \u00abCandidate group\u00bb") {
-				t.Fatalf("exit %q and explanation %q did not come from a single published generation", e.Outbound, e.Rule)
-			}
+			require.True(t, e.Outbound == "direct" && e.Rule == "group \u00abAdmitted group\u00bb" ||
+				e.Outbound == bound && e.Rule == "group \u00abCandidate group\u00bb",
+				"exit %q and explanation %q did not come from a single published generation", e.Outbound, e.Rule)
 		}
 	})
 }

@@ -2,9 +2,10 @@ package netfilter
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTTextOwnershipLookupContract(t *testing.T) {
@@ -15,12 +16,8 @@ func TestNFTTextOwnershipLookupContract(t *testing.T) {
 			command: "table ip keenproxy { # handle 42\n\n\tflags dormant\n\tcomment \"keenproxy-managed-v1\"\n}\n",
 		}}
 		f := &Firewall{Run: r}
-		if err := f.checkNFTTextOwnership(t.Context(), 42); err != nil {
-			t.Fatalf("owned table lookup = %v; want success", err)
-		}
-		if want := []nftTestCall{{args: command}}; !slices.Equal(r.calls, want) {
-			t.Fatalf("lookup calls = %v; want %v", r.calls, want)
-		}
+		require.NoError(t, f.checkNFTTextOwnership(t.Context(), 42))
+		require.Equal(t, []nftTestCall{{args: command}}, r.calls, "lookup calls")
 	})
 
 	t.Run("capture failure retains cause", func(t *testing.T) {
@@ -28,11 +25,8 @@ func TestNFTTextOwnershipLookupContract(t *testing.T) {
 		r := &nftTestRunner{errs: map[string]error{command: cause}}
 		f := &Firewall{Run: r}
 		err := f.checkNFTTextOwnership(t.Context(), 42)
-		if !errors.Is(err, cause) || !strings.HasPrefix(err.Error(), "inspect nft table ownership: ") {
-			t.Fatalf("lookup error = %v; want ownership diagnostic wrapping %v", err, cause)
-		}
-		if want := []nftTestCall{{args: command}}; !slices.Equal(r.calls, want) {
-			t.Fatalf("lookup calls = %v; want %v", r.calls, want)
-		}
+		require.ErrorIs(t, err, cause)
+		require.True(t, strings.HasPrefix(err.Error(), "inspect nft table ownership: "), "lookup error = %v", err)
+		require.Equal(t, []nftTestCall{{args: command}}, r.calls, "lookup calls")
 	})
 }

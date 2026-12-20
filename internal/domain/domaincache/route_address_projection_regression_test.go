@@ -3,11 +3,11 @@ package domaincache
 import (
 	"fmt"
 	"net/netip"
-	"reflect"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestRouteAddressProjectionRegression(t *testing.T) {
@@ -17,10 +17,9 @@ func TestRouteAddressProjectionRegression(t *testing.T) {
 	check := func(t *testing.T, m *dns.Msg, elapsed time.Duration, want []netip.Addr, wantCacheable, wantOverLimit bool) {
 		t.Helper()
 		got, cacheable, overLimit := RouteAddresses(query, m, received, received.Add(elapsed))
-		if !reflect.DeepEqual(got, want) || cacheable != wantCacheable || overLimit != wantOverLimit {
-			t.Errorf("route addresses = %v, cacheable = %t, over limit = %t; want %v, %t, %t",
-				got, cacheable, overLimit, want, wantCacheable, wantOverLimit)
-		}
+		assert.Equal(t, want, got, "route addresses")
+		assert.Equal(t, wantCacheable, cacheable, "cacheable")
+		assert.Equal(t, wantOverLimit, overLimit, "over limit")
 	}
 
 	t.Run("terminal_wire_order", func(t *testing.T) {

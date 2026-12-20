@@ -2,9 +2,9 @@ package api
 
 import (
 	"errors"
-	"maps"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 )
 
@@ -24,14 +24,13 @@ func TestRouterInterfaceIncompleteDefaultRoutes(t *testing.T) {
 				case netlink.FAMILY_V6:
 					visit(netlink.Route{LinkIndex: 22})
 				default:
-					t.Fatalf("unexpected address family: %d", family)
+					require.Failf(t, "unexpected address family", "family: %d", family)
 				}
 				return nil
 			})
 			want := map[int]bool{11: true, 22: true}
-			if complete || !maps.Equal(defaults, want) {
-				t.Fatalf("default routes = %v, complete = %t; want %v, incomplete", defaults, complete, want)
-			}
+			require.False(t, complete, "default routes = %v, want incomplete", defaults)
+			require.Equal(t, want, defaults, "default routes")
 		})
 	}
 }

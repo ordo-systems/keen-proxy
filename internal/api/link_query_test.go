@@ -5,10 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The panel validates the whole draft before staging a detoured connection
@@ -45,15 +46,14 @@ func TestMalformedDetouredLinksStageWhileSwitchedOff(t *testing.T) {
 		s, d := newServer()
 		d.cfg.Connections = step.connections
 		raw, err := json.Marshal(d.cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
-		if step.rejects == "" && w.Code != http.StatusOK {
-			t.Fatalf("%s: expected HTTP 200, got %d: %s", step.name, w.Code, w.Body)
-		}
-		if step.rejects != "" && (w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), step.rejects) || strings.Contains(w.Body.String(), "a;b")) {
-			t.Fatalf("%s: expected a rejection naming %s without the query, got %d: %s", step.name, step.rejects, w.Code, w.Body)
+		if step.rejects == "" {
+			require.Equal(t, http.StatusOK, w.Code, "%s: body %s", step.name, w.Body)
+		} else {
+			require.Equal(t, http.StatusUnprocessableEntity, w.Code, "%s: body %s", step.name, w.Body)
+			require.Contains(t, w.Body.String(), step.rejects, "%s: expected a rejection naming %s", step.name, step.rejects)
+			require.NotContains(t, w.Body.String(), "a;b", "%s: expected a rejection without the query", step.name)
 		}
 	}
 }
@@ -71,20 +71,18 @@ func TestMalformedLinkQueryDraftAndImportRequireExactSavedEntry(t *testing.T) {
 			check := func(path, body string, want int, reason string) {
 				t.Helper()
 				w := do(t, h, http.MethodPost, path, body, auth.token, lan)
-				if w.Code != want || !strings.Contains(w.Body.String(), reason) {
-					t.Errorf("%s: expected %d and %q, got %d: %s", path, want, reason, w.Code, w.Body)
-				}
-				if want >= 400 && (strings.Contains(w.Body.String(), escape) ||
-					strings.Contains(w.Body.String(), "fixture-link-password") || strings.Contains(w.Body.String(), "vpn.example.test")) {
-					t.Errorf("%s: response exposed the rejected link or parser details: %s", path, w.Body)
+				assert.Equal(t, want, w.Code, "%s: body %s", path, w.Body)
+				assert.Contains(t, w.Body.String(), reason, "%s: body %s", path, w.Body)
+				if want >= 400 {
+					assert.NotContains(t, w.Body.String(), escape, "%s: response exposed the rejected link or parser details: %s", path, w.Body)
+					assert.NotContains(t, w.Body.String(), "fixture-link-password", "%s: response exposed the rejected link or parser details: %s", path, w.Body)
+					assert.NotContains(t, w.Body.String(), "vpn.example.test", "%s: response exposed the rejected link or parser details: %s", path, w.Body)
 				}
 			}
 			validate := func(cn model.Connection, want int, reason string) {
 				t.Helper()
 				raw, err := json.Marshal(model.Config{Connections: []model.Connection{cn}})
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				check("/api/config/validate", string(raw), want, reason)
 			}
 			const reason = `link has a malformed query; correct the link and apply`

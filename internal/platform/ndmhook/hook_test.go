@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var quietLog = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -19,25 +22,15 @@ var quietLog = slog.New(slog.NewTextHandler(io.Discard, nil))
 func fixture(t *testing.T) paths {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "ndmh-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	p := paths{Core: filepath.Join(dir, "ndm.sock"), HookDir: filepath.Join(dir, "ndm", "netfilter.d"), StateDir: filepath.Join(dir, "run"), Binary: filepath.Join(dir, "absent-binary"), Config: filepath.Join(dir, "config.yaml")}
-	if err := os.WriteFile(p.Config, []byte("synthetic config"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Dir(p.HookDir), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(p.Config, []byte("synthetic config"), 0600))
+	require.NoError(t, os.Mkdir(filepath.Dir(p.HookDir), 0700))
 	core, err := net.ListenUnix("unix", &net.UnixAddr{Name: p.Core, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { core.Close() })
 	return p
 }
@@ -47,9 +40,8 @@ func runHook(t *testing.T, path, family, table string) {
 	cmd := exec.Command("/bin/sh", path)
 	// No executable lookup is available: the callback must use shell builtins.
 	cmd.Env = []string{"PATH=/nonexistent", "type=" + family, "table=" + table}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("hook failed: %v %s", err, out)
-	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "hook failed: %s", out)
 }
 
 func TestShellCallbackFiltersEventsWithoutHelper(t *testing.T) {
@@ -69,21 +61,20 @@ func TestShellCallbackFiltersEventsWithoutHelper(t *testing.T) {
 				default:
 				}
 			}, quietLog)
-			if err != nil || h == nil {
-				t.Fatalf("start: %v", err)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, h)
 			defer h.Close()
 			runHook(t, p.hook(), tc.family, tc.table)
 			if tc.want {
 				select {
 				case <-events:
 				case <-time.After(time.Second):
-					t.Fatal("shell callback did not notify")
+					require.FailNow(t, "shell callback did not notify")
 				}
 			} else {
 				select {
 				case <-events:
-					t.Fatal("irrelevant callback notified")
+					require.FailNow(t, "irrelevant callback notified")
 				case <-time.After(30 * time.Millisecond):
 				}
 			}
@@ -94,26 +85,20 @@ func TestShellCallbackFiltersEventsWithoutHelper(t *testing.T) {
 func TestHookCleanupAndQueuedCallback(t *testing.T) {
 	p := fixture(t)
 	h, err := start(p, func() {}, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	info, err := os.Stat(p.hook())
-	if err != nil || info.Mode().Perm() != 0755 {
-		t.Fatal("hook not executable")
-	}
+	require.NoError(t, err, "hook not executable")
+	require.Equal(t, os.FileMode(0755), info.Mode().Perm(), "hook not executable")
 	script, err := os.ReadFile(p.hook())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	queued := filepath.Join(filepath.Dir(p.Core), "queued.sh")
 	os.WriteFile(queued, script, 0700)
 	h.Close()
 	h.Close()
 	runHook(t, queued, "iptables", "nat")
 	for _, path := range []string{p.hook(), p.event()} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			t.Fatalf("owned artifact remains: %s", path)
-		}
+		_, err := os.Lstat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, "owned artifact remains: %s", path)
 	}
 }
 
@@ -130,19 +115,16 @@ func TestUnsupportedPlatformDoesNotCreateArtifacts(t *testing.T) {
 				p.Core += "-file"
 				os.WriteFile(p.Core, nil, 0600)
 			}
-			h, err := start(p, func() { t.Error("unexpected event") }, quietLog)
-			if h != nil || err != nil {
-				t.Fatalf("unsupported platform: %v %v", h, err)
-			}
-			if _, err := os.Stat(p.StateDir); !os.IsNotExist(err) {
-				t.Fatal("created runtime state on unsupported platform")
-			}
+			h, err := start(p, func() { assert.Fail(t, "unexpected event") }, quietLog)
+			require.NoError(t, err, "unsupported platform")
+			require.Nil(t, h, "unsupported platform")
+			_, err = os.Stat(p.StateDir)
+			require.ErrorIs(t, err, os.ErrNotExist, "created runtime state on unsupported platform")
 		})
 	}
-	h, err := Start("/custom/config.yaml", func() { t.Error("unexpected event") }, quietLog)
-	if h != nil || err != nil {
-		t.Fatal("custom launch enabled hook")
-	}
+	h, err := Start("/custom/config.yaml", func() { assert.Fail(t, "unexpected event") }, quietLog)
+	require.NoError(t, err, "custom launch enabled hook")
+	require.Nil(t, h, "custom launch enabled hook")
 }
 
 // OpenWrt may use the managed /opt layout without providing an NDM dispatcher.
@@ -152,9 +134,7 @@ func TestManagedLinuxWithoutNDMDoesNotCreateArtifacts(t *testing.T) {
 		t.Skip("requires Linux/root to exercise the complete managed launch path")
 	}
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, kind := range []string{"native OpenWrt", "OPKG directory without NDM", "stale regular socket path"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
@@ -163,28 +143,20 @@ func TestManagedLinuxWithoutNDMDoesNotCreateArtifacts(t *testing.T) {
 				HookDir:  filepath.Join(root, "opt/etc/ndm/netfilter.d"),
 				StateDir: filepath.Join(root, "var/run/keenproxy/netfilter"),
 			}
-			if err := os.WriteFile(p.Config, nil, 0600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(p.Config, nil, 0600))
 			if kind != "native OpenWrt" {
-				if err := os.MkdirAll(filepath.Dir(p.HookDir), 0755); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(p.HookDir), 0755))
 			}
 			if kind == "stale regular socket path" {
-				if err := os.WriteFile(p.Core, []byte("not an NDM socket"), 0600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(p.Core, []byte("not an NDM socket"), 0600))
 			}
-			h, err := startForLaunch(p, launch{runtime.GOOS, os.Geteuid(), p.Config, exe}, func() { t.Error("unexpected NDM notification") }, quietLog)
-			if err != nil || h != nil {
-				t.Fatalf("non-NDM Linux enabled callbacks: hook=%v error=%v", h, err)
-			}
+			h, err := startForLaunch(p, launch{runtime.GOOS, os.Geteuid(), p.Config, exe}, func() { assert.Fail(t, "unexpected NDM notification") }, quietLog)
+			require.NoError(t, err, "non-NDM Linux enabled callbacks")
+			require.Nil(t, h, "non-NDM Linux enabled callbacks")
 			h.Close()
 			for _, path := range []string{p.HookDir, p.StateDir} {
-				if _, err := os.Lstat(path); !os.IsNotExist(err) {
-					t.Fatalf("created hook artifacts on non-NDM Linux: %s (%v)", path, err)
-				}
+				_, err := os.Lstat(path)
+				require.ErrorIs(t, err, os.ErrNotExist, "created hook artifacts on non-NDM Linux: %s", path)
 			}
 		})
 	}
@@ -221,13 +193,10 @@ func TestForeignArtifactsPreservedAndFailedSetupReleasesLock(t *testing.T) {
 			if h != nil {
 				h.Close()
 			}
-			if err == nil {
-				t.Fatal("foreign artifact accepted")
-			}
+			require.Error(t, err, "foreign artifact accepted")
 			if conflict != "" {
-				if _, err := os.Lstat(conflict); err != nil {
-					t.Fatal("foreign artifact removed")
-				}
+				_, err := os.Lstat(conflict)
+				require.NoError(t, err, "foreign artifact removed")
 				os.Remove(conflict)
 			}
 			if kind == "state symlink" {
@@ -236,9 +205,8 @@ func TestForeignArtifactsPreservedAndFailedSetupReleasesLock(t *testing.T) {
 			}
 			os.Chmod(p.StateDir, 0700)
 			h, err = start(p, func() {}, quietLog)
-			if err != nil || h == nil {
-				t.Fatalf("setup leaked ownership: %v", err)
-			}
+			require.NoError(t, err, "setup leaked ownership")
+			require.NotNil(t, h, "setup leaked ownership")
 			h.Close()
 		})
 	}
@@ -251,18 +219,15 @@ func TestStaleOwnedFilesAndOperatorReplacement(t *testing.T) {
 	os.WriteFile(p.event(), []byte(eventValue), 0600)
 	os.WriteFile(p.hook(), []byte(marker+"\nold owned script\n"), 0755)
 	h, err := start(p, func() {}, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	foreign := []byte("operator replacement")
 	os.WriteFile(p.hook(), foreign, 0755)
 	os.WriteFile(p.event(), foreign, 0600)
 	h.Close()
 	for _, path := range []string{p.hook(), p.event()} {
 		body, err := os.ReadFile(path)
-		if err != nil || string(body) != string(foreign) {
-			t.Fatal("cleanup removed operator replacement")
-		}
+		require.NoError(t, err, "cleanup removed operator replacement")
+		require.Equal(t, string(foreign), string(body), "cleanup removed operator replacement")
 	}
 }
 
@@ -271,14 +236,12 @@ func TestCloseKeepsOwnershipUntilCallbackCompletes(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	h, err := start(p, func() { once.Do(func() { close(entered) }); <-release }, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runHook(t, p.hook(), "iptables", "nat")
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		t.Fatal("callback missing")
+		require.FailNow(t, "callback missing")
 	}
 	done := make(chan struct{})
 	go func() { h.Close(); close(done) }()
@@ -291,7 +254,7 @@ func TestCloseKeepsOwnershipUntilCallbackCompletes(t *testing.T) {
 				goto closed
 			}
 		case <-time.After(time.Second):
-			t.Fatal("watcher did not close")
+			require.FailNow(t, "watcher did not close")
 		}
 	}
 closed:
@@ -299,9 +262,7 @@ closed:
 	if next != nil {
 		next.Close()
 	}
-	if err == nil {
-		t.Fatal("new instance stole ownership during Close")
-	}
+	require.Error(t, err, "new instance stole ownership during Close")
 }
 
 func TestHookKeepsOwnershipMarkerValidDuringCallbacks(t *testing.T) {
@@ -316,18 +277,15 @@ func TestHookKeepsOwnershipMarkerValidDuringCallbacks(t *testing.T) {
 			}
 		}
 	}, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer h.Close()
 	cmd := exec.Command("/bin/sh", "-c", `i=0; while [ "$i" -lt 2000 ]; do . "$1"; i=$((i+1)); done`, "sh", p.hook())
 	cmd.Env = []string{"PATH=/nonexistent", "type=iptables", "table=nat"}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("callbacks: %v %s", err, out)
-	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "callbacks: %s", out)
 	select {
 	case <-invalid:
-		t.Fatal("callback transiently corrupted ownership marker")
+		require.FailNow(t, "callback transiently corrupted ownership marker")
 	default:
 	}
 }
@@ -343,18 +301,12 @@ func TestManagedLaunchPolicy(t *testing.T) {
 				host.Config = filepath.Dir(p.Config) + "//./config.yaml"
 			case "relative config":
 				cwd, err := os.Getwd()
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				host.Config, err = filepath.Rel(cwd, p.Config)
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 			case "symlink config":
 				host.Config = p.Config + "-alias"
-				if err := os.Symlink(p.Config, host.Config); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Symlink(p.Config, host.Config))
 			case "missing config":
 				os.Remove(p.Config)
 			case "distinct config":
@@ -377,13 +329,9 @@ func TestManagedLaunchPolicy(t *testing.T) {
 				host.Executable = actual
 			}
 			h, err := startForLaunch(p, host, func() {}, quietLog)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want := kind == "supported" || kind == "symlink executable" || kind == "clean config" || kind == "relative config" || kind == "symlink config"
-			if (h != nil) != want {
-				t.Fatalf("managed policy %s: enabled=%v", kind, h != nil)
-			}
+			require.Equal(t, want, h != nil, "managed policy %s", kind)
 			h.Close()
 		})
 	}
@@ -393,22 +341,20 @@ func TestHookIgnoresUnrelatedFilesystemEvents(t *testing.T) {
 	p := fixture(t)
 	events := make(chan struct{}, 10)
 	h, err := start(p, func() { events <- struct{}{} }, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer h.Close()
 	os.WriteFile(filepath.Join(p.StateDir, "unrelated"), []byte("other"), 0600)
 	os.Chmod(p.event(), 0640)
 	select {
 	case <-events:
-		t.Fatal("unrelated filesystem change requested repair")
+		require.FailNow(t, "unrelated filesystem change requested repair")
 	case <-time.After(50 * time.Millisecond):
 	}
 	runHook(t, p.hook(), "iptables", "nat")
 	select {
 	case <-events:
 	case <-time.After(time.Second):
-		t.Fatal("valid event lost after unrelated changes")
+		require.FailNow(t, "valid event lost after unrelated changes")
 	}
 }
 
@@ -417,9 +363,7 @@ func TestHookPreservesReplacedInodesOnClose(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			p := fixture(t)
 			h, err := start(p, func() {}, quietLog)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			body, _ := os.ReadFile(p.hook())
 			os.Rename(p.hook(), p.hook()+"-previous")
 			switch kind {
@@ -430,9 +374,8 @@ func TestHookPreservesReplacedInodesOnClose(t *testing.T) {
 			}
 			h.Close()
 			if kind != "absent" {
-				if _, err := os.Lstat(p.hook()); err != nil {
-					t.Fatal("replacement removed")
-				}
+				_, err := os.Lstat(p.hook())
+				require.NoError(t, err, "replacement removed")
 			}
 		})
 	}
@@ -442,16 +385,14 @@ func TestHookContinuesAfterWatcherError(t *testing.T) {
 	p := fixture(t)
 	events := make(chan struct{}, 10)
 	h, err := start(p, func() { events <- struct{}{} }, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer h.Close()
 	h.watcher.Errors <- errors.New("synthetic event overflow")
 	runHook(t, p.hook(), "iptables", "nat")
 	select {
 	case <-events:
 	case <-time.After(time.Second):
-		t.Fatal("watcher stopped after recoverable error")
+		require.FailNow(t, "watcher stopped after recoverable error")
 	}
 }
 
@@ -463,31 +404,23 @@ func TestHookInstallationFailureReleasesWatcher(t *testing.T) {
 	os.Mkdir(p.HookDir, 0500)
 	defer os.Chmod(p.HookDir, 0700)
 	h, err := start(p, func() {}, quietLog)
-	if h != nil || err == nil {
-		t.Fatal("read-only hook directory accepted")
-	}
+	require.Nil(t, h, "read-only hook directory accepted")
+	require.Error(t, err, "read-only hook directory accepted")
 	os.Chmod(p.HookDir, 0700)
 	h, err = start(p, func() {}, quietLog)
-	if h == nil || err != nil {
-		t.Fatalf("setup failure retained watcher ownership: %v", err)
-	}
+	require.NoError(t, err, "setup failure retained watcher ownership")
+	require.NotNil(t, h, "setup failure retained watcher ownership")
 	h.Close()
 }
 
 func TestHookLaunchMatchesHost(t *testing.T) {
 	p := fixture(t)
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	p.Binary = exe
 	h, err := startForLaunch(p, launch{runtime.GOOS, os.Geteuid(), p.Config, exe}, func() {}, quietLog)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer h.Close()
 	want := runtime.GOOS == "linux" && os.Geteuid() == 0
-	if (h != nil) != want {
-		t.Fatalf("public startup enabled=%v, want %v", h != nil, want)
-	}
+	require.Equal(t, want, h != nil, "public startup enabled")
 }

@@ -26,6 +26,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -46,9 +48,7 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 	if os.Getenv("KEENPROXY_DNS_NETNS") != "1" {
 		t.Skip("requires the disposable namespaces from make integration")
 	}
-	if ns := routerDNSCommand(t, "", "ip", "netns", "identify"); ns != "dns-router-test" {
-		t.Fatalf("expected the disposable DNS router namespace, got %q", ns)
-	}
+	require.Equal(t, "dns-router-test", routerDNSCommand(t, "", "ip", "netns", "identify"), "expected the disposable DNS router namespace")
 	if resolver := os.Getenv("KEENPROXY_DNS_TEST_RESOLVER"); resolver != "" {
 		checkRouterVPNDNS(t, resolver, os.Getenv("KEENPROXY_DNS_TEST_DOT"))
 		return
@@ -66,20 +66,15 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 	// before the child starts so process-wide root caching cannot affect the test.
 	cert := wan.server.Certificate()
 	caPath := filepath.Join(t.TempDir(), "resolver-ca.pem")
-	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0o600))
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	endpoint := net.JoinHostPort(cert.DNSNames[0], strconv.Itoa(wanListener.Addr().(*net.TCPAddr).Port))
 	dotEndpoint := net.JoinHostPort(cert.DNSNames[0], strconv.Itoa(wanTLSListener.Addr().(*net.TCPAddr).Port))
 	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRouterVPNDNSEgress$", "-test.v", "-test.timeout=15s")
 	cmd.Env = append(cmd.Environ(), "SSL_CERT_FILE="+caPath, "KEENPROXY_DNS_TEST_RESOLVER="+endpoint, "KEENPROXY_DNS_TEST_DOT="+dotEndpoint)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("DNS client: %v\n%s", err, out)
-	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "DNS client:\n%s", out)
 	// The wildcard is the ordinary CheckDNS query. Neither strict failure may
 	// open a TCP connection on WAN, even one that never issues a DNS request.
 	vpn.checkTraffic(t, "WireGuard", "healthy.router-dns.test.", "", "healthy-fallback.router-dns.test.")
@@ -91,9 +86,7 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 	t.Helper()
 	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg := &model.Config{
 		LAN: model.LAN{Interface: "lo", WAN: dnsWAN},
 		Connections: []model.Connection{{
@@ -106,26 +99,17 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		},
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateDNSRouterVPN(cfg, nil); err != nil {
-		t.Fatalf("admit native WireGuard DNS route: %v", err)
-	}
+	require.NoError(t, cfg.Validate())
+	require.NoError(t, ValidateDNSRouterVPN(cfg, nil), "admit native WireGuard DNS route")
 	d := New(Options{RuleSetDir: t.TempDir()})
 	d.cfg = cfg
 	d.live.Store(cfg)
 	compiled, err := d.compileLocked(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.eng.Apply(compiled.SingBox); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = d.eng.Apply(compiled.SingBox)
+	require.NoError(t, err)
 	t.Cleanup(func() {
-		if err := d.eng.Close(); err != nil {
-			t.Error(err)
-		}
+		assert.NoError(t, d.eng.Close())
 	})
 	startFrontend := func(applied *model.Config) *dnsfront.Server {
 		t.Helper()
@@ -135,13 +119,9 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		c.Timeout = time.Second
 		s := dnsfront.New(c)
 		t.Cleanup(func() {
-			if err := s.Close(); err != nil {
-				t.Error(err)
-			}
+			assert.NoError(t, s.Close())
 		})
-		if err := s.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, s.Start())
 		d.dnsAdmission.Resume()
 		return s
 	}
@@ -151,9 +131,7 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		t.Helper()
 		q := new(dns.Msg).SetQuestion(name, dns.TypeA)
 		r, _, err := client.ExchangeContext(t.Context(), q, s.Addr())
-		if err != nil {
-			t.Fatalf("%s: exchange: %v", name, err)
-		}
+		require.NoError(t, err, "%s: exchange", name)
 		assertRouterDNSAnswer(t, name, r, answer)
 	}
 	probe := func(policy *model.Config, rcode int, route string) {
@@ -161,9 +139,9 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		check, err := d.CheckDNS(ctx, policy)
-		if err != nil || check.RCode != rcode || check.Route != route {
-			t.Fatalf("CheckDNS: got %+v, %v; want rcode=%d route=%q", check, err, rcode, route)
-		}
+		require.NoError(t, err, "CheckDNS: got %+v", check)
+		require.Equal(t, rcode, check.RCode, "CheckDNS: got %+v", check)
+		require.Equal(t, route, check.Route, "CheckDNS: got %+v", check)
 	}
 	direct := cfg.DNS
 	direct.Route, direct.Connection, direct.Failure = "direct", "", ""
@@ -187,37 +165,25 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		}
 		excluded := cfg.Clone()
 		excluded.LAN.AdditionalWANs = []string{alias}
-		if err := excluded.Validate(); err != nil {
-			t.Fatalf("the alias exclusion must reach the runtime identity check: %v", err)
-		}
-		if !DNSRouterVPN(dnsWG) {
-			t.Fatal("the configuration-free VPN lookup lost its positive topology evidence")
-		}
-		if VerifiedDNSRouterVPN(dnsWG, excluded.LAN) {
-			t.Fatal("the configuration-aware VPN lookup ignored the WAN altname")
-		}
-		if err := ValidateDNSRouterVPN(excluded, nil); err == nil {
-			t.Fatal("Apply validation accepted a WireGuard device excluded by altname")
-		}
-		if err := validateSavedDNSRouterVPN(excluded); err == nil {
-			t.Fatal("saved VPN validation accepted a WireGuard device excluded by altname")
-		}
+		require.NoError(t, excluded.Validate(), "the alias exclusion must reach the runtime identity check")
+		require.True(t, DNSRouterVPN(dnsWG), "the configuration-free VPN lookup lost its positive topology evidence")
+		require.False(t, VerifiedDNSRouterVPN(dnsWG, excluded.LAN), "the configuration-aware VPN lookup ignored the WAN altname")
+		require.Error(t, ValidateDNSRouterVPN(excluded, nil), "Apply validation accepted a WireGuard device excluded by altname")
+		require.Error(t, validateSavedDNSRouterVPN(excluded), "saved VPN validation accepted a WireGuard device excluded by altname")
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		conn, err := dnsVPNDialer(excluded, excluded.DNS)(ctx, "tcp", net.JoinHostPort(dnsResolver, port), "router-vpn")
 		if conn != nil {
 			conn.Close()
 		}
-		if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
-			t.Fatalf("the actual socket dial did not reject the excluded VPN: %v", err)
-		}
+		require.ErrorContains(t, err, "not a verified outbound VPN", "the actual socket dial did not reject the excluded VPN")
 	})
 	fallback := cfg.Clone()
 	fallback.DNS.Failure = "direct"
 	query(startFrontend(fallback), "healthy-fallback.router-dns.test.", dnsVPNAnswer)
-	if info := d.DNSInfo(); info.Route != "connection:router-vpn" || info.Fallbacks != 0 {
-		t.Fatalf("healthy tunnel must take priority over direct fallback: %+v", info)
-	}
+	info := d.DNSInfo()
+	require.Equal(t, "connection:router-vpn", info.Route, "healthy tunnel must take priority over direct fallback: %+v", info)
+	require.Equal(t, uint64(0), info.Fallbacks, "healthy tunnel must take priority over direct fallback: %+v", info)
 	dot := cfg.Clone()
 	dot.DNS.Upstreams = []string{"tls://" + dotEndpoint}
 	dotFrontend := startFrontend(dot)
@@ -243,15 +209,11 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		replacement <- err
 		return false
 	}
-	if err := d.startScopedDNS(scopedConfig); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.startScopedDNS(scopedConfig))
 	t.Cleanup(d.closeScopedDNSLocked)
 	d.cfg = cfg
 	query(d.dnsScoped, "outside-scope.router-dns.test.", "")
-	if err := <-replacement; err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, <-replacement)
 
 	// The peer goes down but the client's WireGuard link and its policy route
 	// remain configured. The same TLS resolver is still reachable on WAN.
@@ -271,30 +233,27 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 	controlWAN(wan, "wan-after.router-dns.test.")
 
 	probe(fallback, dns.RcodeSuccess, "direct-fallback")
-	if info := d.DNSInfo(); info.Fallbacks != 0 {
-		t.Fatalf("strict DNS or the draft probe changed the applied fallback count: %+v", info)
-	}
+	info = d.DNSInfo()
+	require.Equal(t, uint64(0), info.Fallbacks, "strict DNS or the draft probe changed the applied fallback count: %+v", info)
 
 	query(startFrontend(fallback), "fallback.router-dns.test.", dnsWANAnswer)
-	if info := d.DNSInfo(); info.Route != "direct-fallback" || info.Fallbacks != 1 {
-		t.Fatalf("expected one reported direct fallback, got %+v", info)
-	}
+	info = d.DNSInfo()
+	require.Equal(t, "direct-fallback", info.Route, "expected one reported direct fallback: %+v", info)
+	require.Equal(t, uint64(1), info.Fallbacks, "expected one reported direct fallback: %+v", info)
 }
 
 func assertRouterDNSAnswer(t *testing.T, name string, r *dns.Msg, answer string) {
 	t.Helper()
 	if answer == "" {
-		if r.Rcode != dns.RcodeServerFailure || len(r.Answer) != 0 {
-			t.Fatalf("%s: wanted SERVFAIL without answers, got %v", name, r)
-		}
+		require.Equal(t, dns.RcodeServerFailure, r.Rcode, "%s: wanted SERVFAIL without answers, got %v", name, r)
+		require.Empty(t, r.Answer, "%s: wanted SERVFAIL without answers, got %v", name, r)
 		return
 	}
-	if r.Rcode == dns.RcodeSuccess && len(r.Answer) == 1 {
-		if a, ok := r.Answer[0].(*dns.A); ok && a.A.String() == answer {
-			return
-		}
-	}
-	t.Fatalf("%s: wanted A %s, got %v", name, answer, r)
+	require.Equal(t, dns.RcodeSuccess, r.Rcode, "%s: wanted A %s, got %v", name, answer, r)
+	require.Len(t, r.Answer, 1, "%s: wanted A %s, got %v", name, answer, r)
+	a, ok := r.Answer[0].(*dns.A)
+	require.True(t, ok, "%s: wanted A %s, got %v", name, answer, r)
+	require.Equal(t, answer, a.A.String(), "%s: wanted A %s, got %v", name, answer, r)
 }
 
 func setupRouterDNSNetwork(t *testing.T) {
@@ -327,9 +286,7 @@ func setupRouterDNSNetwork(t *testing.T) {
 	ip("-4", "route", "add", "default", "dev", dnsWG, "table", "201")
 	ip("-4", "rule", "add", "priority", "201", "oif", dnsWG, "lookup", "201")
 	for _, device := range []string{"all", dnsWG} {
-		if err := os.WriteFile("/proc/sys/net/ipv4/conf/"+device+"/rp_filter", []byte("0\n"), 0); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/conf/"+device+"/rp_filter", []byte("0\n"), 0))
 	}
 }
 
@@ -337,9 +294,7 @@ func routerDNSKey(t *testing.T) (file, public string) {
 	t.Helper()
 	key := routerDNSCommand(t, "", "wg", "genkey") + "\n"
 	file = filepath.Join(t.TempDir(), "wg.key")
-	if err := os.WriteFile(file, []byte(key), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(file, []byte(key), 0o600))
 	return file, routerDNSCommand(t, key, "wg", "pubkey")
 }
 
@@ -350,9 +305,7 @@ func routerDNSCommand(t *testing.T, input, name string, args ...string) string {
 		cmd.Stdin = strings.NewReader(input)
 	}
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s %v: %v: %s", name, args, err, out)
-	}
+	require.NoError(t, err, "%s %v: %s", name, args, out)
 	return strings.TrimSpace(string(out))
 }
 
@@ -360,25 +313,21 @@ func routerDNSCommand(t *testing.T, input, name string, args ...string) string {
 func routerDNSPeerListeners(t *testing.T) (net.Listener, net.Listener) {
 	t.Helper()
 	peer, err := os.Open("/run/netns/" + dnsPeerNS)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer peer.Close()
 	runtime.LockOSThread()
 	home, err := os.Open("/proc/thread-self/ns/net")
 	if err != nil {
 		runtime.UnlockOSThread()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	defer home.Close()
 	if err := unix.Setns(int(peer.Fd()), unix.CLONE_NEWNET); err != nil {
 		runtime.UnlockOSThread()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	defer func() {
-		if err := unix.Setns(int(home.Fd()), unix.CLONE_NEWNET); err != nil {
-			t.Fatalf("restore router namespace: %v", err)
-		}
+		require.NoError(t, unix.Setns(int(home.Fd()), unix.CLONE_NEWNET), "restore router namespace")
 		runtime.UnlockOSThread()
 	}()
 	listen := func(device, address string) (net.Listener, error) {
@@ -392,13 +341,11 @@ func routerDNSPeerListeners(t *testing.T) (net.Listener, net.Listener) {
 		return cfg.Listen(t.Context(), "tcp4", address)
 	}
 	wan, err := listen(dnsPeerWAN, dnsResolver+":0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	vpn, err := listen(dnsPeerWG, wan.Addr().String())
 	if err != nil {
 		wan.Close()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	return wan, vpn
 }
@@ -435,8 +382,7 @@ func startRouterDNSPeer(t *testing.T, ln net.Listener, answer string) *routerDNS
 			m := new(dns.Msg).SetReply(q)
 			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(answer)}}
 			wire, err = m.Pack()
-			if err != nil {
-				t.Error(err)
+			if !assert.NoError(t, err) {
 				http.Error(w, "invalid DoH response", http.StatusInternalServerError)
 				return
 			}
@@ -482,24 +428,18 @@ func startRouterDNSPeerTLS(t *testing.T, ln net.Listener, certs []tls.Certificat
 			p.mu.Unlock()
 			m := new(dns.Msg).SetReply(q)
 			m.Answer = dnsAnswer(name, 60, answer).Answer
-			if err := w.WriteMsg(m); err != nil {
-				t.Error(err)
-			}
+			assert.NoError(t, w.WriteMsg(m))
 		}),
 	}
 	go func() { done <- s.ActivateAndServe() }()
 	select {
 	case <-ready:
 	case err := <-done:
-		t.Fatalf("start DoT peer: %v", err)
+		require.FailNowf(t, "start DoT peer", "%v", err)
 	}
 	t.Cleanup(func() {
-		if err := s.Shutdown(); err != nil {
-			t.Error(err)
-		}
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
+		assert.NoError(t, s.Shutdown())
+		assert.NoError(t, <-done)
 	})
 	return p
 }
@@ -508,12 +448,11 @@ func (p *routerDNSPeer) checkTraffic(t *testing.T, path string, want ...string) 
 	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.tcp != len(want) || len(p.names) != len(want) {
-		t.Fatalf("%s: got %d TCP connections and queries %q; wanted %d connections and queries %q", path, p.tcp, p.names, len(want), want)
-	}
+	require.Equal(t, len(want), p.tcp, "%s: got %d TCP connections and queries %q; wanted %d connections and queries %q", path, p.tcp, p.names, len(want), want)
+	require.Len(t, p.names, len(want), "%s: got %d TCP connections and queries %q; wanted %d connections and queries %q", path, p.tcp, p.names, len(want), want)
 	for i, name := range want {
-		if name != "" && p.names[i] != name {
-			t.Fatalf("%s: unexpected queries: got %q, wanted %q", path, p.names, want)
+		if name != "" {
+			require.Equal(t, name, p.names[i], "%s: unexpected queries: got %q, wanted %q", path, p.names, want)
 		}
 	}
 }

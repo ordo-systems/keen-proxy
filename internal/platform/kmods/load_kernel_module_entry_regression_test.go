@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // moduleLoadTestFS records inventory reads without touching the host filesystem.
@@ -91,16 +93,13 @@ func TestLoadKernelModuleEntry(t *testing.T) {
 			descriptor := new(os.File)
 			registration := func(got fs.FS) string {
 				record("registration")
-				if got != root {
-					t.Errorf("registration called with wrong filesystem")
-				}
+				assert.Same(t, root, got, "registration called with wrong filesystem")
 				return state
 			}
 			open := func(gotRelease, gotModule string) (*os.File, error) {
 				record("open")
-				if gotRelease != release || gotModule != module {
-					t.Errorf("firmware lookup called with (%q, %q), want (%q, %q)", gotRelease, gotModule, release, module)
-				}
+				assert.Equal(t, release, gotRelease, "firmware lookup release")
+				assert.Equal(t, module, gotModule, "firmware lookup module")
 				if tc.openErr != nil {
 					return nil, tc.openErr
 				}
@@ -112,9 +111,7 @@ func TestLoadKernelModuleEntry(t *testing.T) {
 			}
 			load := func(got *os.File) error {
 				record("load")
-				if got != descriptor {
-					t.Errorf("loader called with wrong firmware descriptor")
-				}
+				assert.Same(t, descriptor, got, "loader called with wrong firmware descriptor")
 				if tc.loadErr == nil {
 					state = tc.after
 				}
@@ -124,23 +121,26 @@ func TestLoadKernelModuleEntry(t *testing.T) {
 				return loadKernelModule(ctx, root, release, module, registration, open, canLoad, load, tc.autoload)
 			}
 			loaded, err := call()
-			if loaded != tc.wantLoaded {
-				t.Errorf("verified load = %t, want %t", loaded, tc.wantLoaded)
-			}
+			assert.Equal(t, tc.wantLoaded, loaded, "verified load")
 			if tc.wantErr == "" {
-				if err != nil {
-					t.Errorf("error = %v, want nil", err)
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tc.wantErr)
+				if tc.wantCause == nil {
+					assert.Nil(t, errors.Unwrap(err), "unexpected error cause")
+				} else {
+					assert.True(t, err == tc.wantCause || errors.Unwrap(err) == tc.wantCause, "error = %v (cause %v), want %v", err, errors.Unwrap(err), tc.wantCause)
 				}
-			} else if err == nil || err.Error() != tc.wantErr || errors.Unwrap(err) != tc.wantCause && err != tc.wantCause {
-				t.Errorf("error = %v (cause %v), want %q (cause %v)", err, errors.Unwrap(err), tc.wantErr, tc.wantCause)
 			}
 			if tc.repeat {
-				if loaded, err := call(); loaded || err != nil {
-					t.Errorf("second call = (%t, %v), want (false, nil)", loaded, err)
-				}
+				loaded, err := call()
+				assert.False(t, loaded, "second call")
+				assert.NoError(t, err, "second call")
 			}
-			if want := strings.Fields(tc.wantEvents); !slices.Equal(events, want) {
-				t.Errorf("event order = %q, want %q", events, want)
+			if want := strings.Fields(tc.wantEvents); len(want) == 0 {
+				assert.Empty(t, events, "event order")
+			} else {
+				assert.Equal(t, want, events, "event order")
 			}
 		})
 	}
@@ -159,9 +159,7 @@ func TestLoadKernelModuleDescriptorOwnership(t *testing.T) {
 			if errors.Is(err, os.ErrPermission) {
 				t.Skipf("anonymous fixture pipe not permitted: %v", err)
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			t.Cleanup(func() {
 				_ = reader.Close()
 				_ = writer.Close()
@@ -173,25 +171,28 @@ func TestLoadKernelModuleDescriptorOwnership(t *testing.T) {
 				func(string, string) (*os.File, error) { return writer, nil },
 				func() bool { return tc.permitted },
 				func(file *os.File) error {
-					if !tc.permitted || file != writer {
-						t.Fatalf("unexpected submission with descriptor %p, want %p only when permitted", file, writer)
-					}
-					if n, err := file.Write([]byte{'x'}); n != 1 || err != nil {
-						t.Fatalf("firmware descriptor unusable during submission: wrote %d bytes: %v", n, err)
-					}
+					require.True(t, tc.permitted, "unexpected submission when not permitted")
+					require.Same(t, writer, file, "unexpected submission descriptor")
+					n, err := file.Write([]byte{'x'})
+					require.NoError(t, err, "firmware descriptor unusable during submission")
+					require.Equal(t, 1, n, "firmware descriptor unusable during submission")
 					var got [1]byte
-					if n, err := reader.Read(got[:]); n != 1 || err != nil || got[0] != 'x' {
-						t.Fatalf("fixture pipe read = (%q, %d, %v), want a single 'x'", got, n, err)
-					}
+					n, err = reader.Read(got[:])
+					require.NoError(t, err, "fixture pipe read")
+					require.Equal(t, 1, n, "fixture pipe read")
+					require.Equal(t, byte('x'), got[0], "fixture pipe read")
 					state = moduleRegistered
 					return nil
 				}, false)
-			if tc.permitted && (!loaded || err != nil) || !tc.permitted && (loaded || !errors.Is(err, ErrModuleNotLoadable)) {
-				t.Errorf("load result = (%t, %v), capability permitted: %t", loaded, err, tc.permitted)
+			if tc.permitted {
+				assert.True(t, loaded)
+				assert.NoError(t, err)
+			} else {
+				assert.False(t, loaded)
+				assert.ErrorIs(t, err, ErrModuleNotLoadable)
 			}
-			if _, err := writer.Stat(); !errors.Is(err, os.ErrClosed) {
-				t.Errorf("owned firmware descriptor after return: Stat error = %v, want os.ErrClosed", err)
-			}
+			_, err = writer.Stat()
+			assert.ErrorIs(t, err, os.ErrClosed, "owned firmware descriptor after return")
 		})
 	}
 }

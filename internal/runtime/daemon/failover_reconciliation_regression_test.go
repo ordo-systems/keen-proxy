@@ -6,6 +6,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestFailoverReconciliationWithoutLiveCore(t *testing.T) {
@@ -26,7 +27,7 @@ func TestFailoverReconciliationWithoutLiveCore(t *testing.T) {
 	defer d.mu.Unlock()
 	d.reconcileFailoverLocked()
 	status, _ := d.failoverInfoLocked()
-	if got := status["primary"]; got.Active != "direct" || got.Error != "pending selector repair" {
-		t.Errorf("failover status after rejected repair: active=%q error=%q", got.Active, got.Error)
-	}
+	got := status["primary"]
+	assert.Equal(t, "direct", got.Active, "failover status after rejected repair")
+	assert.Equal(t, "pending selector repair", got.Error, "failover status after rejected repair")
 }

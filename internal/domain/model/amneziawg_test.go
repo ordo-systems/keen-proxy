@@ -4,47 +4,30 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const awgProfile = "# retain this comment\n[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\nJc = 4\nI1 = <b 0xAbCd><r 12>\n[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nEndpoint = vpn.example:51820\nPersistentKeepalive = 25-35\n"
 
 func TestAmneziaWGRoundtrip(t *testing.T) {
 	c, err := Parse([]byte(validYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	c.Connections[0] = Connection{ID: "fi", Type: ConnAmneziaWG, AmneziaWG: awgProfile}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 	raw, err := c.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	restored, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restored.Connections[0].AmneziaWG != awgProfile || restored.Clone().Connections[0].AmneziaWG != awgProfile {
-		t.Fatal("YAML or clone changed the profile")
-	}
+	require.NoError(t, err)
+	require.Equal(t, awgProfile, restored.Connections[0].AmneziaWG, "YAML changed the profile")
+	require.Equal(t, awgProfile, restored.Clone().Connections[0].AmneziaWG, "clone changed the profile")
 	body, err := json.Marshal(c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var fromJSON Config
-	if err := json.Unmarshal(body, &fromJSON); err != nil {
-		t.Fatal(err)
-	}
-	if fromJSON.Connections[0].AmneziaWG != awgProfile {
-		t.Fatal("JSON changed the profile")
-	}
-	if err := fromJSON.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if restored.DNS.Upstreams[0] != "https://1.1.1.1/dns-query" {
-		t.Fatal("profile DNS replaced policy")
-	}
+	require.NoError(t, json.Unmarshal(body, &fromJSON))
+	require.Equal(t, awgProfile, fromJSON.Connections[0].AmneziaWG, "JSON changed the profile")
+	require.NoError(t, fromJSON.Validate())
+	require.Equal(t, "https://1.1.1.1/dns-query", restored.DNS.Upstreams[0], "profile DNS replaced policy")
 }
 
 func TestAmneziaWGValidation(t *testing.T) {
@@ -62,20 +45,13 @@ func TestAmneziaWGValidation(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, err := Parse([]byte(validYAML))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			c.Connections[0] = connection
-			if err := c.Validate(); err == nil {
-				t.Fatal("invalid connection accepted")
-			}
+			require.Error(t, c.Validate(), "invalid connection accepted")
 			raw, err := c.Marshal()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := Parse(raw); err == nil {
-				t.Fatal("persisted invalid connection accepted")
-			}
+			require.NoError(t, err)
+			_, err = Parse(raw)
+			require.Error(t, err, "persisted invalid connection accepted")
 		})
 	}
 }
@@ -101,9 +77,7 @@ func detourTestRaw(extra map[string]any) Connection {
 
 func TestConnectionDetourRoundtrip(t *testing.T) {
 	c := detourTestConfig()
-	if err := c.Validate(); err != nil {
-		t.Fatalf("IPv4 VLESS link: %v", err)
-	}
+	require.NoError(t, c.Validate(), "IPv4 VLESS link")
 	c.Connections[0] = detourTestRaw(map[string]any{"tls": map[string]any{
 		"enabled": true, "server_name": "edge.example", "ech": map[string]any{"enabled": false},
 	}})
@@ -112,29 +86,20 @@ func TestConnectionDetourRoundtrip(t *testing.T) {
 	c.Connections[1].Disabled = true
 	c.Connections[1].Fallback = TargetDirect
 	raw, err := c.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	restored, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	body, err := json.Marshal(restored.Clone())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var fromJSON Config
-	if err := json.Unmarshal(body, &fromJSON); err != nil {
-		t.Fatal(err)
-	}
-	if err := fromJSON.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if fromJSON.Connections[0].Detour != "carrier" || fromJSON.Connections[0].Fallback != TargetDirect ||
-		!fromJSON.Connections[1].Disabled || fromJSON.Connections[1].Fallback != TargetDirect ||
-		strings.Count(string(raw), "detour:") != 1 || strings.Count(string(body), `"detour"`) != 1 {
-		t.Fatal("typed detour or separate fallback/activation state did not roundtrip")
-	}
+	require.NoError(t, json.Unmarshal(body, &fromJSON))
+	require.NoError(t, fromJSON.Validate())
+	require.Equal(t, "carrier", fromJSON.Connections[0].Detour, "typed detour did not roundtrip")
+	require.Equal(t, TargetDirect, fromJSON.Connections[0].Fallback, "separate fallback did not roundtrip")
+	require.True(t, fromJSON.Connections[1].Disabled, "activation state did not roundtrip")
+	require.Equal(t, TargetDirect, fromJSON.Connections[1].Fallback, "carrier fallback did not roundtrip")
+	require.Equal(t, 1, strings.Count(string(raw), "detour:"), "YAML detour count")
+	require.Equal(t, 1, strings.Count(string(body), `"detour"`), "JSON detour count")
 }
 
 func TestConnectionDetourValidation(t *testing.T) {
@@ -174,9 +139,9 @@ func TestConnectionDetourValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := detourTestConfig()
 			tc.change(c)
-			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error %q, got %v", tc.want, err)
-			}
+			err := c.Validate()
+			require.ErrorContains(t, err, ": detour:", "expected detour error %q", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error %q", tc.want)
 		})
 	}
 }
@@ -199,9 +164,9 @@ func TestConnectionDetourRejectsRawDialOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := detourTestConfig()
 			c.Connections[0] = detourTestRaw(tc.extra)
-			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error for %s, got %v", tc.want, err)
-			}
+			err := c.Validate()
+			require.ErrorContains(t, err, ": detour:", "expected detour error for %s", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error for %s", tc.want)
 		})
 	}
 }

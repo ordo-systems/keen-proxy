@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -89,9 +91,7 @@ func TestFirewallPlanScopeTransactions(t *testing.T) {
 					return nil
 				case name == "iptables-restore":
 					op = restore
-					if !d.planOn {
-						t.Error("partially committed ordinary rules would not be owned for cleanup")
-					}
+					assert.True(t, d.planOn, "partially committed ordinary rules would not be owned for cleanup")
 				case name == "iptables" && slices.Contains(args, "-C"):
 					return nil
 				case name == "nft" && slices.Equal(args, []string{"list", "table", "inet", "fw4"}):
@@ -103,11 +103,11 @@ func TestFirewallPlanScopeTransactions(t *testing.T) {
 				case name == "nft" && input == "add table ip keenproxy_scope\ndelete table ip keenproxy_scope\n":
 					op = remove
 				default:
-					t.Errorf("unexpected fake command: %s %v", name, args)
+					assert.Failf(t, "unexpected fake command", "%s %v", name, args)
 					return rejected
 				}
-				if (op == guard || op == activate) && !d.scopeMayExist {
-					t.Errorf("%s reached the kernel before possible scope ownership was recorded", op)
+				if op == guard || op == activate {
+					assert.True(t, d.scopeMayExist, "%s reached the kernel before possible scope ownership was recorded", op)
 				}
 				calls = append(calls, op)
 				if op != tt.fail {
@@ -120,21 +120,22 @@ func TestFirewallPlanScopeTransactions(t *testing.T) {
 			}}
 
 			err := d.installFirewallPlan(ctx)
-			if tt.fail == "" && err != nil || tt.fail != "" && !errors.Is(err, rejected) {
-				t.Fatalf("install error = %v, rejected operation = %q", err, tt.fail)
+			if tt.fail == "" {
+				require.NoError(t, err, "rejected operation = %q", tt.fail)
+			} else {
+				require.ErrorIs(t, err, rejected, "rejected operation = %q", tt.fail)
 			}
-			if !slices.Equal(calls, tt.wantCalls) {
-				t.Fatalf("commands = %v, want %v", calls, tt.wantCalls)
-			}
+			require.Equal(t, tt.wantCalls, calls, "commands")
 			var installed string
 			if s := d.installedScope.OpenWrtScope; s != nil {
 				installed = s.Ingress
 			}
-			if d.ingressInstalled || d.planOn != tt.wantPlanOn || d.planPending != (tt.fail != "") ||
-				d.scopeMayExist != tt.wantOwned || installed != tt.wantInstalled {
-				t.Fatalf("ingress=%t on=%t pending=%t scope possibly owned=%t installed scope=%q",
-					d.ingressInstalled, d.planOn, d.planPending, d.scopeMayExist, installed)
-			}
+			require.False(t, d.ingressInstalled, "ingress=%t on=%t pending=%t scope possibly owned=%t installed scope=%q",
+				d.ingressInstalled, d.planOn, d.planPending, d.scopeMayExist, installed)
+			require.Equal(t, tt.wantPlanOn, d.planOn, "planOn")
+			require.Equal(t, tt.fail != "", d.planPending, "planPending")
+			require.Equal(t, tt.wantOwned, d.scopeMayExist, "scopeMayExist")
+			require.Equal(t, tt.wantInstalled, installed, "installed scope")
 		})
 	}
 }
@@ -162,7 +163,7 @@ func TestFirewallPlanNativeRoutePrecedesRuleWrites(t *testing.T) {
 				return false, cause
 			}
 			d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
-				t.Error("acquired a lease without a successful inspection")
+				assert.Fail(t, "acquired a lease without a successful inspection")
 				return nil, cause
 			}
 			want := 1
@@ -171,17 +172,22 @@ func TestFirewallPlanNativeRoutePrecedesRuleWrites(t *testing.T) {
 				want, cause = 0, context.Canceled
 			}
 			err := d.installFirewallPlan(ctx)
-			if !errors.Is(err, cause) || errors.Is(err, errPolicyRouteAcquisition) == canceled {
-				t.Fatalf("wrong install cause: %v", err)
+			require.ErrorIs(t, err, cause, "wrong install cause: %v", err)
+			if canceled {
+				require.NotErrorIs(t, err, errPolicyRouteAcquisition, "wrong install cause: %v", err)
+			} else {
+				require.ErrorIs(t, err, errPolicyRouteAcquisition, "wrong install cause: %v", err)
 			}
-			if inspections != want || native.nftChecks != 0 || native.nftCommits != 0 || native.applyCalls != 0 {
-				t.Fatalf("route was not checked before rule writes: inspections=%d checks=%d commits=%d legacy=%d",
-					inspections, native.nftChecks, native.nftCommits, native.applyCalls)
-			}
-			if d.planOn || !d.planPending || d.ingressInstalled || !d.dnsResumeAfterFirewall || d.fakeIP.Load() != nil {
-				t.Fatalf("guarded install failure lost its pending/FakeIP fence: on=%t pending=%t ingress=%t dnsFence=%t activeFakeIP=%t",
-					d.planOn, d.planPending, d.ingressInstalled, d.dnsResumeAfterFirewall, d.fakeIP.Load() != nil)
-			}
+			require.Equal(t, want, inspections, "route was not checked before rule writes: inspections=%d checks=%d commits=%d legacy=%d",
+				inspections, native.nftChecks, native.nftCommits, native.applyCalls)
+			require.Zero(t, native.nftChecks, "nftChecks")
+			require.Zero(t, native.nftCommits, "nftCommits")
+			require.Zero(t, native.applyCalls, "applyCalls")
+			require.False(t, d.planOn, "guarded install failure lost its pending/FakeIP fence")
+			require.True(t, d.planPending, "guarded install failure lost its pending/FakeIP fence")
+			require.False(t, d.ingressInstalled, "guarded install failure lost its pending/FakeIP fence")
+			require.True(t, d.dnsResumeAfterFirewall, "guarded install failure lost its pending/FakeIP fence")
+			require.Nil(t, d.fakeIP.Load(), "guarded install failure lost its pending/FakeIP fence")
 		})
 	}
 }
@@ -212,7 +218,7 @@ func TestAcceptedFirewallOwnsPendingRepairAndDNSAdmission(t *testing.T) {
 				AllowUDPFallback: func(context.Context) bool { return false },
 				Upstreams:        []model.Upstream{{Kind: model.UpstreamTLS}},
 				DialContext: func(context.Context, string, string) (net.Conn, error) {
-					t.Error("in-memory admission probe unexpectedly dialed")
+					assert.Fail(t, "in-memory admission probe unexpectedly dialed")
 					return nil, errors.New("unexpected admission probe dial")
 				},
 			})
@@ -222,14 +228,11 @@ func TestAcceptedFirewallOwnsPendingRepairAndDNSAdmission(t *testing.T) {
 				t.Helper()
 				admitted = false
 				reply := resolver.Resolve(t.Context(), query)
-				if reply.Rcode != dns.RcodeServerFailure || len(reply.Answer) != 0 {
-					t.Fatalf("admission probe did not fail without an upstream: %v", reply)
-				}
+				require.Equal(t, dns.RcodeServerFailure, reply.Rcode, "admission probe did not fail without an upstream: %v", reply)
+				require.Empty(t, reply.Answer, "admission probe did not fail without an upstream: %v", reply)
 				return admitted
 			}
-			if probeAdmission() {
-				t.Fatal("suspended DNS gate admitted a query before firewall reconciliation")
-			}
+			require.False(t, probeAdmission(), "suspended DNS gate admitted a query before firewall reconciliation")
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -250,22 +253,25 @@ func TestAcceptedFirewallOwnsPendingRepairAndDNSAdmission(t *testing.T) {
 			d.checkAcceptedFirewall(ctx, "watchdog")
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 			if mode == "pending" {
-				if runner.applyCalls != 1 || d.planPending || !d.planOn || d.restored != 1 ||
-					d.firewallRun.generation != 1 || len(entries) != 1 || entries[0].Firewall == nil ||
-					entries[0].Firewall.Outcome != "restored" {
-					t.Fatalf("pending plan did not verify and publish one repair: applies=%d restored=%d audit=%+v", runner.applyCalls, d.restored, entries)
-				}
-			} else if runner.applyCalls != 0 || len(entries) != 0 || d.firewallRun.generation != 0 || !d.firewallRun.at.IsZero() {
-				t.Fatalf("unnecessary legacy reconciliation: applies=%d audit=%+v status=%+v", runner.applyCalls, entries, d.firewallRun)
+				require.Equal(t, 1, runner.applyCalls, "pending plan did not verify and publish one repair: applies=%d restored=%d audit=%+v", runner.applyCalls, d.restored, entries)
+				require.False(t, d.planPending)
+				require.True(t, d.planOn)
+				require.Equal(t, 1, d.restored)
+				require.Equal(t, uint64(1), d.firewallRun.generation)
+				require.Len(t, entries, 1)
+				require.NotNil(t, entries[0].Firewall)
+				require.Equal(t, "restored", entries[0].Firewall.Outcome)
+			} else {
+				require.Zero(t, runner.applyCalls, "unnecessary legacy reconciliation: applies=%d audit=%+v status=%+v", runner.applyCalls, entries, d.firewallRun)
+				require.Empty(t, entries)
+				require.Zero(t, d.firewallRun.generation)
+				require.True(t, d.firewallRun.at.IsZero())
 			}
 			wantDNS := mode == "pending" || mode == "healthy"
 			wantIngress := wantDNS || mode == separatelyFenced
-			if d.ingressInstalled != wantIngress || d.dnsResumeAfterFirewall == wantIngress {
-				t.Fatalf("ingress installed=%t, DNS still fenced=%t; want ingress=%t", d.ingressInstalled, d.dnsResumeAfterFirewall, wantIngress)
-			}
-			if got := probeAdmission(); got != wantDNS {
-				t.Fatalf("DNS admission open=%t, want %t", got, wantDNS)
-			}
+			require.Equal(t, wantIngress, d.ingressInstalled, "ingress installed=%t, DNS still fenced=%t; want ingress=%t", d.ingressInstalled, d.dnsResumeAfterFirewall, wantIngress)
+			require.Equal(t, !wantIngress, d.dnsResumeAfterFirewall, "ingress installed=%t, DNS still fenced=%t; want ingress=%t", d.ingressInstalled, d.dnsResumeAfterFirewall, wantIngress)
+			require.Equal(t, wantDNS, probeAdmission(), "DNS admission open")
 		})
 	}
 }
@@ -283,13 +289,12 @@ func TestAcceptedFirewallPreservesForeignOrUnreadableNativeTables(t *testing.T) 
 			d.ingressInstalled, d.planPending = true, true
 			d.opt.Firewall.Run = firewallPlanRunner{
 				run: func(_ context.Context, _ string, name string, args ...string) error {
-					t.Errorf("unconfirmed drift attempted a firewall write: %s %v", name, args)
+					assert.Failf(t, "unconfirmed drift attempted a firewall write", "%s %v", name, args)
 					return errors.New(private)
 				},
 				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
-					if name != "nft" || !slices.Equal(args, []string{"-j", "-a", "list", "tables"}) {
-						t.Errorf("unexpected inspection: %s %v", name, args)
-					}
+					assert.Equal(t, "nft", name, "unexpected inspection: %s %v", name, args)
+					assert.Equal(t, []string{"-j", "-a", "list", "tables"}, args, "unexpected inspection: %s %v", name, args)
 					if tt.response == "" {
 						return nil, errors.New(private)
 					}
@@ -300,15 +305,19 @@ func TestAcceptedFirewallPreservesForeignOrUnreadableNativeTables(t *testing.T) 
 				d.checkAcceptedFirewall(t.Context(), "fw4_event")
 			}
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-			if d.ingressInstalled || !d.planPending || d.restored != 0 || d.firewallRun.lastError != "inspect_failed" ||
-				len(entries) != 1 || entries[0].Firewall == nil {
-				t.Fatalf("unknown table altered firewall readiness or did not audit exactly once: %+v", entries)
-			}
+			require.False(t, d.ingressInstalled, "unknown table altered firewall readiness or did not audit exactly once: %+v", entries)
+			require.True(t, d.planPending)
+			require.Zero(t, d.restored)
+			require.Equal(t, "inspect_failed", d.firewallRun.lastError)
+			require.Len(t, entries, 1)
+			require.NotNil(t, entries[0].Firewall)
 			event := entries[0].Firewall
-			if event.Before == nil || event.Before.Reason != tt.wantReason || event.Before.Error != "" ||
-				event.Outcome != "inspect_failed" || event.DurationMS == nil || strings.Contains(entries[0].Details, private) {
-				t.Fatalf("incorrect or unsafe inspection evidence: %+v / %s", event, entries[0].Details)
-			}
+			require.NotNil(t, event.Before, "incorrect or unsafe inspection evidence: %+v / %s", event, entries[0].Details)
+			require.Equal(t, tt.wantReason, event.Before.Reason)
+			require.Empty(t, event.Before.Error)
+			require.Equal(t, "inspect_failed", event.Outcome)
+			require.NotNil(t, event.DurationMS)
+			require.NotContains(t, entries[0].Details, private)
 		})
 	}
 }
@@ -323,11 +332,10 @@ func TestFirewallPlanNDMSFailureKeepsGenericDiagnostic(t *testing.T) {
 
 	d.commitWatchdogNeighborPlanLocked(t.Context(), d.plan, d.neighbors, ndmsRouting{}, true, false)
 
-	if runner.applyCalls != 1 || !d.dependenciesPending || d.firewallRun.lastError != "apply_failed" {
-		t.Fatalf("NDMS rejection did not leave dependencies pending: applies=%d pending=%t status=%+v",
-			runner.applyCalls, d.dependenciesPending, d.firewallRun)
-	}
-	if !strings.Contains(log.String(), "NDMS routing update could not be installed") || strings.Contains(log.String(), private) {
-		t.Fatalf("NDMS rejection lost its safe diagnostic: %s", log.String())
-	}
+	require.Equal(t, 1, runner.applyCalls, "NDMS rejection did not leave dependencies pending: applies=%d pending=%t status=%+v",
+		runner.applyCalls, d.dependenciesPending, d.firewallRun)
+	require.True(t, d.dependenciesPending)
+	require.Equal(t, "apply_failed", d.firewallRun.lastError)
+	require.Contains(t, log.String(), "NDMS routing update could not be installed")
+	require.NotContains(t, log.String(), private)
 }

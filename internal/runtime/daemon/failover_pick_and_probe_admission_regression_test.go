@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFailoverPickPriorityRegression(t *testing.T) {
@@ -37,9 +38,7 @@ func TestFailoverPickPriorityRegression(t *testing.T) {
 		{"last matching active position defines priority prefix", []string{"a", "b", "a"}, "a", map[string]*health{"b": ready}, "b"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pick(tt.chain, tt.cur, tt.hs, now, downAfter, upAfter); got != tt.want {
-				t.Fatalf("selected %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, pick(tt.chain, tt.cur, tt.hs, now, downAfter, upAfter), "selected")
 		})
 	}
 }
@@ -60,9 +59,8 @@ func TestFailoverProbeAdmissionRegression(t *testing.T) {
 	for _, id := range []string{"offline", "disabled", "paused", "not-configured"} {
 		t.Run(id, func(t *testing.T) {
 			latency, err := d.probeTarget(context.Background(), id, target)
-			if latency != 0 || err == nil || err.Error() != "connection is not running" {
-				t.Fatalf("rejected probe: latency=%s, err=%v; want connection-not-running diagnostic and no latency", latency, err)
-			}
+			require.Zero(t, latency, "rejected probe should report no latency")
+			require.EqualError(t, err, "connection is not running", "rejected probe")
 		})
 	}
 }

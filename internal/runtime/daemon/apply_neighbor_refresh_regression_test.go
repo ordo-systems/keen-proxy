@@ -7,13 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyNeighborRefreshRegression(t *testing.T) {
@@ -62,9 +63,7 @@ func TestApplyNeighborRefreshRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "synthetic-arp")
 			if !tc.missing {
-				if err := os.WriteFile(path, []byte(arp), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(path, []byte(arp), 0o600))
 			}
 			var log bytes.Buffer
 			prev, next := &model.Config{}, &model.Config{}
@@ -116,26 +115,21 @@ func TestApplyNeighborRefreshRegression(t *testing.T) {
 			err := d.refreshApplyNeighborsLocked(next, ingress, tc.save)
 			d.mu.Unlock()
 			if tc.wantReject {
-				if err == nil || !strings.Contains(err.Error(), "set a static IPv4 address") ||
-					!strings.Contains(log.String(), "ARP read failed during device Apply") {
-					t.Errorf("missing ARP did not reject a new saved MAC-only exclusion safely: err=%v log=%q", err, log.String())
+				assert.ErrorContains(t, err, "set a static IPv4 address", "missing ARP did not reject a new saved MAC-only exclusion safely: log=%q", log.String())
+				assert.Contains(t, log.String(), "ARP read failed during device Apply", "missing ARP did not reject a new saved MAC-only exclusion safely: err=%v", err)
+				assert.NotContains(t, log.String(), path, "ARP path leaked into Apply diagnostics")
+				if err != nil {
+					assert.NotContains(t, err.Error(), path, "ARP path leaked into Apply diagnostics")
 				}
-				if strings.Contains(log.String(), path) || (err != nil && strings.Contains(err.Error(), path)) {
-					t.Error("ARP path leaked into Apply diagnostics")
-				}
-			} else if err != nil {
-				t.Errorf("neighbor refresh rejected %s: %v", tc.name, err)
+			} else {
+				assert.NoError(t, err, "neighbor refresh rejected %s", tc.name)
 			}
-			if !reflect.DeepEqual(d.neighbors, tc.want) {
-				t.Errorf("routing neighbor table = %+v, want %+v", d.neighbors, tc.want)
-			}
+			assert.Equal(t, tc.want, d.neighbors, "routing neighbor table")
 			wantOldName := ""
 			if reflect.DeepEqual(tc.want, stale) && !tc.wantReject {
 				wantOldName = "old owner"
 			}
-			if got := d.clientName(oldIP); got != wantOldName {
-				t.Errorf("journal owner = %q, want %q", got, wantOldName)
-			}
+			assert.Equal(t, wantOldName, d.clientName(oldIP), "journal owner")
 		})
 	}
 }

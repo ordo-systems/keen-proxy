@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestCLIFlagPrecedence pins diagnostic precedence and startup short-circuiting
@@ -19,15 +21,11 @@ func TestCLIFlagPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "token")
 	const token = "synthetic-cli-token\n"
-	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(tokenPath, []byte(token), 0o600))
 	cfg := filepath.Join(dir, "config.yaml")
 	writeAccessConfig(t, cfg, "127.0.0.1:0", tokenPath, "lo")
 	configRaw, err := os.ReadFile(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ruleSets := filepath.Join(dir, "rule-sets")
 	arp := filepath.Join(dir, "arp")
 	baseArgs := []string{"-config", cfg, "-rule-sets", ruleSets, "-arp", arp}
@@ -53,10 +51,9 @@ func TestCLIFlagPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append(append([]string(nil), tc.flags...), baseArgs...)
 			stdout, stderr, code := runKeenproxy(t, args...)
-			if code != tc.code || stdout != tc.stdout || stderr != tc.stderr {
-				t.Fatalf("code %d stdout %q stderr %q; want code %d stdout %q stderr %q",
-					code, stdout, stderr, tc.code, tc.stdout, tc.stderr)
-			}
+			require.Equal(t, tc.code, code, "stdout %q stderr %q", stdout, stderr)
+			require.Equal(t, tc.stdout, stdout, "code %d stderr %q", code, stderr)
+			require.Equal(t, tc.stderr, stderr, "code %d stdout %q", code, stdout)
 			assertUntouched(t, tokenPath, token)
 			assertUntouched(t, cfg, string(configRaw))
 			assertAbsent(t, ruleSets)

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +14,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type topologyCoreFirewallFunc func(context.Context, string, string, ...string) error
@@ -85,17 +85,18 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 			guardCalls := 0
 			d.opt.Firewall = &netfilter.Firewall{Run: topologyCoreFirewallFunc(func(gotCtx context.Context, input, name string, args ...string) error {
 				guardCalls++
-				if gotCtx != ctx || name != "nft" || !slices.Equal(args, []string{"-f", "-"}) ||
-					!strings.Contains(input, `iifname "fixture-old"`) || !strings.Contains(input, "th dport 53 drop") ||
-					strings.Contains(input, " tproxy ") || strings.Contains(input, " dnat ") {
-					t.Errorf("guard must fence the accepted scope before fallback, got %s %v:\n%s", name, args, input)
-				}
-				if d.dnsScoped != scoped || d.dnsScopeResolver != resolver {
-					t.Error("guard must run before scoped DNS is retired")
-				}
+				assert.Equal(t, ctx, gotCtx, "guard must fence the accepted scope before fallback")
+				assert.Equal(t, "nft", name, "guard must fence the accepted scope before fallback")
+				assert.Equal(t, []string{"-f", "-"}, args, "guard must fence the accepted scope before fallback")
+				assert.Contains(t, input, `iifname "fixture-old"`, "guard must fence the accepted scope before fallback")
+				assert.Contains(t, input, "th dport 53 drop", "guard must fence the accepted scope before fallback")
+				assert.NotContains(t, input, " tproxy ", "guard must fence the accepted scope before fallback")
+				assert.NotContains(t, input, " dnat ", "guard must fence the accepted scope before fallback")
+				assert.Same(t, scoped, d.dnsScoped, "guard must run before scoped DNS is retired")
+				assert.Same(t, resolver, d.dnsScopeResolver, "guard must run before scoped DNS is retired")
 				if d.mu.TryLock() {
 					d.mu.Unlock()
-					t.Error("guard ran without the daemon lock")
+					assert.Fail(t, "guard ran without the daemon lock")
 				}
 				if tt.failGuard {
 					return guardFailure
@@ -111,35 +112,41 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 				guard: tt.guard, dnsReopened: tt.reopened, tcpRebind: tt.rebind,
 			}, candidate)
 			d.mu.Unlock()
-			if err == nil || !strings.HasPrefix(err.Error(), tt.wantErr) || (tt.failGuard && !errors.Is(err, guardFailure)) {
-				t.Fatalf("returned error %v, want %q", err, tt.wantErr)
+			require.Error(t, err, "want %q", tt.wantErr)
+			require.True(t, strings.HasPrefix(err.Error(), tt.wantErr), "returned error %v, want prefix %q", err, tt.wantErr)
+			if tt.failGuard {
+				require.ErrorIs(t, err, guardFailure)
 			}
 			wantOut := candidate
 			if tt.wantClosed {
 				wantOut = compile.Output{}
 			}
-			if !reflect.DeepEqual(got, wantOut) {
-				t.Fatalf("returned output %+v, want %+v", got, wantOut)
-			}
-			if (guardCalls == 1) != tt.wantGuard || guardCalls > 1 {
-				t.Errorf("guard calls = %d, want one call=%t", guardCalls, tt.wantGuard)
+			require.Equal(t, wantOut, got, "returned output")
+			if tt.wantGuard {
+				assert.Equal(t, 1, guardCalls, "guard calls")
+			} else {
+				assert.Equal(t, 0, guardCalls, "guard calls")
 			}
 			if tt.wantClosed {
-				if d.dnsScoped != nil || d.dnsScopeResolver != nil {
-					t.Error("fallback compiler failure retained scoped DNS")
-				}
-			} else if d.dnsScoped != scoped || d.dnsScopeResolver != resolver {
-				t.Error("early failure retired the previously owned scoped DNS")
+				assert.Nil(t, d.dnsScoped, "fallback compiler failure retained scoped DNS")
+				assert.Nil(t, d.dnsScopeResolver, "fallback compiler failure retained scoped DNS")
+			} else {
+				assert.Same(t, scoped, d.dnsScoped, "early failure retired the previously owned scoped DNS")
+				assert.Same(t, resolver, d.dnsScopeResolver, "early failure retired the previously owned scoped DNS")
 			}
-			if d.dns != ordinary || d.scopeBoundIfIndex != tt.boundIndex || d.dnsResumeAfterFirewall != tt.rebind ||
-				d.eng.Generation() != generation || d.apply.activeRouteMetadata.Load() != metadata ||
-				d.plan.ScopeGuardOnly != tt.alreadyGuarded || d.installedScope.OpenWrtScope != accepted.OpenWrtScope {
-				t.Error("failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Same(t, ordinary, d.dns, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Equal(t, tt.boundIndex, d.scopeBoundIfIndex, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Equal(t, tt.rebind, d.dnsResumeAfterFirewall, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.True(t, d.eng.Generation() == generation, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Same(t, metadata, d.apply.activeRouteMetadata.Load(), "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Equal(t, tt.alreadyGuarded, d.plan.ScopeGuardOnly, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.Same(t, accepted.OpenWrtScope, d.installedScope.OpenWrtScope, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			if tt.wantWarning {
+				assert.Contains(t, logs.String(), "scoped core unavailable, restoring ordinary interception", "unexpected recovery diagnostic")
+			} else {
+				assert.NotContains(t, logs.String(), "scoped core unavailable, restoring ordinary interception", "unexpected recovery diagnostic")
 			}
-			if strings.Contains(logs.String(), "scoped core unavailable, restoring ordinary interception") != tt.wantWarning ||
-				strings.Contains(logs.String(), "core restarted") {
-				t.Errorf("unexpected recovery diagnostic: %s", logs.String())
-			}
+			assert.NotContains(t, logs.String(), "core restarted", "unexpected recovery diagnostic")
 		})
 	}
 }

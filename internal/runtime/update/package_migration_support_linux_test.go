@@ -4,12 +4,13 @@ package update
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPackageMigrationUnsupportedPlatformDetection(t *testing.T) {
@@ -53,27 +54,19 @@ func TestPackageMigrationUnsupportedPlatformDetection(t *testing.T) {
 			root := t.TempDir()
 			if tc.writeFile {
 				path := filepath.Join(root, "etc/openwrt_release")
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 				writeTreeFile(t, path, tc.release, 0644)
 			}
 			m := &Manager{prefix: root, platform: tc.platform, arch: tc.arch}
-			if got := m.packageMigrationUnsupported(); got != tc.want {
-				t.Fatalf("packageMigrationUnsupported = %t, want %t", got, tc.want)
-			}
+			require.Equal(t, tc.want, m.packageMigrationUnsupported(), "packageMigrationUnsupported")
 		})
 	}
 	t.Run("non_regular_release", func(t *testing.T) {
 		root := t.TempDir()
 		path := filepath.Join(root, "etc/openwrt_release")
-		if err := os.MkdirAll(path, 0700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(path, 0700))
 		m := &Manager{prefix: root, platform: "openwrt", arch: "arm64"}
-		if m.packageMigrationUnsupported() {
-			t.Fatal("non-regular OpenWrt release file was treated as deterministic incompatibility")
-		}
+		require.False(t, m.packageMigrationUnsupported(), "non-regular OpenWrt release file was treated as deterministic incompatibility")
 	})
 }
 
@@ -97,19 +90,13 @@ func packageMigrationWorkerFixture(t *testing.T, platform string) (*Manager, str
 		m = newOpenWrt(root, exe, config, "arm64", slog.Default())
 		rawAssets = []string{"keenproxy-linux-arm64", "keenproxy.openwrt", "SHA256SUMS"}
 	default:
-		t.Fatalf("unexpected fixture platform %q", platform)
+		require.FailNowf(t, "unexpected fixture platform", "%q", platform)
 	}
-	if m == nil {
-		t.Fatal("fixture installation was not recognized")
-	}
+	require.NotNil(t, m, "fixture installation was not recognized")
 	for _, dir := range []string{filepath.Dir(config), filepath.Dir(m.metadata), filepath.Join(root, "bin")} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(dir, 0755))
 	}
-	if err := os.Symlink("/bin/sh", m.shell); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("/bin/sh", m.shell))
 	writeTreeFile(t, config, "mode: redirect\n", 0600)
 	writeTreeFile(t, m.metadata, "current v0.4.0\nprevious v0.3.0\nvariant full\n", 0644)
 	writeTreeFile(t, filepath.Join(root, "bin/opkg"), "", 0755)
@@ -134,87 +121,65 @@ func TestPackageDefaultUnsupportedPlatformKeepsRawUpdates(t *testing.T) {
 			m.Check(context.Background(), true)
 
 			status := m.Status()
-			if !status.Available || status.Latest != "v0.5.0" || status.PackageManaged ||
-				!status.PackageMigrationUnsupported || status.PackageMigrationAvailable {
-				t.Fatalf("unsupported platform status = %+v", status)
-			}
-			if status.Preferences.MigrateToPackage == nil || *status.Preferences.MigrateToPackage {
-				t.Fatalf("unsupported platform did not expose effective raw preference: %+v", status.Preferences)
-			}
+			require.True(t, status.Available, "unsupported platform status = %+v", status)
+			require.Equal(t, "v0.5.0", status.Latest, "unsupported platform status = %+v", status)
+			require.False(t, status.PackageManaged, "unsupported platform status = %+v", status)
+			require.True(t, status.PackageMigrationUnsupported, "unsupported platform status = %+v", status)
+			require.False(t, status.PackageMigrationAvailable, "unsupported platform status = %+v", status)
+			require.NotNil(t, status.Preferences.MigrateToPackage, "unsupported platform did not expose effective raw preference: %+v", status.Preferences)
+			require.False(t, *status.Preferences.MigrateToPackage, "unsupported platform did not expose effective raw preference: %+v", status.Preferences)
 			marker, exists, err := markerContents(t, m)
-			if err != nil || exists {
-				t.Fatalf("status created raw-only marker: %q %t %v", marker, exists, err)
-			}
+			require.NoError(t, err, "status created raw-only marker: %q", marker)
+			require.False(t, exists, "status created raw-only marker: %q", marker)
 
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
-				t.Fatalf("explicit migration on unsupported platform = %v, want ErrMigrationUnavailable", err)
-			}
-			if err := m.Install("v0.5.0", false, preferenceBool(true)); !errors.Is(err, ErrMigrationUnavailable) {
-				t.Fatalf("explicit migration install on unsupported platform = %v, want ErrMigrationUnavailable", err)
-			}
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable, "explicit migration on unsupported platform")
+			require.ErrorIs(t, m.Install("v0.5.0", false, preferenceBool(true)), ErrMigrationUnavailable, "explicit migration install on unsupported platform")
 			assertPackageDefaultWorkerAbsent(t, m.prefix, "raw-arguments")
 			assertPackageDefaultWorkerAbsent(t, m.prefix, "package-arguments")
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("explicit migration rejection changed raw-only marker: %t %v", exists, err)
-			}
+			_, exists, err = markerContents(t, m)
+			require.NoError(t, err, "explicit migration rejection changed raw-only marker")
+			require.False(t, exists, "explicit migration rejection changed raw-only marker")
 
-			if err := m.Start("v0.5.0", false); err != nil {
-				t.Fatalf("default manual update on unsupported platform: %v", err)
-			}
+			require.NoError(t, m.Start("v0.5.0", false), "default manual update on unsupported platform")
 			awaitWorkerResult(t, m, "success", "v0.5.0")
 			const wantRaw = "--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n--no-pkg-install\n"
 			root := m.prefix
-			if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != wantRaw {
-				t.Fatalf("manual raw arguments = %q, want %q", got, wantRaw)
-			}
+			require.Equal(t, wantRaw, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "manual raw arguments")
 			assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("manual raw update wrote raw-only marker: %t %v", exists, err)
-			}
+			_, exists, err = markerContents(t, m)
+			require.NoError(t, err, "manual raw update wrote raw-only marker")
+			require.False(t, exists, "manual raw update wrote raw-only marker")
 
-			if err := os.Remove(filepath.Join(m.dir, "job")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Remove(filepath.Join(root, "raw-arguments")); err != nil {
-				t.Fatal(err)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Remove(filepath.Join(m.dir, "job")))
+			require.NoError(t, os.Remove(filepath.Join(root, "raw-arguments")))
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
 			now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-			if m.scheduled(context.Background(), func() time.Time { return now }) {
-				t.Fatal("unsupported scheduled raw update requested a busy retry")
-			}
+			require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "unsupported scheduled raw update requested a busy retry")
 			awaitWorkerResult(t, m, "success", "v0.5.0")
-			if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != wantRaw {
-				t.Fatalf("scheduled raw arguments = %q, want %q", got, wantRaw)
-			}
+			require.Equal(t, wantRaw, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "scheduled raw arguments")
 			assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("scheduled raw update wrote raw-only marker: %t %v", exists, err)
-			}
-			if saved, err := m.settings(); err != nil || saved.AttemptDate != now.Format(time.DateOnly) {
-				t.Fatalf("scheduled raw attempt = %+v, %v", saved, err)
-			}
-			if got := m.Status().Preferences; got.MigrateToPackage == nil || *got.MigrateToPackage {
-				t.Fatalf("scheduled raw update changed effective preference: %+v", got)
-			}
+			_, exists, err = markerContents(t, m)
+			require.NoError(t, err, "scheduled raw update wrote raw-only marker")
+			require.False(t, exists, "scheduled raw update wrote raw-only marker")
+			saved, err := m.settings()
+			require.NoError(t, err, "scheduled raw attempt")
+			require.Equal(t, now.Format(time.DateOnly), saved.AttemptDate, "scheduled raw attempt: %+v", saved)
+			got := m.Status().Preferences
+			require.NotNil(t, got.MigrateToPackage, "scheduled raw update changed effective preference: %+v", got)
+			require.False(t, *got.MigrateToPackage, "scheduled raw update changed effective preference: %+v", got)
 
-			if err := m.SetPreferences(Preferences{Enabled: false, Time: "04:00", MigrateToPackage: preferenceBool(false)}); err != nil {
-				t.Fatalf("explicit opt-out on unsupported platform: %v", err)
-			}
-			if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-				t.Fatalf("explicit opt-out marker = %q %t %v", marker, exists, err)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: false, Time: "04:00", MigrateToPackage: preferenceBool(true)}); err != nil {
-				t.Fatalf("opt-out removal on unsupported platform: %v", err)
-			}
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("opt-out removal left marker: %t %v", exists, err)
-			}
-			if got := m.Status().Preferences; got.MigrateToPackage == nil || *got.MigrateToPackage {
-				t.Fatalf("effective preference changed after marker removal: %+v", got)
-			}
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: false, Time: "04:00", MigrateToPackage: preferenceBool(false)}), "explicit opt-out on unsupported platform")
+			marker, exists, err = markerContents(t, m)
+			require.NoError(t, err, "explicit opt-out marker")
+			require.True(t, exists, "explicit opt-out marker")
+			require.Equal(t, "1\n", marker, "explicit opt-out marker")
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: false, Time: "04:00", MigrateToPackage: preferenceBool(true)}), "opt-out removal on unsupported platform")
+			_, exists, err = markerContents(t, m)
+			require.NoError(t, err, "opt-out removal left marker")
+			require.False(t, exists, "opt-out removal left marker")
+			got = m.Status().Preferences
+			require.NotNil(t, got.MigrateToPackage, "effective preference changed after marker removal: %+v", got)
+			require.False(t, *got.MigrateToPackage, "effective preference changed after marker removal: %+v", got)
 		})
 	}
 }
@@ -233,38 +198,31 @@ func TestPackageDefaultSupportedPlatformMissingPackageAssetsFailsClosed(t *testi
 			m.Check(context.Background(), true)
 
 			status := m.Status()
-			if !status.Available || status.Latest != "v0.5.0" || status.PackageMigrationUnsupported ||
-				status.PackageMigrationAvailable || status.PackageManaged {
-				t.Fatalf("supported platform missing package assets status = %+v", status)
-			}
-			if prefs := status.Preferences; prefs.MigrateToPackage == nil || !*prefs.MigrateToPackage {
-				t.Fatalf("supported platform switched raw preference because package assets are missing: %+v", prefs)
-			}
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("status wrote raw-only marker: %t %v", exists, err)
-			}
-			if err := m.Start("v0.5.0", false); !errors.Is(err, ErrMigrationUnavailable) {
-				t.Fatalf("default update without package assets = %v, want ErrMigrationUnavailable", err)
-			}
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
-				t.Fatalf("explicit migration without package assets = %v, want ErrMigrationUnavailable", err)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-				t.Fatal(err)
-			}
+			require.True(t, status.Available, "supported platform missing package assets status = %+v", status)
+			require.Equal(t, "v0.5.0", status.Latest, "supported platform missing package assets status = %+v", status)
+			require.False(t, status.PackageMigrationUnsupported, "supported platform missing package assets status = %+v", status)
+			require.False(t, status.PackageMigrationAvailable, "supported platform missing package assets status = %+v", status)
+			require.False(t, status.PackageManaged, "supported platform missing package assets status = %+v", status)
+			prefs := status.Preferences
+			require.NotNil(t, prefs.MigrateToPackage, "supported platform switched raw preference because package assets are missing: %+v", prefs)
+			require.True(t, *prefs.MigrateToPackage, "supported platform switched raw preference because package assets are missing: %+v", prefs)
+			_, exists, err := markerContents(t, m)
+			require.NoError(t, err, "status wrote raw-only marker")
+			require.False(t, exists, "status wrote raw-only marker")
+			require.ErrorIs(t, m.Start("v0.5.0", false), ErrMigrationUnavailable, "default update without package assets")
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable, "explicit migration without package assets")
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
 			now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-			if m.scheduled(context.Background(), func() time.Time { return now }) {
-				t.Fatal("scheduled update without package assets requested a busy retry")
-			}
+			require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "scheduled update without package assets requested a busy retry")
 			assertPackageDefaultWorkerAbsent(t, root, "raw-arguments")
 			assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
 			assertPackageDefaultWorkerAbsent(t, m.dir, "job")
-			if _, exists, err := markerContents(t, m); err != nil || exists {
-				t.Fatalf("scheduled rejection wrote raw-only marker: %t %v", exists, err)
-			}
-			if saved, err := m.settings(); err != nil || saved.AttemptDate != now.Format(time.DateOnly) {
-				t.Fatalf("scheduled rejection attempt = %+v, %v", saved, err)
-			}
+			_, exists, err = markerContents(t, m)
+			require.NoError(t, err, "scheduled rejection wrote raw-only marker")
+			require.False(t, exists, "scheduled rejection wrote raw-only marker")
+			saved, err := m.settings()
+			require.NoError(t, err, "scheduled rejection attempt")
+			require.Equal(t, now.Format(time.DateOnly), saved.AttemptDate, "scheduled rejection attempt: %+v", saved)
 		})
 	}
 }
@@ -278,19 +236,17 @@ func TestPackageDefaultMalformedOpenWrtFirmwareStaysFailClosed(t *testing.T) {
 	m.Check(context.Background(), true)
 
 	status := m.Status()
-	if !status.Available || status.Latest != "v0.5.0" || status.PackageMigrationUnsupported ||
-		status.PackageMigrationAvailable {
-		t.Fatalf("malformed OpenWrt firmware status = %+v", status)
-	}
-	if prefs := status.Preferences; prefs.MigrateToPackage == nil || !*prefs.MigrateToPackage {
-		t.Fatalf("malformed firmware switched raw preference: %+v", prefs)
-	}
-	if err := m.Start("v0.5.0", false); !errors.Is(err, ErrMigrationUnavailable) {
-		t.Fatalf("default update with malformed firmware = %v, want ErrMigrationUnavailable", err)
-	}
+	require.True(t, status.Available, "malformed OpenWrt firmware status = %+v", status)
+	require.Equal(t, "v0.5.0", status.Latest, "malformed OpenWrt firmware status = %+v", status)
+	require.False(t, status.PackageMigrationUnsupported, "malformed OpenWrt firmware status = %+v", status)
+	require.False(t, status.PackageMigrationAvailable, "malformed OpenWrt firmware status = %+v", status)
+	prefs := status.Preferences
+	require.NotNil(t, prefs.MigrateToPackage, "malformed firmware switched raw preference: %+v", prefs)
+	require.True(t, *prefs.MigrateToPackage, "malformed firmware switched raw preference: %+v", prefs)
+	require.ErrorIs(t, m.Start("v0.5.0", false), ErrMigrationUnavailable, "default update with malformed firmware")
 	assertPackageDefaultWorkerAbsent(t, m.prefix, "raw-arguments")
 	assertPackageDefaultWorkerAbsent(t, m.prefix, "package-arguments")
-	if _, exists, err := markerContents(t, m); err != nil || exists {
-		t.Fatalf("malformed firmware changed raw-only marker: %t %v", exists, err)
-	}
+	_, exists, err := markerContents(t, m)
+	require.NoError(t, err, "malformed firmware changed raw-only marker")
+	require.False(t, exists, "malformed firmware changed raw-only marker")
 }

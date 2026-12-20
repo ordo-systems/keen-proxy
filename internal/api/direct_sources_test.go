@@ -4,12 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDirectSourcesAPI(t *testing.T) {
@@ -17,12 +17,8 @@ func TestDirectSourcesAPI(t *testing.T) {
 	const peer = "192.168.7.10:12345"
 	const path = "/api/direct-sources"
 	h := s.Handler()
-	if w := do(t, h, http.MethodGet, path, "", "", peer); w.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated inventory returned %d", w.Code)
-	}
-	if w := do(t, h, http.MethodGet, path, "", s.Token, "198.51.100.10:12345"); w.Code != http.StatusForbidden {
-		t.Fatalf("public inventory request returned %d", w.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, do(t, h, http.MethodGet, path, "", "", peer).Code, "unauthenticated inventory")
+	require.Equal(t, http.StatusForbidden, do(t, h, http.MethodGet, path, "", s.Token, "198.51.100.10:12345").Code, "public inventory request")
 	want := []daemon.DirectSourceAddress{
 		{Address: "192.0.2.90", Interface: "eth3"},
 		{Address: "2001:db8::90", Interface: "eth3"},
@@ -30,19 +26,19 @@ func TestDirectSourcesAPI(t *testing.T) {
 	d.directSources = want
 	w := do(t, h, http.MethodGet, path, "", s.Token, peer)
 	var got []daemon.DirectSourceAddress
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
-		json.Unmarshal(w.Body.Bytes(), &got) != nil || !slices.Equal(got, want) ||
-		!strings.Contains(w.Body.String(), `"interface":"eth3"`) {
-		t.Fatalf("inventory returned %d, headers %v, body %s", w.Code, w.Header(), w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "inventory headers %v, body %s", w.Header(), w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "body %s", w.Body)
+	require.Equal(t, want, got)
+	require.Contains(t, w.Body.String(), `"interface":"eth3"`)
 	d.directSources = nil
-	if w := do(t, h, http.MethodGet, path, "", s.Token, peer); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
-		t.Fatalf("empty inventory returned %d: %s", w.Code, w.Body)
-	}
+	w = do(t, h, http.MethodGet, path, "", s.Token, peer)
+	require.Equal(t, http.StatusOK, w.Code, "empty inventory: %s", w.Body)
+	require.Equal(t, "[]", strings.TrimSpace(w.Body.String()), "empty inventory")
 	d.directSourcesErr = errors.New("private inventory failure")
-	if w := do(t, h, http.MethodGet, path, "", s.Token, peer); w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "private") {
-		t.Fatalf("unavailable inventory returned %d: %s", w.Code, w.Body)
-	}
+	w = do(t, h, http.MethodGet, path, "", s.Token, peer)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, "unavailable inventory: %s", w.Body)
+	require.NotContains(t, w.Body.String(), "private", "unavailable inventory")
 }
 
 func TestDirectSourceDryRun(t *testing.T) {
@@ -53,16 +49,15 @@ func TestDirectSourceDryRun(t *testing.T) {
 		w := do(t, h, http.MethodPost, "/api/config/validate", draft, s.Token, "192.168.7.10:12345")
 		return w.Code, w.Body.String()
 	}
-	if code, body := preview(); code != http.StatusUnprocessableEntity || !strings.Contains(body, "clients[0].direct_source_ipv6") || !strings.Contains(body, "2001:db8::90") {
-		t.Fatalf("nonlocal dry-run returned %d: %s", code, body)
-	}
+	code, body := preview()
+	require.Equal(t, http.StatusUnprocessableEntity, code, "nonlocal dry-run: %s", body)
+	require.Contains(t, body, "clients[0].direct_source_ipv6")
+	require.Contains(t, body, "2001:db8::90")
 	d.directSources = []daemon.DirectSourceAddress{{Address: "2001:db8::90", Interface: "eth3"}}
-	if code, body := preview(); code != http.StatusOK {
-		t.Fatalf("local dry-run returned %d: %s", code, body)
-	}
-	if d.applyCalls != 0 || len(d.Config().Clients) != 0 {
-		t.Fatal("dry-run changed the applied configuration")
-	}
+	code, body = preview()
+	require.Equal(t, http.StatusOK, code, "local dry-run: %s", body)
+	require.Zero(t, d.applyCalls, "dry-run changed the applied configuration")
+	require.Empty(t, d.Config().Clients, "dry-run changed the applied configuration")
 }
 
 func TestDirectSourceBackupAndRedaction(t *testing.T) {
@@ -77,11 +72,9 @@ func TestDirectSourceBackupAndRedaction(t *testing.T) {
 	h := s.Handler()
 	backup := do(t, h, http.MethodGet, "/api/config/yaml", "", s.Token, lan)
 	got := previewYAMLBackup(t, h, backup, s.Token)
-	if !slices.Equal(got.Networks, d.cfg.Networks) || !slices.Equal(got.Clients, d.cfg.Clients) {
-		t.Fatalf("backup lost Direct sources: networks=%+v clients=%+v", got.Networks, got.Clients)
-	}
+	require.Equal(t, d.cfg.Networks, got.Networks, "backup lost Direct sources")
+	require.Equal(t, d.cfg.Clients, got.Clients, "backup lost Direct sources")
 	support := do(t, h, http.MethodGet, "/api/config/yaml?redacted=1", "", s.Token, lan)
-	if support.Code != http.StatusOK || strings.Contains(support.Body.String(), "direct_source_") {
-		t.Fatalf("support YAML exposed Direct sources: status=%d body=%s", support.Code, support.Body)
-	}
+	require.Equal(t, http.StatusOK, support.Code, "support YAML: %s", support.Body)
+	require.NotContains(t, support.Body.String(), "direct_source_", "support YAML exposed Direct sources")
 }

@@ -1,17 +1,17 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSRSStageStorage(t *testing.T) {
@@ -25,43 +25,33 @@ func TestNativeSRSStageStorage(t *testing.T) {
 		stage := func() os.FileInfo {
 			t.Helper()
 			got, err := d.StageNativeSRS(t.Context(), data)
-			if err != nil || got != digest {
-				t.Fatalf("stage returned %q, %v; want digest %q", got, err, digest)
-			}
+			require.NoError(t, err, "stage native SRS")
+			require.Equal(t, digest, got, "stage digest")
 			file, err := d.OpenNativeSRS(got)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer file.Close()
 			raw, err := io.ReadAll(file)
-			if err != nil || !bytes.Equal(raw, data) {
-				t.Fatalf("backup returned %x, %v; want original bytes", raw, err)
-			}
+			require.NoError(t, err, "backup read")
+			require.Equal(t, data, raw, "backup returned unexpected bytes")
 			info, err := file.Stat()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode := info.Mode().Perm(); mode&^0o600 != 0 || d.nativeSRSRuleCounts[digest] != 2 {
-				t.Errorf("staged mode = %v, rule count = %d; want mode no broader than 0600 and rule count 2", mode, d.nativeSRSRuleCounts[digest])
-			}
+			require.NoError(t, err)
+			mode := info.Mode().Perm()
+			assert.Zero(t, mode&^0o600, "staged mode = %v; want mode no broader than 0600", mode)
+			assert.Equal(t, 2, d.nativeSRSRuleCounts[digest], "staged rule count")
 			return info
 		}
 		first := stage()
-		if info, err := os.Stat(root); err != nil {
-			t.Fatal(err)
-		} else if mode := info.Mode().Perm(); mode&^0o700 != 0 {
-			t.Errorf("storage mode = %v; want mode no broader than 0700", mode)
-		}
+		info, err := os.Stat(root)
+		require.NoError(t, err)
+		mode := info.Mode().Perm()
+		assert.Zero(t, mode&^0o700, "storage mode = %v; want mode no broader than 0700", mode)
 		old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
-		if err := os.Chtimes(path, old, old); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chtimes(path, old, old))
 		// Simulate staging the same content after an in-memory cache eviction.
 		delete(d.nativeSRSRuleCounts, digest)
 		again := stage()
-		if !os.SameFile(first, again) || !again.ModTime().After(old) {
-			t.Errorf("duplicate upload must extend retention without replacing the file: mtime=%v", again.ModTime())
-		}
+		assert.True(t, os.SameFile(first, again), "duplicate upload must extend retention without replacing the file: mtime=%v", again.ModTime())
+		assert.True(t, again.ModTime().After(old), "duplicate upload must extend retention without replacing the file: mtime=%v", again.ModTime())
 	})
 
 	t.Run("validation_and_admission", func(t *testing.T) {
@@ -70,57 +60,48 @@ func TestNativeSRSStageStorage(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		var validation NativeSRSDiagnostic
-		if got, err := d.StageNativeSRS(ctx, []byte("not SRS")); got != "" || !errors.As(err, &validation) || !strings.Contains(validation.Error(), "SRS") {
-			t.Errorf("invalid bytes must yield a validation diagnostic before cancellation; got %q, %v", got, err)
+		got, err := d.StageNativeSRS(ctx, []byte("not SRS"))
+		assert.Empty(t, got, "invalid bytes must yield a validation diagnostic before cancellation")
+		if assert.ErrorAs(t, err, &validation, "invalid bytes must yield a validation diagnostic before cancellation") {
+			assert.Contains(t, validation.Error(), "SRS", "invalid bytes must yield a validation diagnostic before cancellation")
 		}
-		if got, err := d.StageNativeSRS(ctx, data); got != "" || !errors.Is(err, context.Canceled) {
-			t.Errorf("canceled valid upload must return its context error; got %q, %v", got, err)
-		}
-		if got, err := d.StageNativeSRS(t.Context(), data); got != "" || !errors.Is(err, errDaemonStopping) {
-			t.Errorf("stopped daemon must reject valid upload; got %q, %v", got, err)
-		}
-		if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) || len(d.nativeSRSRuleCounts) != 0 {
-			t.Errorf("rejection left staged state: stat=%v counts=%v", err, d.nativeSRSRuleCounts)
-		}
+		got, err = d.StageNativeSRS(ctx, data)
+		assert.Empty(t, got, "canceled valid upload must return its context error")
+		assert.ErrorIs(t, err, context.Canceled, "canceled valid upload must return its context error")
+		got, err = d.StageNativeSRS(t.Context(), data)
+		assert.Empty(t, got, "stopped daemon must reject valid upload")
+		assert.ErrorIs(t, err, errDaemonStopping, "stopped daemon must reject valid upload")
+		_, err = os.Stat(root)
+		assert.ErrorIs(t, err, os.ErrNotExist, "rejection left staged state")
+		assert.Empty(t, d.nativeSRSRuleCounts, "rejection left staged state")
 	})
 
 	t.Run("storage_errors", func(t *testing.T) {
 		dir := t.TempDir()
 		barrier := filepath.Join(dir, "file")
-		if err := os.WriteFile(barrier, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(barrier, nil, 0o600))
 		d := &Daemon{geoRuntime: geoRuntime{nativeSRSDir: filepath.Join(barrier, "srs")}}
 		expectError := func(want string) {
 			t.Helper()
 			got, err := d.StageNativeSRS(t.Context(), data)
-			if got != "" || err == nil || err.Error() != want {
-				t.Errorf("stage returned %q, %v; want empty digest and %q", got, err, want)
-			}
-			if len(d.nativeSRSRuleCounts) != 0 {
-				t.Errorf("failed stage cached a rule count: %v", d.nativeSRSRuleCounts)
-			}
+			assert.Empty(t, got, "stage digest")
+			assert.EqualError(t, err, want, "stage error")
+			assert.Empty(t, d.nativeSRSRuleCounts, "failed stage cached a rule count")
 		}
 		expectError("cannot create native SRS storage")
 		d.nativeSRSDir = dir
-		if err := os.Truncate(barrier, 64<<20); err != nil { // sparse fixture, over quota with any nonempty upload
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Truncate(barrier, 64<<20)) // sparse fixture, over quota with any nonempty upload
 		expectError("native SRS storage limit exceeded")
-		if err := os.Truncate(barrier, 0); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Truncate(barrier, 0))
 		path := filepath.Join(dir, digest+".srs")
-		if err := os.Mkdir(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Mkdir(path, 0o700))
 		expectError("cannot store native SRS file")
 		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) != 2 || entries[0].Name() != filepath.Base(path) || !entries[0].IsDir() || entries[1].Name() != "file" {
-			t.Errorf("failed publication left staging files or changed the destination: %v", entries)
+		require.NoError(t, err)
+		if assert.Len(t, entries, 2, "failed publication left staging files or changed the destination: %v", entries) {
+			assert.Equal(t, filepath.Base(path), entries[0].Name(), "failed publication changed the destination")
+			assert.True(t, entries[0].IsDir(), "failed publication changed the destination")
+			assert.Equal(t, "file", entries[1].Name(), "failed publication left staging files")
 		}
 	})
 }

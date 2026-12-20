@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReadSingBoxOversizedLineResumesAndSkipsMirror(t *testing.T) {
@@ -22,19 +25,15 @@ func TestReadSingBoxOversizedLineResumesAndSkipsMirror(t *testing.T) {
 	ReadSingBox(strings.NewReader(in), j, &mirror)
 
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 journal entries (warning + diagnostic), got %d: %+v", len(entries), entries)
-	}
+	require.Len(t, entries, 2, "expected 2 journal entries (warning + diagnostic)")
 	// Find returns newest-first: entries[0] is normal WARN, entries[1] is oversized diagnostic.
-	if entries[0].Source != "sing-box" || entries[0].Level != "WARN" || entries[0].Message != "outbound/fi: recovered after long line" {
-		t.Fatalf("unexpected normal entry: %+v", entries[0])
-	}
-	if entries[1].Source != "keenproxy" || entries[1].Level != "WARN" || !strings.Contains(entries[1].Message, "exceeded") {
-		t.Fatalf("unexpected oversized diagnostic entry: %+v", entries[1])
-	}
-	if mirror.String() != normal {
-		t.Fatalf("mirror must contain only the normal line, got len=%d content=%q", mirror.Len(), mirror.String())
-	}
+	require.Equal(t, "sing-box", entries[0].Source)
+	require.Equal(t, "WARN", entries[0].Level)
+	require.Equal(t, "outbound/fi: recovered after long line", entries[0].Message)
+	require.Equal(t, "keenproxy", entries[1].Source)
+	require.Equal(t, "WARN", entries[1].Level)
+	require.Contains(t, entries[1].Message, "exceeded")
+	require.Equal(t, normal, mirror.String(), "mirror must contain only the normal line")
 }
 
 func TestReadSingBoxOversizedLineRateLimited(t *testing.T) {
@@ -61,18 +60,12 @@ func TestReadSingBoxOversizedLineRateLimited(t *testing.T) {
 	readSingBox(strings.NewReader(b.String()), j, &mirror, opt)
 
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 2 {
-		t.Fatalf("expected 1 rate-limited diagnostic + 1 normal entry, got %d: %+v", len(entries), entries)
-	}
-	if entries[0].Source != "sing-box" || entries[0].Message != "still alive" {
-		t.Fatalf("unexpected normal entry: %+v", entries[0])
-	}
-	if entries[1].Source != "keenproxy" || entries[1].Level != "WARN" {
-		t.Fatalf("unexpected diagnostic entry: %+v", entries[1])
-	}
-	if mirror.String() != "WARN still alive\n" {
-		t.Fatalf("unexpected mirror output: %q", mirror.String())
-	}
+	require.Len(t, entries, 2, "expected 1 rate-limited diagnostic + 1 normal entry")
+	require.Equal(t, "sing-box", entries[0].Source)
+	require.Equal(t, "still alive", entries[0].Message)
+	require.Equal(t, "keenproxy", entries[1].Source)
+	require.Equal(t, "WARN", entries[1].Level)
+	require.Equal(t, "WARN still alive\n", mirror.String())
 
 	// Verify that advancing time past the rate-limit window emits a new diagnostic with suppressed count.
 	j2 := New(Options{})
@@ -98,12 +91,8 @@ func TestReadSingBoxOversizedLineRateLimited(t *testing.T) {
 	readSingBox(r, j2, nil, opt)
 
 	entries2 := j2.Find(Query{}, nil).Entries
-	if len(entries2) != 2 {
-		t.Fatalf("expected 2 rate-limited diagnostics across two windows, got %d: %+v", len(entries2), entries2)
-	}
-	if !strings.Contains(entries2[0].Message, "2 earlier") {
-		t.Fatalf("expected suppressed count in second diagnostic, got: %q", entries2[0].Message)
-	}
+	require.Len(t, entries2, 2, "expected 2 rate-limited diagnostics across two windows")
+	require.Contains(t, entries2[0].Message, "2 earlier", "expected suppressed count in second diagnostic")
 }
 
 func TestReadSingBoxRecoverableReadErrorRetriesAndResumes(t *testing.T) {
@@ -132,18 +121,12 @@ func TestReadSingBoxRecoverableReadErrorRetriesAndResumes(t *testing.T) {
 	readSingBox(r, j, &mirror, opt)
 
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 entries after recoverable errors, got %d: %+v", len(entries), entries)
-	}
-	if entries[0].Level != "ERROR" || entries[0].Message != "second line" {
-		t.Fatalf("unexpected second entry: %+v", entries[0])
-	}
-	if entries[1].Level != "WARN" || entries[1].Message != "first line" {
-		t.Fatalf("unexpected first entry: %+v", entries[1])
-	}
-	if got, want := mirror.String(), "WARN first line\nERROR second line\n"; got != want {
-		t.Fatalf("mirror = %q, want %q", got, want)
-	}
+	require.Len(t, entries, 2, "expected 2 entries after recoverable errors")
+	require.Equal(t, "ERROR", entries[0].Level)
+	require.Equal(t, "second line", entries[0].Message)
+	require.Equal(t, "WARN", entries[1].Level)
+	require.Equal(t, "first line", entries[1].Message)
+	require.Equal(t, "WARN first line\nERROR second line\n", mirror.String())
 }
 
 func TestReadSingBoxTerminalReadErrorUnblocksPipeWriter(t *testing.T) {
@@ -163,9 +146,8 @@ func TestReadSingBoxTerminalReadErrorUnblocksPipeWriter(t *testing.T) {
 	}()
 
 	// First write succeeds and is read; subsequent read hits terminal EBADF and closes pr.
-	if _, err := io.WriteString(pw, "WARN before failure\n"); err != nil {
-		t.Fatalf("first write failed: %v", err)
-	}
+	_, err := io.WriteString(pw, "WARN before failure\n")
+	require.NoError(t, err, "first write failed")
 
 	// Next write must fail with io.ErrClosedPipe rather than blocking forever.
 	writeErrCh := make(chan error, 1)
@@ -177,28 +159,23 @@ func TestReadSingBoxTerminalReadErrorUnblocksPipeWriter(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("ReadSingBox did not exit after terminal read error")
+		require.Fail(t, "ReadSingBox did not exit after terminal read error")
 	}
 
 	select {
 	case err := <-writeErrCh:
-		if !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("expected io.ErrClosedPipe for pipe writer, got %v", err)
-		}
+		require.ErrorIs(t, err, io.ErrClosedPipe)
 	case <-time.After(2 * time.Second):
-		t.Fatal("pipe writer remained blocked after ReadSingBox terminal error")
+		require.Fail(t, "pipe writer remained blocked after ReadSingBox terminal error")
 	}
 
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 entries (first WARN + terminal ERROR), got %d: %+v", len(entries), entries)
-	}
-	if entries[0].Source != "keenproxy" || entries[0].Level != "ERROR" || !strings.Contains(entries[0].Message, "stopped") {
-		t.Fatalf("unexpected terminal diagnostic: %+v", entries[0])
-	}
-	if entries[1].Source != "sing-box" || entries[1].Message != "before failure" {
-		t.Fatalf("unexpected first entry: %+v", entries[1])
-	}
+	require.Len(t, entries, 2, "expected 2 entries (first WARN + terminal ERROR)")
+	require.Equal(t, "keenproxy", entries[0].Source)
+	require.Equal(t, "ERROR", entries[0].Level)
+	require.Contains(t, entries[0].Message, "stopped")
+	require.Equal(t, "sing-box", entries[1].Source)
+	require.Equal(t, "before failure", entries[1].Message)
 }
 
 func TestReadSingBoxPersistentErrorExhaustsRetries(t *testing.T) {
@@ -217,16 +194,13 @@ func TestReadSingBoxPersistentErrorExhaustsRetries(t *testing.T) {
 	}
 	readSingBox(r, j, nil, opt)
 
-	if sleeps != 3 {
-		t.Fatalf("expected 3 retry sleeps before giving up, got %d", sleeps)
-	}
-	if !r.closed {
-		t.Fatal("expected reader to be closed after terminal error")
-	}
+	require.Equal(t, 3, sleeps, "expected 3 retry sleeps before giving up")
+	require.True(t, r.closed, "expected reader to be closed after terminal error")
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Source != "keenproxy" || entries[0].Level != "ERROR" || !strings.Contains(entries[0].Message, "persistent read error") {
-		t.Fatalf("unexpected entries: %+v", entries)
-	}
+	require.Len(t, entries, 1)
+	require.Equal(t, "keenproxy", entries[0].Source)
+	require.Equal(t, "ERROR", entries[0].Level)
+	require.Contains(t, entries[0].Message, "persistent read error")
 }
 
 func TestReadSingBoxLineLimitBoundary(t *testing.T) {
@@ -248,21 +222,15 @@ func TestReadSingBoxLineLimitBoundary(t *testing.T) {
 	readSingBox(strings.NewReader(in), j, &mirror, opt)
 
 	entries := j.Find(Query{}, nil).Entries
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 entries (exact + oversized warn + tail), got %d: %+v", len(entries), entries)
-	}
-	if entries[0].Source != "sing-box" || entries[0].Message != "tail" {
-		t.Fatalf("unexpected tail entry: %+v", entries[0])
-	}
-	if entries[1].Source != "keenproxy" || entries[1].Level != "WARN" {
-		t.Fatalf("unexpected oversized diagnostic: %+v", entries[1])
-	}
-	if entries[2].Source != "sing-box" || entries[2].Level != "WARN" || entries[2].Message != strings.Repeat("a", 27) {
-		t.Fatalf("unexpected exact-limit entry: %+v", entries[2])
-	}
-	if got, want := mirror.String(), exact+"\nINFO tail\n"; got != want {
-		t.Fatalf("mirror = %q, want %q", got, want)
-	}
+	require.Len(t, entries, 3, "expected 3 entries (exact + oversized warn + tail)")
+	require.Equal(t, "sing-box", entries[0].Source)
+	require.Equal(t, "tail", entries[0].Message)
+	require.Equal(t, "keenproxy", entries[1].Source)
+	require.Equal(t, "WARN", entries[1].Level)
+	require.Equal(t, "sing-box", entries[2].Source)
+	require.Equal(t, "WARN", entries[2].Level)
+	require.Equal(t, strings.Repeat("a", 27), entries[2].Message)
+	require.Equal(t, exact+"\nINFO tail\n", mirror.String())
 }
 
 func TestRecordSingBoxLineDetachesParsedSubstrings(t *testing.T) {
@@ -271,16 +239,16 @@ func TestRecordSingBoxLineDetachesParsedSubstrings(t *testing.T) {
 	recordSingBoxLine(line, j, nil, time.Now())
 
 	j.mu.Lock()
-	if len(j.ring) != 1 {
-		j.mu.Unlock()
-		t.Fatalf("ring has %d entries, want 1", len(j.ring))
+	ringLen := len(j.ring)
+	var stored Entry
+	if ringLen == 1 {
+		stored = j.ring[0]
 	}
-	stored := j.ring[0]
 	j.mu.Unlock()
+	require.Equal(t, 1, ringLen, "ring entry count")
 
-	if stored.Level != "WARN" || stored.Message != "short message" {
-		t.Fatalf("stored entry = %+v, want Level=WARN Message=%q", stored, "short message")
-	}
+	require.Equal(t, "WARN", stored.Level)
+	require.Equal(t, "short message", stored.Message)
 
 	lineStart := uintptr(unsafe.Pointer(unsafe.StringData(line)))
 	lineEnd := lineStart + uintptr(len(line))
@@ -289,9 +257,7 @@ func TestRecordSingBoxLineDetachesParsedSubstrings(t *testing.T) {
 		"Message": stored.Message,
 	} {
 		ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
-		if ptr >= lineStart && ptr < lineEnd {
-			t.Errorf("stored %s shares backing array with input line (ptr=%#x in [%#x, %#x))", name, ptr, lineStart, lineEnd)
-		}
+		assert.False(t, ptr >= lineStart && ptr < lineEnd, "stored %s shares backing array with input line (ptr=%#x in [%#x, %#x))", name, ptr, lineStart, lineEnd)
 	}
 }
 

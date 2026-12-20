@@ -10,10 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -43,22 +44,18 @@ func TestDoHBootstrapPreservesTLSIdentity(t *testing.T) {
 	}}
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r, _ := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != 0 {
-		t.Fatal(r)
-	}
-	if target != net.JoinHostPort("127.0.0.1", port) {
-		t.Fatal(target)
-	}
+	r, _ := New(cfg).ResolveRaw(context.Background(), q)
+	require.Equal(t, 0, r.Rcode, "%v", r)
+	require.Equal(t, net.JoinHostPort("127.0.0.1", port), target)
 	cfg.Upstreams[0].Host = "wrong.example"
 	const profile = "example-test-profile-id"
 	cfg.Upstreams[0].Path += "/" + profile
 	cfg.Bootstrap["wrong.example"] = "127.0.0.1"
 	var logs bytes.Buffer
 	cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
-	if r, _ := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
-		t.Fatal("wrong TLS identity accepted")
-	}
-	if got := logs.String(); strings.Contains(got, profile) || !strings.Contains(got, "certificate") {
-		t.Fatalf("unexpected TLS diagnostic: %q", got)
-	}
+	r, _ = New(cfg).ResolveRaw(context.Background(), q)
+	require.Equal(t, dns.RcodeServerFailure, r.Rcode, "wrong TLS identity accepted")
+	got := logs.String()
+	require.NotContains(t, got, profile, "unexpected TLS diagnostic: %q", got)
+	require.Contains(t, got, "certificate", "unexpected TLS diagnostic: %q", got)
 }

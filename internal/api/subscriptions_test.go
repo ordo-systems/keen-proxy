@@ -14,6 +14,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionPreview(t *testing.T) {
@@ -28,26 +30,19 @@ func TestSubscriptionPreview(t *testing.T) {
 	h := s.Handler()
 	body := `{"url":"` + feed.URL + `"}`
 	w := do(t, h, "POST", "/api/subscriptions/preview", body, "secret", lan)
-	if w.Code != http.StatusOK {
-		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "preview: %s", w.Body.String())
 	var out struct {
 		Servers  []map[string]any `json:"servers"`
 		Userinfo *struct {
 			Total int64 `json:"total"`
 		} `json:"userinfo"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Servers) != 2 {
-		t.Fatalf("servers: %v", out.Servers)
-	}
-	if out.Servers[0]["protocol"] != "vless" || out.Servers[0]["server"] != "a.example" {
-		t.Errorf("metadata: %v", out.Servers[0])
-	}
-	if out.Userinfo == nil || out.Userinfo.Total != 3 {
-		t.Errorf("userinfo: %+v", out.Userinfo)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	require.Len(t, out.Servers, 2, "servers: %v", out.Servers)
+	assert.Equal(t, "vless", out.Servers[0]["protocol"], "metadata: %v", out.Servers[0])
+	assert.Equal(t, "a.example", out.Servers[0]["server"], "metadata: %v", out.Servers[0])
+	if assert.NotNil(t, out.Userinfo, "userinfo") {
+		assert.Equal(t, int64(3), out.Userinfo.Total, "userinfo: %+v", out.Userinfo)
 	}
 }
 
@@ -68,9 +63,7 @@ func TestSubscriptionPreviewClashYAML(t *testing.T) {
 
 	s, _ := newServer()
 	w := do(t, s.Handler(), "POST", "/api/subscriptions/preview", `{"url":"`+feed.URL+`"}`, "secret", lan)
-	if w.Code != http.StatusOK {
-		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "preview: %s", w.Body.String())
 	type server struct {
 		Name     string `json:"name"`
 		Type     string `json:"type"`
@@ -81,16 +74,10 @@ func TestSubscriptionPreviewClashYAML(t *testing.T) {
 	var out struct {
 		Servers []server `json:"servers"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
 	want := server{Name: "Loopback Shadowsocks", Type: model.ConnSingBox, Protocol: "shadowsocks", Server: "127.0.0.1", Port: 8388}
-	if len(out.Servers) != 1 || out.Servers[0] != want {
-		t.Fatalf("preview servers = %+v, want [%+v]", out.Servers, want)
-	}
-	if strings.Contains(w.Body.String(), "sample-preview-password") {
-		t.Fatal("preview exposed the provider password")
-	}
+	require.Equal(t, []server{want}, out.Servers, "preview servers")
+	require.NotContains(t, w.Body.String(), "sample-preview-password", "preview exposed the provider password")
 }
 
 func TestSubscriptionPreviewLocalDestinationPolicy(t *testing.T) {
@@ -108,13 +95,10 @@ func TestSubscriptionPreviewLocalDestinationPolicy(t *testing.T) {
 	body := `{"url":"` + feed.URL + `"}`
 	for _, token := range []string{"", "wrong"} {
 		w := do(t, h, "POST", path, body, token, lan)
-		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "subscription destination is not allowed") {
-			t.Fatalf("trusted LAN without a valid token: %d %s", w.Code, w.Body.String())
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "trusted LAN without a valid token: %s", w.Body.String())
+		require.Contains(t, w.Body.String(), "subscription destination is not allowed", "trusted LAN without a valid token")
 	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("local feed received %d calls without token authentication", got)
-	}
+	require.Zero(t, calls.Load(), "local feed received calls without token authentication")
 
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
 	r.Host, r.RemoteAddr = routerHost, lan
@@ -122,9 +106,8 @@ func TestSubscriptionPreviewLocalDestinationPolicy(t *testing.T) {
 	r.AddCookie(loginPanelSession(t, h, routerOrigin))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || calls.Load() != 1 {
-		t.Fatalf("trusted LAN with a valid session cookie: %d %s", w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "trusted LAN with a valid session cookie: %s", w.Body.String())
+	require.Equal(t, int32(1), calls.Load(), "trusted LAN with a valid session cookie")
 }
 
 func TestSubscriptionPreviewInstallationID(t *testing.T) {
@@ -138,9 +121,7 @@ func TestSubscriptionPreviewInstallationID(t *testing.T) {
 	s, fake := newServer()
 	fake.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Chmod(dir, 0o700))
 	path := filepath.Join(dir, "config.yaml")
 	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: path})
 	h := s.Handler()
@@ -148,39 +129,28 @@ func TestSubscriptionPreviewInstallationID(t *testing.T) {
 	const optIn = `,"send_hwid":true`
 	body := func(option string) string { return `{"url":"` + feed.URL + `"` + option + `}` }
 	w := do(t, h, "POST", endpoint, body(optIn), "", lan)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("tokenless HWID preview: %d %s", w.Code, w.Body.String())
-	}
-	if _, err := os.Stat(path + ".installation-secret"); !os.IsNotExist(err) {
-		t.Fatalf("tokenless preview accessed the identity store: %v", err)
-	}
+	require.Equal(t, http.StatusForbidden, w.Code, "tokenless HWID preview: %s", w.Body.String())
+	_, err := os.Stat(path + ".installation-secret")
+	require.ErrorIs(t, err, os.ErrNotExist, "tokenless preview accessed the identity store")
 	select {
 	case <-received:
-		t.Fatal("tokenless HWID preview contacted the feed")
+		require.Fail(t, "tokenless HWID preview contacted the feed")
 	default:
 	}
 
 	preview := func(option string) string {
 		t.Helper()
 		w := do(t, h, "POST", endpoint, body(option), "secret", lan)
-		if w.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", w.Code, w.Body.String())
-		}
+		require.Equal(t, http.StatusOK, w.Code, "preview: %s", w.Body.String())
 		id := <-received
-		if id != "" && strings.Contains(w.Body.String(), id) {
-			t.Fatal("preview exposed the installation ID")
+		if id != "" {
+			require.NotContains(t, w.Body.String(), id, "preview exposed the installation ID")
 		}
 		return id
 	}
-	if preview("") != "" {
-		t.Fatal("preview sent the installation ID by default")
-	}
-	if preview(optIn) == "" {
-		t.Fatal("opted-in preview did not send the installation ID")
-	}
-	if preview(`,"send_hwid":false`) != "" {
-		t.Fatal("opted-out preview sent the installation ID")
-	}
+	require.Empty(t, preview(""), "preview sent the installation ID by default")
+	require.NotEmpty(t, preview(optIn), "opted-in preview did not send the installation ID")
+	require.Empty(t, preview(`,"send_hwid":false`), "opted-out preview sent the installation ID")
 }
 
 func TestSubscriptionPreviewHysteria2WithHoppingPorts(t *testing.T) {
@@ -194,9 +164,7 @@ func TestSubscriptionPreviewHysteria2WithHoppingPorts(t *testing.T) {
 	if !testHasHysteria2 {
 		want = http.StatusUnprocessableEntity
 	}
-	if w.Code != want {
-		t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
-	}
+	require.Equal(t, want, w.Code, "body: %s", w.Body.String())
 }
 
 func TestSubscriptionPreviewUserAgent(t *testing.T) {
@@ -217,22 +185,14 @@ func TestSubscriptionPreviewUserAgent(t *testing.T) {
 	}
 	expectHeader := func(t *testing.T, w *httptest.ResponseRecorder, want string) {
 		t.Helper()
-		if w.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "preview: %s", w.Body)
 		select {
 		case got := <-requests:
-			if got.userAgent != want {
-				t.Fatalf("preview User-Agent = %q, want %q", got.userAgent, want)
-			}
-			if got.hwid != "" {
-				t.Fatalf("preview sent installation ID without opt-in: %q", got.hwid)
-			}
-			if strings.Contains(w.Body.String(), got.userAgent) {
-				t.Fatal("preview response exposed the User-Agent")
-			}
+			require.Equal(t, want, got.userAgent, "preview User-Agent")
+			require.Empty(t, got.hwid, "preview sent installation ID without opt-in")
+			require.NotContains(t, w.Body.String(), got.userAgent, "preview response exposed the User-Agent")
 		default:
-			t.Fatal("preview did not contact the feed")
+			require.Fail(t, "preview did not contact the feed")
 		}
 	}
 
@@ -246,17 +206,15 @@ func TestSubscriptionPreviewUserAgent(t *testing.T) {
 	t.Run("over limit", func(t *testing.T) {
 		overlong := "  " + strings.Repeat("B", 513) + "  "
 		body, err := json.Marshal(map[string]any{"url": feed.URL, "user_agent": overlong})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		w := preview(t, "secret", string(body))
-		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "user_agent") ||
-			!strings.Contains(w.Body.String(), "512") || strings.Contains(w.Body.String(), "BBBBBB") {
-			t.Fatalf("overlong User-Agent preview = %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "overlong User-Agent preview: %s", w.Body)
+		require.Contains(t, w.Body.String(), "user_agent")
+		require.Contains(t, w.Body.String(), "512")
+		require.NotContains(t, w.Body.String(), "BBBBBB")
 		select {
 		case got := <-requests:
-			t.Fatalf("overlong User-Agent contacted the feed: %+v", got)
+			require.Failf(t, "overlong User-Agent contacted the feed", "%+v", got)
 		default:
 		}
 	})
@@ -267,58 +225,44 @@ func TestSubscriptionPreviewUserAgent(t *testing.T) {
 	} {
 		t.Run("invalid "+strconv.Itoa(i), func(t *testing.T) {
 			body, err := json.Marshal(map[string]any{"url": feed.URL, "user_agent": userAgent})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			w := preview(t, "secret", string(body))
-			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "user_agent") {
-				t.Fatalf("invalid User-Agent preview = %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusUnprocessableEntity, w.Code, "invalid User-Agent preview: %s", w.Body)
+			require.Contains(t, w.Body.String(), "user_agent")
 			select {
 			case got := <-requests:
-				t.Fatalf("invalid User-Agent contacted the feed: %+v", got)
+				require.Failf(t, "invalid User-Agent contacted the feed", "%+v", got)
 			default:
 			}
 		})
 	}
 
 	w := preview(t, "", `{"url":"`+feed.URL+`","send_hwid":true,"user_agent":"ProviderClient/1.2"}`)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("tokenless HWID preview with custom User-Agent: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusForbidden, w.Code, "tokenless HWID preview with custom User-Agent: %s", w.Body)
 	select {
 	case got := <-requests:
-		t.Fatalf("tokenless HWID preview contacted the feed: %+v", got)
+		require.Failf(t, "tokenless HWID preview contacted the feed", "%+v", got)
 	default:
 	}
 
 	t.Run("authenticated HWID with custom User-Agent", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chmod(dir, 0o700))
 		d.feedDaemon = daemon.New(daemon.Options{ConfigPath: filepath.Join(dir, "config.yaml")})
 		body, err := json.Marshal(map[string]any{
 			"url": feed.URL, "send_hwid": true, "user_agent": "  ProviderClient/1.2  ",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		w := preview(t, "secret", string(body))
-		if w.Code != http.StatusOK {
-			t.Fatalf("authenticated HWID preview: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "authenticated HWID preview: %s", w.Body)
 		select {
 		case got := <-requests:
-			if got.userAgent != "ProviderClient/1.2" || got.hwid == "" {
-				t.Fatalf("authenticated preview headers = User-Agent %q, X-Hwid %q; want custom User-Agent and nonempty HWID",
-					got.userAgent, got.hwid)
-			}
-			if strings.Contains(w.Body.String(), got.hwid) || strings.Contains(w.Body.String(), got.userAgent) {
-				t.Fatal("preview response exposed the installation ID or User-Agent")
-			}
+			require.Equal(t, "ProviderClient/1.2", got.userAgent, "authenticated preview User-Agent")
+			require.NotEmpty(t, got.hwid, "authenticated preview X-Hwid")
+			require.NotContains(t, w.Body.String(), got.hwid, "preview response exposed the installation ID")
+			require.NotContains(t, w.Body.String(), got.userAgent, "preview response exposed the User-Agent")
 		default:
-			t.Fatal("authenticated HWID preview did not contact the feed")
+			require.Fail(t, "authenticated HWID preview did not contact the feed")
 		}
 	})
 }
@@ -329,122 +273,96 @@ func TestSubscriptionUserAgentConfigContract(t *testing.T) {
 	importYAML := func(t *testing.T, document string) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(map[string]string{"yaml": document})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return do(t, h, http.MethodPost, "/api/config/import", string(body), "secret", lan)
 	}
 
 	const validYAML = "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    auto_update: false\n    user_agent: '  ProviderClient/1.2  '\n"
 	preview := importYAML(t, validYAML)
-	if preview.Code != http.StatusOK || d.applyCalls != 0 {
-		t.Fatalf("YAML preview: %d %s, apply calls=%d", preview.Code, preview.Body, d.applyCalls)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "YAML preview: %s", preview.Body)
+	require.Zero(t, d.applyCalls)
 	var draft model.Config
-	if err := json.Unmarshal(preview.Body.Bytes(), &draft); err != nil || len(draft.Subscriptions) != 1 ||
-		draft.Subscriptions[0].UserAgent != "ProviderClient/1.2" {
-		t.Fatalf("YAML preview did not trim user_agent: %s (%v)", preview.Body, err)
-	}
+	require.NoError(t, json.Unmarshal(preview.Body.Bytes(), &draft), "YAML preview: %s", preview.Body)
+	require.Len(t, draft.Subscriptions, 1, "YAML preview: %s", preview.Body)
+	require.Equal(t, "ProviderClient/1.2", draft.Subscriptions[0].UserAgent, "YAML preview did not trim user_agent")
 	applied := do(t, h, http.MethodPut, "/api/config", preview.Body.String(), "secret", lan)
-	if applied.Code != http.StatusOK || !strings.Contains(applied.Body.String(), `"user_agent":"ProviderClient/1.2"`) {
-		t.Fatalf("Apply user_agent: %d %s", applied.Code, applied.Body)
-	}
-	if got := d.cfg.Subscriptions[0].UserAgent; got != "ProviderClient/1.2" {
-		t.Fatalf("applied User-Agent = %q", got)
-	}
+	require.Equal(t, http.StatusOK, applied.Code, "Apply user_agent: %s", applied.Body)
+	require.Contains(t, applied.Body.String(), `"user_agent":"ProviderClient/1.2"`)
+	require.Equal(t, "ProviderClient/1.2", d.cfg.Subscriptions[0].UserAgent, "applied User-Agent")
 
 	clearBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
 		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
 		"mode": "auto", "auto_update": false, "user_agent": "   ",
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cleared := do(t, h, http.MethodPut, "/api/config", string(clearBody), "secret", lan)
-	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "user_agent") ||
-		d.cfg.Subscriptions[0].UserAgent != "" {
-		t.Fatalf("clear user_agent: %d %s (applied %q)", cleared.Code, cleared.Body, d.cfg.Subscriptions[0].UserAgent)
-	}
+	require.Equal(t, http.StatusOK, cleared.Code, "clear user_agent: %s", cleared.Body)
+	require.NotContains(t, cleared.Body.String(), "user_agent")
+	require.Empty(t, d.cfg.Subscriptions[0].UserAgent)
 
 	badBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
 		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
 		"mode": "auto", "auto_update": false, "user_agent": "ProviderClient\r\nX-Injected: yes",
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rejected := do(t, h, http.MethodPut, "/api/config", string(badBody), "secret", lan)
-	if rejected.Code != http.StatusUnprocessableEntity || !strings.Contains(rejected.Body.String(), "user_agent") ||
-		d.cfg.Subscriptions[0].UserAgent != "" {
-		t.Fatalf("invalid user_agent Apply: %d %s", rejected.Code, rejected.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, rejected.Code, "invalid user_agent Apply: %s", rejected.Body)
+	require.Contains(t, rejected.Body.String(), "user_agent")
+	require.Empty(t, d.cfg.Subscriptions[0].UserAgent)
 	badYAML := importYAML(t, "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: \"ProviderClient\tX\"\n")
-	if badYAML.Code != http.StatusBadRequest || !strings.Contains(badYAML.Body.String(), "user_agent") {
-		t.Fatalf("invalid YAML user_agent import: %d %s", badYAML.Code, badYAML.Body)
-	}
+	require.Equal(t, http.StatusBadRequest, badYAML.Code, "invalid YAML user_agent import: %s", badYAML.Body)
+	require.Contains(t, badYAML.Body.String(), "user_agent")
 
 	limitUserAgent := strings.Repeat("A", 512)
 	limitYAML := "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: '  " + limitUserAgent + "  '\n"
 	limitPreview := importYAML(t, limitYAML)
 	var limitDraft model.Config
-	if limitPreview.Code != http.StatusOK || json.Unmarshal(limitPreview.Body.Bytes(), &limitDraft) != nil ||
-		len(limitDraft.Subscriptions) != 1 || limitDraft.Subscriptions[0].UserAgent != limitUserAgent {
-		t.Fatalf("512-byte YAML user_agent preview: %d %s", limitPreview.Code, limitPreview.Body)
-	}
+	require.Equal(t, http.StatusOK, limitPreview.Code, "512-byte YAML user_agent preview: %s", limitPreview.Body)
+	require.NoError(t, json.Unmarshal(limitPreview.Body.Bytes(), &limitDraft), "512-byte YAML user_agent preview: %s", limitPreview.Body)
+	require.Len(t, limitDraft.Subscriptions, 1)
+	require.Equal(t, limitUserAgent, limitDraft.Subscriptions[0].UserAgent)
 	overlongYAML := "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: '  " + strings.Repeat("B", 513) + "  '\n"
 	rejectedYAML := importYAML(t, overlongYAML)
-	if rejectedYAML.Code != http.StatusBadRequest || !strings.Contains(rejectedYAML.Body.String(), "user_agent") ||
-		!strings.Contains(rejectedYAML.Body.String(), "512") || strings.Contains(rejectedYAML.Body.String(), "BBBBBB") {
-		t.Fatalf("overlong YAML user_agent import: %d %s", rejectedYAML.Code, rejectedYAML.Body)
-	}
+	require.Equal(t, http.StatusBadRequest, rejectedYAML.Code, "overlong YAML user_agent import: %s", rejectedYAML.Body)
+	require.Contains(t, rejectedYAML.Body.String(), "user_agent")
+	require.Contains(t, rejectedYAML.Body.String(), "512")
+	require.NotContains(t, rejectedYAML.Body.String(), "BBBBBB")
 
 	limitBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
 		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
 		"mode": "auto", "auto_update": false, "user_agent": "  " + limitUserAgent + "  ",
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	appliedLimit := do(t, h, http.MethodPut, "/api/config", string(limitBody), "secret", lan)
-	if appliedLimit.Code != http.StatusOK || d.cfg.Subscriptions[0].UserAgent != limitUserAgent {
-		t.Fatalf("512-byte user_agent Apply: %d %s (applied %q)", appliedLimit.Code, appliedLimit.Body, d.cfg.Subscriptions[0].UserAgent)
-	}
+	require.Equal(t, http.StatusOK, appliedLimit.Code, "512-byte user_agent Apply: %s", appliedLimit.Body)
+	require.Equal(t, limitUserAgent, d.cfg.Subscriptions[0].UserAgent)
 	overlongBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
 		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
 		"mode": "auto", "auto_update": false, "user_agent": "  " + strings.Repeat("B", 513) + "  ",
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rejectedOverlong := do(t, h, http.MethodPut, "/api/config", string(overlongBody), "secret", lan)
-	if rejectedOverlong.Code != http.StatusUnprocessableEntity || !strings.Contains(rejectedOverlong.Body.String(), "user_agent") ||
-		!strings.Contains(rejectedOverlong.Body.String(), "512") || strings.Contains(rejectedOverlong.Body.String(), "BBBBBB") ||
-		d.cfg.Subscriptions[0].UserAgent != limitUserAgent {
-		t.Fatalf("overlong user_agent Apply: %d %s (applied %q)", rejectedOverlong.Code, rejectedOverlong.Body, d.cfg.Subscriptions[0].UserAgent)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, rejectedOverlong.Code, "overlong user_agent Apply: %s", rejectedOverlong.Body)
+	require.Contains(t, rejectedOverlong.Body.String(), "user_agent")
+	require.Contains(t, rejectedOverlong.Body.String(), "512")
+	require.NotContains(t, rejectedOverlong.Body.String(), "BBBBBB")
+	require.Equal(t, limitUserAgent, d.cfg.Subscriptions[0].UserAgent)
 }
 
 func TestSubscriptionPreviewBadURL(t *testing.T) {
 	s, _ := newServer()
 	w := do(t, s.Handler(), "POST", "/api/subscriptions/preview", `{"url":"ftp://x"}`, "secret", lan)
-	if w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("bad scheme: %d", w.Code)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, "bad scheme")
 }
 
 func TestSubscriptionRefresh(t *testing.T) {
 	s, d := newServer()
 	d.cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub"}}
 	h := s.Handler()
-	if w := do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusOK {
-		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
-	}
-	if w := do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"missing"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("unknown id: %d", w.Code)
-	}
-	if w := do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"feed"}`, "", lan); w.Code != http.StatusUnauthorized {
-		t.Fatalf("without token: %d", w.Code)
-	}
+	w := do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"feed"}`, "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "refresh: %s", w.Body.String())
+	require.Equal(t, http.StatusUnprocessableEntity, do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"missing"}`, "secret", lan).Code, "unknown id")
+	require.Equal(t, http.StatusUnauthorized, do(t, h, "POST", "/api/subscriptions/refresh", `{"id":"feed"}`, "", lan).Code, "without token")
 }
 
 func TestSubscriptionApply(t *testing.T) {
@@ -453,9 +371,8 @@ func TestSubscriptionApply(t *testing.T) {
 	d.cfg.Revision = "config-1"
 	h := s.Handler()
 	const current = `{"id":"feed","config_revision":"config-1","pending_revision":"pending-1"}`
-	if w := do(t, h, "POST", "/api/subscriptions/apply", current, "secret", lan); w.Code != http.StatusConflict {
-		t.Fatalf("withdrawn pending update: %d %s", w.Code, w.Body.String())
-	}
+	w := do(t, h, "POST", "/api/subscriptions/apply", current, "secret", lan)
+	require.Equal(t, http.StatusConflict, w.Code, "withdrawn pending update: %s", w.Body.String())
 	d.pendingApply, d.pendingRevision = "feed", "pending-1"
 	for _, tc := range []struct {
 		name, body string
@@ -469,9 +386,8 @@ func TestSubscriptionApply(t *testing.T) {
 		{"unknown feed", `{"id":"missing","config_revision":"config-1","pending_revision":"pending-1"}`, http.StatusUnprocessableEntity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if w := do(t, h, "POST", "/api/subscriptions/apply", tc.body, "secret", lan); w.Code != tc.want {
-				t.Fatalf("want %d, got %d: %s", tc.want, w.Code, w.Body.String())
-			}
+			w := do(t, h, "POST", "/api/subscriptions/apply", tc.body, "secret", lan)
+			require.Equal(t, tc.want, w.Code, "body: %s", w.Body.String())
 		})
 	}
 }
@@ -495,9 +411,7 @@ func TestSubscriptionRequestGuards(t *testing.T) {
 		r.Header.Set("Origin", "http://evil.example")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != http.StatusForbidden {
-			t.Errorf("%s cross-origin: %d %s", path, w.Code, w.Body.String())
-		}
+		assert.Equal(t, http.StatusForbidden, w.Code, "%s cross-origin: %s", path, w.Body.String())
 		// Non-JSON media types are rejected before any body decoding.
 		r = httptest.NewRequest("POST", path, strings.NewReader(body))
 		r.Host = routerHost
@@ -505,12 +419,10 @@ func TestSubscriptionRequestGuards(t *testing.T) {
 		r.Header.Set("Content-Type", "text/plain")
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != http.StatusUnsupportedMediaType {
-			t.Errorf("%s text/plain: %d %s", path, w.Code, w.Body.String())
-		}
+		assert.Equal(t, http.StatusUnsupportedMediaType, w.Code, "%s text/plain: %s", path, w.Body.String())
 		// Same-origin tokenless LAN requests still pass the guard.
-		if w := do(t, h, "POST", path, body, "", lan); w.Code == http.StatusForbidden || w.Code == http.StatusUnsupportedMediaType {
-			t.Errorf("%s trusted LAN blocked: %d %s", path, w.Code, w.Body.String())
-		}
+		w = do(t, h, "POST", path, body, "", lan)
+		assert.NotEqual(t, http.StatusForbidden, w.Code, "%s trusted LAN blocked: %s", path, w.Body.String())
+		assert.NotEqual(t, http.StatusUnsupportedMediaType, w.Code, "%s trusted LAN blocked: %s", path, w.Body.String())
 	}
 }

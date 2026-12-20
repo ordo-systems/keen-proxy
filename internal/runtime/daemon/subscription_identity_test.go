@@ -12,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	submembers "github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Legacy builds persisted member IDs as subID-<16 hex digits of the unkeyed
@@ -55,25 +57,17 @@ func legacyFeedConfig(t *testing.T, selected string, members ...model.Connection
 		Connections: members,
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("legacy fixture is not a valid model: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "legacy fixture is not a valid model")
 	return cfg
 }
 
 func requireOpaqueFeedMemberID(t *testing.T, id, oldID string) {
 	t.Helper()
-	if !strings.HasPrefix(id, feedMemberPrefix) {
-		t.Fatalf("member ID %q is not an opaque %q ID", id, feedMemberPrefix)
-	}
-	if len(id) == len(feedMemberPrefix) {
-		t.Fatalf("member ID %q has no opaque suffix", id)
-	}
-	if id == oldID {
-		t.Fatalf("member ID %q was not replaced", id)
-	}
-	if digest := strings.TrimPrefix(oldID, "feed-"); len(digest) == 16 && digest != oldID && strings.Contains(id, digest) {
-		t.Fatalf("member ID %q embeds the legacy digest %q", id, digest)
+	require.True(t, strings.HasPrefix(id, feedMemberPrefix), "member ID %q is not an opaque %q ID", id, feedMemberPrefix)
+	require.Greater(t, len(id), len(feedMemberPrefix), "member ID %q has no opaque suffix", id)
+	require.NotEqual(t, oldID, id, "member ID %q was not replaced", id)
+	if digest := strings.TrimPrefix(oldID, "feed-"); len(digest) == 16 && digest != oldID {
+		require.NotContains(t, id, digest, "member ID %q embeds the legacy digest %q", id, digest)
 	}
 }
 
@@ -86,9 +80,8 @@ func membersByLink(t *testing.T, cfg *model.Config) map[string]model.Connection 
 		if cn.Subscription != "feed" {
 			continue
 		}
-		if _, duplicate := out[cn.Link]; duplicate {
-			t.Fatalf("duplicate feed member for %q", cn.Link)
-		}
+		_, duplicate := out[cn.Link]
+		require.False(t, duplicate, "duplicate feed member for %q", cn.Link)
 		out[cn.Link] = cn
 	}
 	return out
@@ -103,38 +96,24 @@ func TestSubscriptionIdentityLegacyMigrationPreservesSelectedAndDisabled(t *test
 	)
 
 	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
-	if !changed {
-		t.Fatal("legacy digest IDs must be replaced on refresh")
-	}
-	if err := next.Validate(); err != nil {
-		t.Fatalf("migrated configuration invalid: %v", err)
-	}
+	require.True(t, changed, "legacy digest IDs must be replaced on refresh")
+	require.NoError(t, next.Validate(), "migrated configuration invalid")
 
 	members := membersByLink(t, next)
 	selected, disabled := members[linkA], members[linkB]
 	requireOpaqueFeedMemberID(t, selected.ID, legacyFeedIDOne)
 	requireOpaqueFeedMemberID(t, disabled.ID, legacyFeedIDTwo)
-	if selected.ID == disabled.ID {
-		t.Fatalf("two profiles share the opaque ID %q", selected.ID)
-	}
-	if selected.Disabled {
-		t.Error("enabled profile became disabled during migration")
-	}
-	if !disabled.Disabled {
-		t.Error("disabled profile lost its disabled switch during migration")
-	}
+	require.NotEqual(t, selected.ID, disabled.ID, "two profiles share the opaque ID %q", selected.ID)
+	assert.False(t, selected.Disabled, "enabled profile became disabled during migration")
+	assert.True(t, disabled.Disabled, "disabled profile lost its disabled switch during migration")
 
 	sub := next.SubscriptionByID("feed")
-	if sub.Mode != model.SubscriptionManual || sub.SelectionRequired {
-		t.Fatalf("manual mode changed during migration: %+v", sub)
-	}
-	if sub.Selected != selected.ID {
-		t.Fatalf("manual pin moved to %q, want the migrated profile %q", sub.Selected, selected.ID)
-	}
+	require.Equal(t, model.SubscriptionManual, sub.Mode, "manual mode changed during migration: %+v", sub)
+	require.False(t, sub.SelectionRequired, "manual mode changed during migration: %+v", sub)
+	require.Equal(t, selected.ID, sub.Selected, "manual pin moved to %q, want the migrated profile %q", sub.Selected, selected.ID)
 	for _, id := range next.SubscriptionMembers("feed") {
-		if id == legacyFeedIDOne || id == legacyFeedIDTwo {
-			t.Fatalf("legacy digest ID %q survived refresh", id)
-		}
+		require.NotEqual(t, legacyFeedIDOne, id, "legacy digest ID %q survived refresh", id)
+		require.NotEqual(t, legacyFeedIDTwo, id, "legacy digest ID %q survived refresh", id)
 	}
 }
 
@@ -148,38 +127,29 @@ func TestSubscriptionIdentityLegacyMigrationSurvivesReloadAndRepeat(t *testing.T
 	migrated, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 
 	raw, err := migrated.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reloaded, err := model.Parse(raw)
-	if err != nil {
-		t.Fatalf("migrated configuration does not reload: %v", err)
-	}
+	require.NoError(t, err, "migrated configuration does not reload")
 
 	members := membersByLink(t, reloaded)
 	sub := reloaded.SubscriptionByID("feed")
-	if sub.Mode != model.SubscriptionManual || sub.SelectionRequired {
-		t.Fatalf("reload changed the manual selection contract: %+v", sub)
-	}
-	if sub.Selected != members[linkA].ID || !members[linkB].Disabled || members[linkA].Disabled {
-		t.Fatalf("reload lost migrated intent: sub=%+v members=%+v", sub, members)
-	}
+	require.Equal(t, model.SubscriptionManual, sub.Mode, "reload changed the manual selection contract: %+v", sub)
+	require.False(t, sub.SelectionRequired, "reload changed the manual selection contract: %+v", sub)
+	require.Equal(t, members[linkA].ID, sub.Selected, "reload lost migrated intent: sub=%+v members=%+v", sub, members)
+	require.True(t, members[linkB].Disabled, "reload lost migrated intent: sub=%+v members=%+v", sub, members)
+	require.False(t, members[linkA].Disabled, "reload lost migrated intent: sub=%+v members=%+v", sub, members)
 
 	// Shuffled provider order after a restart must not churn IDs.
 	repeated, changed := submembers.Refresh(reloaded, "feed", parseServers(t, linkB, linkA))
-	if changed {
-		t.Fatal("repeat of the same feed after reload reported a change")
-	}
+	require.False(t, changed, "repeat of the same feed after reload reported a change")
 	repeatMembers := membersByLink(t, repeated)
 	for link, want := range members {
 		got := repeatMembers[link]
-		if got.ID != want.ID || got.Disabled != want.Disabled {
-			t.Fatalf("profile %q changed after reload: got %+v, want %+v", link, got, want)
-		}
+		require.Equal(t, want.ID, got.ID, "profile %q changed after reload: got %+v, want %+v", link, got, want)
+		require.Equal(t, want.Disabled, got.Disabled, "profile %q changed after reload: got %+v, want %+v", link, got, want)
 	}
-	if after := repeated.SubscriptionByID("feed"); after.Selected != sub.Selected {
-		t.Fatalf("selected pin changed after reload: %q -> %q", sub.Selected, after.Selected)
-	}
+	after := repeated.SubscriptionByID("feed")
+	require.Equal(t, sub.Selected, after.Selected, "selected pin changed after reload: %q -> %q", sub.Selected, after.Selected)
 }
 
 // Two credentials for the same endpoint are distinct profiles. Legacy exact
@@ -192,58 +162,41 @@ func TestSubscriptionIdentitySameEndpointCredentialsKeepIDsAcrossShuffle(t *test
 	)
 
 	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
-	if !changed {
-		t.Fatal("legacy lists on a shared endpoint must still migrate")
-	}
-	if got := len(next.SubscriptionMembers("feed")); got != 2 {
-		t.Fatalf("shared endpoint profiles collapsed into %d member(s)", got)
-	}
+	require.True(t, changed, "legacy lists on a shared endpoint must still migrate")
+	require.Len(t, next.SubscriptionMembers("feed"), 2, "shared endpoint profiles collapsed")
 
 	members := membersByLink(t, next)
 	first, second := members[sharedEdgeLinkOne], members[sharedEdgeLinkTwo]
 	requireOpaqueFeedMemberID(t, first.ID, legacyFeedIDOne)
 	requireOpaqueFeedMemberID(t, second.ID, legacyFeedIDTwo)
-	if first.ID == second.ID {
-		t.Fatalf("shared endpoint profiles collapsed to ID %q", first.ID)
-	}
-	if first.Disabled || !second.Disabled {
-		t.Fatalf("disabled switches followed provider order: %+v", members)
-	}
-	if selected := next.SubscriptionByID("feed").Selected; selected != first.ID {
-		t.Fatalf("manual pin moved to %q, want %q", selected, first.ID)
-	}
+	require.NotEqual(t, first.ID, second.ID, "shared endpoint profiles collapsed to ID %q", first.ID)
+	require.False(t, first.Disabled, "disabled switches followed provider order: %+v", members)
+	require.True(t, second.Disabled, "disabled switches followed provider order: %+v", members)
+	require.Equal(t, first.ID, next.SubscriptionByID("feed").Selected, "manual pin moved")
 
 	for _, order := range [][]string{
 		{sharedEdgeLinkOne, sharedEdgeLinkTwo},
 		{sharedEdgeLinkTwo, sharedEdgeLinkOne},
 	} {
 		repeated, changed := submembers.Refresh(next, "feed", parseServers(t, order...))
-		if changed {
-			t.Fatalf("repeat order %v reported a change", order)
-		}
+		require.False(t, changed, "repeat order %v reported a change", order)
 		for link, want := range members {
-			if got := membersByLink(t, repeated)[link]; got.ID != want.ID || got.Disabled != want.Disabled {
-				t.Fatalf("profile %q churned on repeat: got %+v, want %+v", link, got, want)
-			}
+			got := membersByLink(t, repeated)[link]
+			require.Equal(t, want.ID, got.ID, "profile %q churned on repeat: got %+v, want %+v", link, got, want)
+			require.Equal(t, want.Disabled, got.Disabled, "profile %q churned on repeat: got %+v, want %+v", link, got, want)
 		}
 	}
 
 	raw, err := next.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reloaded, err := model.Parse(raw)
-	if err != nil {
-		t.Fatalf("shared endpoint configuration does not reload: %v", err)
-	}
+	require.NoError(t, err, "shared endpoint configuration does not reload")
 	afterReload, changed := submembers.Refresh(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
-	if changed {
-		t.Fatal("shared endpoint IDs churned after reload")
-	}
+	require.False(t, changed, "shared endpoint IDs churned after reload")
 	for link, want := range members {
-		if got := membersByLink(t, afterReload)[link]; got.ID != want.ID || got.Disabled != want.Disabled {
-			t.Fatalf("profile %q churned after reload: got %+v, want %+v", link, got, want)
-		}
+		got := membersByLink(t, afterReload)[link]
+		require.Equal(t, want.ID, got.ID, "profile %q churned after reload: got %+v, want %+v", link, got, want)
+		require.Equal(t, want.Disabled, got.Disabled, "profile %q churned after reload: got %+v, want %+v", link, got, want)
 	}
 }
 
@@ -258,37 +211,23 @@ func TestSubscriptionIdentityCredentialRotationCarriesUnambiguousManualChoice(t 
 
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A-Rotated"
 	next, changed := submembers.Refresh(migrated, "feed", parseServers(t, rotated))
-	if !changed {
-		t.Fatal("credential rotation must replace the persisted ID")
-	}
+	require.True(t, changed, "credential rotation must replace the persisted ID")
 	after := membersByLink(t, next)[rotated]
 	requireOpaqueFeedMemberID(t, after.ID, before.ID)
-	if after.ID == before.ID {
-		t.Fatal("rotated credentials reused the previous member ID")
-	}
-	if after.Disabled {
-		t.Error("unique rotation disabled the selected profile")
-	}
+	require.NotEqual(t, before.ID, after.ID, "rotated credentials reused the previous member ID")
+	assert.False(t, after.Disabled, "unique rotation disabled the selected profile")
 	sub := next.SubscriptionByID("feed")
-	if sub.Mode != model.SubscriptionManual || sub.SelectionRequired {
-		t.Fatalf("unique rotation changed manual mode: %+v", sub)
-	}
-	if sub.Selected != after.ID {
-		t.Fatalf("manual pin was not carried to rotated ID: selected %q, want %q", sub.Selected, after.ID)
-	}
+	require.Equal(t, model.SubscriptionManual, sub.Mode, "unique rotation changed manual mode: %+v", sub)
+	require.False(t, sub.SelectionRequired, "unique rotation changed manual mode: %+v", sub)
+	require.Equal(t, after.ID, sub.Selected, "manual pin was not carried to rotated ID")
 
 	raw, err := next.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reloaded, err := model.Parse(raw)
-	if err != nil {
-		t.Fatalf("rotated configuration does not reload: %v", err)
-	}
+	require.NoError(t, err, "rotated configuration does not reload")
 	stable, changed := submembers.Refresh(reloaded, "feed", parseServers(t, rotated))
-	if changed || stable.SubscriptionByID("feed").Selected != after.ID {
-		t.Fatalf("rotated selection churned after reload: changed=%v sub=%+v", changed, stable.SubscriptionByID("feed"))
-	}
+	require.False(t, changed, "rotated selection churned after reload: sub=%+v", stable.SubscriptionByID("feed"))
+	require.Equal(t, after.ID, stable.SubscriptionByID("feed").Selected, "rotated selection churned after reload")
 }
 
 // When several profiles share a rotation identity, a credential change is
@@ -301,45 +240,31 @@ func TestSubscriptionIdentityAmbiguousRotationDropsManualChoice(t *testing.T) {
 	)
 
 	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, sharedEdgeRotated, sharedEdgeLinkTwo))
-	if !changed {
-		t.Fatal("ambiguous rotation must persist the new credential profile")
-	}
+	require.True(t, changed, "ambiguous rotation must persist the new credential profile")
 	members := membersByLink(t, next)
 	rotated, exact := members[sharedEdgeRotated], members[sharedEdgeLinkTwo]
 	requireOpaqueFeedMemberID(t, rotated.ID, legacyFeedIDOne)
 	requireOpaqueFeedMemberID(t, exact.ID, legacyFeedIDTwo)
-	if rotated.Disabled {
-		t.Error("ambiguous rotation transferred disabled state to the new credentials")
-	}
-	if !exact.Disabled {
-		t.Error("exact profile lost its disabled switch during ambiguous rotation")
-	}
+	assert.False(t, rotated.Disabled, "ambiguous rotation transferred disabled state to the new credentials")
+	assert.True(t, exact.Disabled, "exact profile lost its disabled switch during ambiguous rotation")
 
 	sub := next.SubscriptionByID("feed")
-	if sub.Mode != model.SubscriptionManual || sub.Selected != "" || !sub.SelectionRequired {
-		t.Fatalf("ambiguous rotation must require a new manual choice, got %+v", sub)
-	}
+	require.Equal(t, model.SubscriptionManual, sub.Mode, "ambiguous rotation must require a new manual choice, got %+v", sub)
+	require.Empty(t, sub.Selected, "ambiguous rotation must require a new manual choice, got %+v", sub)
+	require.True(t, sub.SelectionRequired, "ambiguous rotation must require a new manual choice, got %+v", sub)
 
 	raw, err := next.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reloaded, err := model.Parse(raw)
-	if err != nil {
-		t.Fatalf("ambiguous rotation configuration does not reload: %v", err)
-	}
+	require.NoError(t, err, "ambiguous rotation configuration does not reload")
 	stable, changed := submembers.Refresh(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeRotated))
-	if changed {
-		t.Fatal("ambiguous rotation churned IDs after reload")
-	}
+	require.False(t, changed, "ambiguous rotation churned IDs after reload")
 	stableSub := stable.SubscriptionByID("feed")
-	if stableSub.Selected != "" || !stableSub.SelectionRequired {
-		t.Fatalf("reload released the required manual choice: %+v", stableSub)
-	}
+	require.Empty(t, stableSub.Selected, "reload released the required manual choice: %+v", stableSub)
+	require.True(t, stableSub.SelectionRequired, "reload released the required manual choice: %+v", stableSub)
 	stableMembers := membersByLink(t, stable)
-	if stableMembers[sharedEdgeRotated].ID != rotated.ID || !stableMembers[sharedEdgeLinkTwo].Disabled {
-		t.Fatalf("IDs or disabled intent churned after reload: %+v", stableMembers)
-	}
+	require.Equal(t, rotated.ID, stableMembers[sharedEdgeRotated].ID, "IDs or disabled intent churned after reload: %+v", stableMembers)
+	require.True(t, stableMembers[sharedEdgeLinkTwo].Disabled, "IDs or disabled intent churned after reload: %+v", stableMembers)
 }
 
 // End to end: an old persisted config refreshes through the real fetch/apply
@@ -367,66 +292,44 @@ func TestSubscriptionRefreshLegacyModelMigratesOverLoopback(t *testing.T) {
 		legacyFeedMember(legacyFeedIDTwo, linkB, true),
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("legacy daemon fixture is invalid: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "legacy daemon fixture is invalid")
 
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatalf("apply legacy configuration: %v", err)
-	}
-	if got := d.Config().SubscriptionMembers("feed"); len(got) != 2 || got[0] != legacyFeedIDOne {
-		t.Fatalf("legacy IDs were not installed: %v", got)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg), "apply legacy configuration")
+	got := d.Config().SubscriptionMembers("feed")
+	require.Len(t, got, 2, "legacy IDs were not installed: %v", got)
+	require.Equal(t, legacyFeedIDOne, got[0], "legacy IDs were not installed: %v", got)
 
-	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatalf("legacy refresh over loopback: %v", err)
-	}
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed"), "legacy refresh over loopback")
 	applied := d.Config()
 	members := membersByLink(t, applied)
 	first, second := members[linkA], members[linkB]
 	requireOpaqueFeedMemberID(t, first.ID, legacyFeedIDOne)
 	requireOpaqueFeedMemberID(t, second.ID, legacyFeedIDTwo)
-	if first.Disabled || !second.Disabled {
-		t.Fatalf("refresh lost disabled switches: %+v", members)
-	}
+	require.False(t, first.Disabled, "refresh lost disabled switches: %+v", members)
+	require.True(t, second.Disabled, "refresh lost disabled switches: %+v", members)
 	sub := applied.SubscriptionByID("feed")
-	if sub.Selected != first.ID || sub.SelectionRequired {
-		t.Fatalf("refresh lost the manual choice: %+v", sub)
-	}
-	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != first.ID {
-		t.Fatalf("live selector = %q, want migrated manual choice %q", got, first.ID)
-	}
+	require.Equal(t, first.ID, sub.Selected, "refresh lost the manual choice: %+v", sub)
+	require.False(t, sub.SelectionRequired, "refresh lost the manual choice: %+v", sub)
+	require.Equal(t, first.ID, selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"), "live selector want migrated manual choice")
 
 	saved, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(saved), legacyFeedIDOne) || strings.Contains(string(saved), legacyFeedIDTwo) {
-		t.Fatal("saved configuration still contains legacy digest IDs")
-	}
-	if !strings.Contains(string(saved), feedMemberPrefix) {
-		t.Fatalf("saved configuration has no %q member ID", feedMemberPrefix)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(saved), legacyFeedIDOne, "saved configuration still contains legacy digest IDs")
+	require.NotContains(t, string(saved), legacyFeedIDTwo, "saved configuration still contains legacy digest IDs")
+	require.Contains(t, string(saved), feedMemberPrefix, "saved configuration has no %q member ID", feedMemberPrefix)
 
 	// configstore.Load is exactly the daemon startup path for managed files.
 	reloaded, err := configstore.Load(path)
-	if err != nil {
-		t.Fatalf("saved migrated configuration does not reload: %v", err)
-	}
+	require.NoError(t, err, "saved migrated configuration does not reload")
 	reloadedMembers := membersByLink(t, reloaded)
-	if reloaded.SubscriptionByID("feed").Selected != reloadedMembers[linkA].ID ||
-		!reloadedMembers[linkB].Disabled || reloadedMembers[linkA].Disabled {
-		t.Fatalf("reload after refresh lost intent: sub=%+v members=%+v", reloaded.SubscriptionByID("feed"), reloadedMembers)
-	}
+	require.Equal(t, reloadedMembers[linkA].ID, reloaded.SubscriptionByID("feed").Selected, "reload after refresh lost intent: sub=%+v members=%+v", reloaded.SubscriptionByID("feed"), reloadedMembers)
+	require.True(t, reloadedMembers[linkB].Disabled, "reload after refresh lost intent: sub=%+v members=%+v", reloaded.SubscriptionByID("feed"), reloadedMembers)
+	require.False(t, reloadedMembers[linkA].Disabled, "reload after refresh lost intent: sub=%+v members=%+v", reloaded.SubscriptionByID("feed"), reloadedMembers)
 	repeated, changed := submembers.Refresh(reloaded, "feed", parseServers(t, linkB, linkA))
-	if changed {
-		t.Fatal("reloaded daemon would restart the engine on the next identical feed")
-	}
+	require.False(t, changed, "reloaded daemon would restart the engine on the next identical feed")
 	for link, want := range reloadedMembers {
-		if got := membersByLink(t, repeated)[link]; got.ID != want.ID {
-			t.Fatalf("profile %q lost its opaque ID across reload", link)
-		}
+		require.Equal(t, want.ID, membersByLink(t, repeated)[link].ID, "profile %q lost its opaque ID across reload", link)
 	}
 }

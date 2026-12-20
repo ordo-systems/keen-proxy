@@ -5,11 +5,12 @@ import (
 	"io"
 	"net/netip"
 	"os/exec"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const wireGuardInterfacesFixture = `Interface, name = Wireguard6
@@ -90,9 +91,7 @@ Interface, name = duplicate-id
 		netip.MustParseAddr("192.0.2.6"): conflict,
 		netip.MustParseAddr("192.0.2.7"): conflict,
 	}
-	if got := ParseInterfaces([]byte(raw)); !reflect.DeepEqual(got, want) {
-		t.Fatalf("ParseInterfaces = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, ParseInterfaces([]byte(raw)))
 }
 
 func TestParseInterfacesMalformedBoundaryAndErrors(t *testing.T) {
@@ -116,9 +115,7 @@ Interface, name = final
 			netip.MustParseAddr("192.0.2.3"): {Record: 2},
 			netip.MustParseAddr("192.0.2.4"): {Record: 3, ID: "final", Label: strings.Repeat("y", 253), WireGuard: true},
 		}
-		if got := ParseInterfaces([]byte(raw)); !reflect.DeepEqual(got, want) {
-			t.Fatalf("ParseInterfaces = %+v, want %+v", got, want)
-		}
+		require.Equal(t, want, ParseInterfaces([]byte(raw)))
 	})
 
 	const head = "Interface, name = lan\n      id: lan\n address: 192.0.2.9\n"
@@ -142,9 +139,7 @@ Interface, name = final
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ParseInterfaces([]byte(tc.raw)); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("ParseInterfaces = %+v, want %+v", got, tc.want)
-			}
+			require.Equal(t, tc.want, ParseInterfaces([]byte(tc.raw)))
 		})
 	}
 }
@@ -181,9 +176,7 @@ func TestParseAndMarkWireGuardServer(t *testing.T) {
 					want[netip.MustParseAddr("192.0.2.6")] = entry
 				}
 			}
-			if got := ParseWireGuardServer([]byte(tc.raw)); !reflect.DeepEqual(got, want) {
-				t.Fatalf("ParseWireGuardServer = %+v, want %+v", got, want)
-			}
+			require.Equal(t, want, ParseWireGuardServer([]byte(tc.raw)))
 		})
 	}
 
@@ -206,9 +199,7 @@ func TestParseAndMarkWireGuardServer(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				parsed := ParseInterfaces([]byte(tc.inv))
 				MarkWireGuardServer(parsed, []byte(tc.report))
-				if parsed[addr].VPNServer != tc.want {
-					t.Fatalf("VPNServer = %t, want %t (entry=%+v)", parsed[addr].VPNServer, tc.want, parsed[addr])
-				}
+				require.Equal(t, tc.want, parsed[addr].VPNServer, "entry=%+v", parsed[addr])
 			})
 		}
 	})
@@ -241,29 +232,22 @@ func TestRunCLIAdmission(t *testing.T) {
 			var commandCtx context.Context
 			calls := 0
 			got := RunCLI(ctx, tc.command, func(child context.Context, program string, args ...string) *exec.Cmd {
-				if !tc.dispatch {
-					t.Fatalf("rejected request reached dispatch: %q %v", program, args)
-				}
+				require.True(t, tc.dispatch, "rejected request reached dispatch: %q %v", program, args)
 				calls++
 				commandCtx = child
-				if program != DefaultNDMCPath || !slices.Equal(args, []string{"-c", tc.command}) {
-					t.Errorf("unexpected dispatch: %q %v", program, args)
-				}
-				if gotDeadline, ok := child.Deadline(); !ok || !gotDeadline.Equal(deadline) || child.Err() != nil {
-					t.Errorf("dispatch lost active request deadline: deadline=%v err=%v", gotDeadline, child.Err())
-				}
+				assert.Equal(t, DefaultNDMCPath, program, "unexpected dispatch")
+				assert.Equal(t, []string{"-c", tc.command}, args, "unexpected dispatch")
+				gotDeadline, ok := child.Deadline()
+				assert.True(t, ok, "dispatch lost active request deadline")
+				assert.True(t, gotDeadline.Equal(deadline), "dispatch lost active request deadline: deadline=%v", gotDeadline)
+				assert.NoError(t, child.Err(), "dispatch lost active request deadline")
 				return &exec.Cmd{Stdout: io.Discard}
 			})
-			if got != nil {
-				t.Errorf("unavailable output = %q, want nil", got)
-			}
+			assert.Nil(t, got, "unavailable output = %q", got)
 			if tc.dispatch {
-				if calls != 1 {
-					t.Fatalf("dispatch calls = %d, want 1", calls)
-				}
-				if commandCtx.Err() != context.Canceled || ctx.Err() != nil {
-					t.Errorf("command scope must end without canceling request: child=%v parent=%v", commandCtx.Err(), ctx.Err())
-				}
+				require.Equal(t, 1, calls, "dispatch calls")
+				assert.Same(t, context.Canceled, commandCtx.Err(), "command scope must end without canceling request")
+				assert.NoError(t, ctx.Err(), "command scope must end without canceling request")
 			}
 		})
 	}
@@ -281,29 +265,25 @@ func TestReadInterfacesFromCLI(t *testing.T) {
 			var commands []string
 			var sharedDeadline time.Time
 			ndm, raw := ReadInterfacesFromCLI(ctx, func(ctx context.Context, program string, args ...string) *exec.Cmd {
-				if program != DefaultNDMCPath || len(args) != 2 || args[0] != "-c" {
-					t.Fatalf("unexpected command: %q %v", program, args)
-				}
+				require.Equal(t, DefaultNDMCPath, program, "unexpected command: %q %v", program, args)
+				require.Len(t, args, 2, "unexpected command: %q %v", program, args)
+				require.Equal(t, "-c", args[0], "unexpected command: %q %v", program, args)
 				deadline, ok := ctx.Deadline()
-				if !ok || (!sharedDeadline.IsZero() && !sharedDeadline.Equal(deadline)) {
-					t.Fatal("NDM commands do not share one deadline")
+				require.True(t, ok, "NDM commands do not share one deadline")
+				if !sharedDeadline.IsZero() {
+					require.True(t, sharedDeadline.Equal(deadline), "NDM commands do not share one deadline")
 				}
 				sharedDeadline = deadline
 				commands = append(commands, args[1])
 				return ndmcFixtureCommand(ctx, args[1], mode)
 			})
-			if !reflect.DeepEqual(commands, []string{CmdShowInterfaces, CmdShowWireGuardServer}) {
-				t.Fatalf("commands = %v", commands)
-			}
-			if string(raw) != wireGuardInterfacesFixture {
-				t.Fatalf("raw show interface mismatch: got %q", string(raw))
-			}
+			require.Equal(t, []string{CmdShowInterfaces, CmdShowWireGuardServer}, commands)
+			require.Equal(t, wireGuardInterfacesFixture, string(raw), "raw show interface mismatch")
 			found := ndm[netip.MustParseAddr("172.16.6.1")]
-			if found.Label != "Home tunnel" || found.VPNServer != (mode == "ok") {
-				t.Fatalf("metadata after %s = %+v", mode, found)
-			}
-			if mode == "deadline" && ctx.Err() != context.DeadlineExceeded {
-				t.Fatalf("server command did not use request deadline: %v", ctx.Err())
+			require.Equal(t, "Home tunnel", found.Label, "metadata after %s = %+v", mode, found)
+			require.Equal(t, mode == "ok", found.VPNServer, "metadata after %s = %+v", mode, found)
+			if mode == "deadline" {
+				require.True(t, ctx.Err() == context.DeadlineExceeded, "server command did not use request deadline: %v", ctx.Err())
 			}
 		})
 	}
@@ -315,12 +295,9 @@ func TestReadInterfacesFromCLI(t *testing.T) {
 			commands = append(commands, args[1])
 			return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1"`, "ndm-fixture", lanOnly)
 		})
-		if !reflect.DeepEqual(commands, []string{CmdShowInterfaces}) {
-			t.Fatalf("commands = %v, want only %q", commands, CmdShowInterfaces)
-		}
-		if string(raw) != lanOnly || ndm[netip.MustParseAddr("192.168.1.1")].ID != "Bridge0" {
-			t.Fatalf("unexpected parsed result: %+v", ndm)
-		}
+		require.Equal(t, []string{CmdShowInterfaces}, commands)
+		require.Equal(t, lanOnly, string(raw))
+		require.Equal(t, "Bridge0", ndm[netip.MustParseAddr("192.168.1.1")].ID, "unexpected parsed result: %+v", ndm)
 	})
 }
 

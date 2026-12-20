@@ -4,6 +4,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInterceptionBypassFakeIPConflict(t *testing.T) {
@@ -12,9 +15,9 @@ func TestInterceptionBypassFakeIPConflict(t *testing.T) {
 	const body = `{"intercept":{"mode":"tproxy"},"groups":[{"name":"Office","target":"direct","fake_ip":true,"entries":["office.test"]}],"interception_bypass":[{"name":"Office","enabled":true,"sources":["192.168.7.10"],"destinations":["198.18.25.0/24"],"protocols":["tcp"]}]}`
 	for method, path := range map[string]string{"POST": "/api/config/validate", "PUT": "/api/config"} {
 		w := do(t, h, method, path, body, "secret", lan)
-		if w.Code != http.StatusUnprocessableEntity || d.applied != nil || !strings.Contains(w.Body.String(), "reserved FakeIP range") {
-			t.Errorf("%s: expected FakeIP conflict, got %d %s", method, w.Code, w.Body)
-		}
+		assert.Equal(t, http.StatusUnprocessableEntity, w.Code, "%s: expected FakeIP conflict, body %s", method, w.Body)
+		assert.Nil(t, d.applied, "%s: expected FakeIP conflict not to apply", method)
+		assert.Contains(t, w.Body.String(), "reserved FakeIP range", "%s: expected FakeIP conflict", method)
 	}
 }
 
@@ -32,12 +35,13 @@ func TestPutInterceptionBypass(t *testing.T) {
 		strings.Replace(body, `"203.0.113.8"`, strings.Repeat(`"203.0.113.8",`, 512)+`"203.0.113.9"`, 1),
 	} {
 		w := do(t, h, "PUT", "/api/config", invalid, "secret", lan)
-		if w.Code != http.StatusUnprocessableEntity || d.applied != nil || !strings.Contains(w.Body.String(), "interception_bypass") {
-			t.Fatalf("expected rejection before Apply: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "expected rejection before Apply: %s", w.Body)
+		require.Nil(t, d.applied, "expected rejection before Apply: %s", w.Body)
+		require.Contains(t, w.Body.String(), "interception_bypass", "expected rejection before Apply")
 	}
 	w := do(t, h, "PUT", "/api/config", body, "secret", lan)
-	if w.Code != http.StatusOK || d.applied == nil || len(d.applied.InterceptionBypass) != 1 || !strings.Contains(w.Body.String(), "203.0.113.8") {
-		t.Fatalf("exception did not round-trip: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "exception did not round-trip: %s", w.Body)
+	require.NotNil(t, d.applied, "exception did not round-trip: %s", w.Body)
+	require.Len(t, d.applied.InterceptionBypass, 1, "exception did not round-trip: %s", w.Body)
+	require.Contains(t, w.Body.String(), "203.0.113.8", "exception did not round-trip")
 }

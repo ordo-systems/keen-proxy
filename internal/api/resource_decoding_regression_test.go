@@ -6,12 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReadResourceEntryRegression(t *testing.T) {
@@ -45,14 +46,16 @@ func TestReadResourceEntryRegression(t *testing.T) {
 			}
 			dec := json.NewDecoder(strings.NewReader(input))
 			got, err := readResourceEntry(dec)
-			if got != tt.want || !errors.Is(err, tt.err) {
-				t.Fatalf("entry = %+v, error = %v; want %+v, %v", got, err, tt.want, tt.err)
+			require.Equal(t, tt.want, got)
+			if tt.err == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.err)
 			}
 			if tt.err == nil {
 				next, err := dec.Token()
-				if next != true || err != nil {
-					t.Fatalf("next token = %v, %v; want true", next, err)
-				}
+				require.NoError(t, err)
+				require.Equal(t, true, next)
 			}
 		})
 	}
@@ -69,9 +72,8 @@ func TestReadResourceEntryRegression(t *testing.T) {
 		dec := json.NewDecoder(strings.NewReader(tt.input))
 		got, err := readResourceEntry(dec)
 		var syntax *json.SyntaxError
-		if got != tt.want || !errors.As(err, &syntax) {
-			t.Errorf("%s: entry = %+v, error = %v; want %+v and syntax error", tt.input, got, err, tt.want)
-		}
+		assert.Equal(t, tt.want, got, "%s", tt.input)
+		assert.ErrorAs(t, err, &syntax, "%s", tt.input)
 	}
 }
 
@@ -103,8 +105,11 @@ func TestReadResourceListRegression(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := readResourceList(strings.NewReader(tt.input))
-			if !reflect.DeepEqual(got, tt.want) || !errors.Is(err, tt.err) {
-				t.Fatalf("list = %+v, error = %v; want %+v, %v", got, err, tt.want, tt.err)
+			require.Equal(t, tt.want, got)
+			if tt.err == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.err)
 			}
 		})
 	}
@@ -117,9 +122,7 @@ func TestReadResourceListRegression(t *testing.T) {
 		} {
 			_, err := readResourceList(strings.NewReader(input))
 			var syntax *json.SyntaxError
-			if !errors.As(err, &syntax) {
-				t.Errorf("%s: error = %v; want syntax error", input, err)
-			}
+			assert.ErrorAs(t, err, &syntax, "%s", input)
 		}
 	})
 	t.Run("does not drain invalid input", func(t *testing.T) {
@@ -128,14 +131,10 @@ func TestReadResourceListRegression(t *testing.T) {
 		unread := errors.New("unread input")
 		bad := io.MultiReader(strings.NewReader(`{"entries":[],"name":"","name":`), iotest.ErrReader(unread))
 		_, err := readResourceList(bad)
-		if !errors.Is(err, errInvalidResourceList) {
-			t.Fatalf("duplicate name error = %v; want invalid list before reading the value", err)
-		}
+		require.ErrorIs(t, err, errInvalidResourceList, "want invalid list before reading the value")
 		valid := io.MultiReader(strings.NewReader(empty+" "), iotest.ErrReader(unread))
 		_, err = readResourceList(valid)
-		if !errors.Is(err, unread) {
-			t.Fatalf("trailing read error = %v; want %v", err, unread)
-		}
+		require.ErrorIs(t, err, unread)
 	})
 	t.Run("trailing whitespace counts toward the byte limit", func(t *testing.T) {
 		const payload = empty + "  \n"
@@ -143,10 +142,14 @@ func TestReadResourceListRegression(t *testing.T) {
 			r := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(payload)), int64(limit))
 			_, err := readResourceList(r)
 			closeErr := r.Close()
-			var tooLarge *http.MaxBytesError
-			if closeErr != nil || limit == len(payload) && err != nil ||
-				limit < len(payload) && (!errors.As(err, &tooLarge) || tooLarge.Limit != int64(limit)) {
-				t.Errorf("limit %d: read error = %v, close error = %v", limit, err, closeErr)
+			assert.NoError(t, closeErr, "limit %d", limit)
+			if limit == len(payload) {
+				assert.NoError(t, err, "limit %d", limit)
+			} else {
+				var tooLarge *http.MaxBytesError
+				if assert.ErrorAs(t, err, &tooLarge, "limit %d", limit) {
+					assert.Equal(t, int64(limit), tooLarge.Limit, "limit %d", limit)
+				}
 			}
 		}
 	})
@@ -154,12 +157,12 @@ func TestReadResourceListRegression(t *testing.T) {
 		const max = 20_000
 		prefix := `{"entries":[` + strings.Repeat(firstJSON+",", max-1) + firstJSON
 		got, err := readResourceList(strings.NewReader(prefix + `]}`))
-		if err != nil || len(got.Entries) != max || got.Entries[0] != first || got.Entries[max-1] != first {
-			t.Fatalf("exact cap: entries = %d, error = %v", len(got.Entries), err)
-		}
+		require.NoError(t, err, "exact cap")
+		require.Len(t, got.Entries, max, "exact cap")
+		require.Equal(t, first, got.Entries[0], "exact cap")
+		require.Equal(t, first, got.Entries[max-1], "exact cap")
 		got, err = readResourceList(strings.NewReader(prefix + `,{}],"target":?}`))
-		if !errors.Is(err, errResourceEntryLimit) || len(got.Entries) != max {
-			t.Fatalf("above cap: entries = %d, error = %v; want entry limit before bad entry", len(got.Entries), err)
-		}
+		require.ErrorIs(t, err, errResourceEntryLimit, "above cap: want entry limit before bad entry")
+		require.Len(t, got.Entries, max, "above cap")
 	})
 }

@@ -7,6 +7,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type routedClient struct {
@@ -88,9 +90,7 @@ func TestRoutingClientsOverlayPrecedence(t *testing.T) {
 			got = append(got, routedClient{cl, class})
 		}
 		assertRoutedClients(t, got, want)
-		if !slices.Equal(clients, persisted) {
-			t.Fatalf("routing clients changed persisted rows: got %+v, want %+v", clients, persisted)
-		}
+		require.Equal(t, persisted, clients, "routing clients changed persisted rows")
 	}
 }
 
@@ -158,7 +158,9 @@ func TestRoutingClientsStopsWhenYieldDeclines(t *testing.T) {
 
 func assertRoutedClients(t *testing.T, got, want []routedClient) {
 	t.Helper()
-	if !slices.Equal(got, want) {
-		t.Errorf("routing clients = %+v, want %+v", got, want)
+	if len(want) == 0 {
+		assert.Empty(t, got, "routing clients")
+		return
 	}
+	assert.Equal(t, want, got, "routing clients")
 }

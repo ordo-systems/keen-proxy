@@ -1,10 +1,10 @@
 package demo
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestDemoHostsSyntheticOrder(t *testing.T) {
@@ -34,9 +34,7 @@ func TestDemoHostsSyntheticOrder(t *testing.T) {
 			d.mu.Lock()
 			got := d.demoHosts(tt.tag)
 			d.mu.Unlock()
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("hosts for %s = %v, want %v", tt.tag, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "hosts for %s", tt.tag)
 		})
 	}
 }

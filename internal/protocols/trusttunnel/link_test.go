@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // encoder builds links using the TrustTunnel export format.
@@ -41,9 +44,7 @@ func selfSigned(t *testing.T) []byte {
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "vpn.example.com"},
 		NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return der
 }
 
@@ -69,21 +70,20 @@ func TestParseLink(t *testing.T) {
 	e.field(0x3F, []byte("unknown field is skipped"))
 
 	ep, err := ParseLink(e.link())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep.Hostname != "vpn.example.com" || len(ep.Addresses) != 2 || ep.HasIPv6 || !ep.HTTP3 ||
-		ep.Username != "premium" || ep.Password != `s3cret"Pass` || ep.Name != "\u0424\u0438\u043d\u043b\u044f\u043d\u0434\u0438\u044f" || len(ep.DNSUpstreams) != 2 {
-		t.Fatalf("unexpected parsed endpoint: %+v", ep)
-	}
-	if n := strings.Count(ep.CertificatePEM, "BEGIN CERTIFICATE"); n != 2 {
-		t.Errorf("expected 2 PEM certificates, got %d", n)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "vpn.example.com", ep.Hostname)
+	assert.Len(t, ep.Addresses, 2)
+	assert.False(t, ep.HasIPv6)
+	assert.True(t, ep.HTTP3)
+	assert.Equal(t, "premium", ep.Username)
+	assert.Equal(t, `s3cret"Pass`, ep.Password)
+	assert.Equal(t, "\u0424\u0438\u043d\u043b\u044f\u043d\u0434\u0438\u044f", ep.Name)
+	assert.Len(t, ep.DNSUpstreams, 2)
+	assert.Equal(t, 2, strings.Count(ep.CertificatePEM, "BEGIN CERTIFICATE"), "expected 2 PEM certificates")
 	block, _ := pem.Decode([]byte(ep.CertificatePEM))
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		t.Errorf("cannot parse PEM: %v", err)
-	}
-
+	require.NotNil(t, block, "cannot decode PEM")
+	_, err = x509.ParseCertificate(block.Bytes)
+	assert.NoError(t, err, "cannot parse PEM")
 }
 
 func TestParseLinkErrors(t *testing.T) {
@@ -109,8 +109,7 @@ func TestParseLinkErrors(t *testing.T) {
 		noAddr.link(): "addresses",
 		"tt://?AQ":    "truncated",
 	} {
-		if _, err := ParseLink(link); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v, expected %q", link, err, want)
-		}
+		_, err := ParseLink(link)
+		assert.ErrorContains(t, err, want, "link %s", link)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func testPlan(mode model.InterceptMode) Plan {
@@ -45,9 +46,7 @@ COMMIT
 -A KEENPROXY_QUIC -i br0 -s 192.168.7.104/32 -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 COMMIT
 `
-	if got := testPlan(model.InterceptTProxy).Render(); got != want {
-		t.Errorf("Render() =\n%s\nwant\n%s", got, want)
-	}
+	assert.Equal(t, want, testPlan(model.InterceptTProxy).Render())
 }
 
 func TestRenderProtectedPrefixesReturnBeforeInterception(t *testing.T) {
@@ -63,9 +62,8 @@ func TestRenderProtectedPrefixesReturnBeforeInterception(t *testing.T) {
 			for _, check := range checks {
 				ret := strings.Index(rules, "-A "+check[0]+" -d 192.0.2.0/24 -j RETURN\n")
 				action := strings.Index(rules, "-A "+check[0]+" -i br0 -s 192.168.7.104/32 "+check[1])
-				if ret < 0 || action <= ret {
-					t.Errorf("%s must return protected destinations before interception:\n%s", check[0], rules)
-				}
+				assert.GreaterOrEqual(t, ret, 0, "%s must return protected destinations before interception:\n%s", check[0], rules)
+				assert.Greater(t, action, ret, "%s must return protected destinations before interception:\n%s", check[0], rules)
 			}
 		})
 	}
@@ -82,9 +80,7 @@ func TestRenderDNSBypassIsScopedToLANPort53(t *testing.T) {
 				"-A KEENPROXY_DNS -i br0 -s 192.168.7.104/32 -p tcp -m tcp --dport 53 -j RETURN\n"
 			firstDNSRule := "-A KEENPROXY_DNS "
 			want := strings.Replace(baseline, firstDNSRule, dnsReturns+firstDNSRule, 1)
-			if got := p.Render(); got != want {
-				t.Errorf("Render() =\n%s\nwant\n%s", got, want)
-			}
+			assert.Equal(t, want, p.Render())
 		})
 	}
 }
@@ -111,9 +107,7 @@ func TestRenderMultipleIngressInterfaces(t *testing.T) {
 				secondary.Reset()
 				want.WriteString(line)
 			}
-			if got := p.Render(); got != want.String() {
-				t.Errorf("Render() =\n%s\nwant\n%s", got, want.String())
-			}
+			assert.Equal(t, want.String(), p.Render())
 		})
 	}
 }
@@ -122,14 +116,10 @@ func TestRenderRedirectHasNoMangle(t *testing.T) {
 	p := testPlan(model.InterceptRedirect)
 	got := p.Render()
 	for _, bad := range []string{"*mangle", "TPROXY"} {
-		if strings.Contains(got, bad) {
-			t.Errorf("redirect mode must not contain %q:\n%s", bad, got)
-		}
+		assert.NotContains(t, got, bad, "redirect mode must not contain %q", bad)
 	}
 	for _, j := range p.Jumps() {
-		if j.Table == "mangle" {
-			t.Errorf("unexpected jump %+v", j)
-		}
+		assert.NotEqual(t, "mangle", j.Table, "unexpected jump %+v", j)
 	}
 }
 
@@ -144,9 +134,7 @@ func TestRenderTCPRedirectRangeAtUpperPortLimit(t *testing.T) {
 		p := testPlan(model.InterceptRedirect)
 		p.TCPPort = tc.base
 		want := "-A KEENPROXY_TCP -i br0 -s 192.168.7.104/32 -p tcp -j REDIRECT --to-ports " + tc.want + "\n"
-		if rules := p.Render(); !strings.Contains(rules, want) {
-			t.Errorf("TCP base %d: want %q, got:\n%s", tc.base, want, rules)
-		}
+		assert.Contains(t, p.Render(), want, "TCP base %d", tc.base)
 	}
 }
 
@@ -154,12 +142,10 @@ func TestRenderNoSourcesKeepsDNSOnly(t *testing.T) {
 	p := testPlan(model.InterceptTProxy)
 	p.Sources = nil
 	got := p.Render()
-	if strings.Contains(got, "REDIRECT --to-ports 7901") || strings.Contains(got, "TPROXY") || strings.Contains(got, "REJECT") {
-		t.Errorf("traffic must not be intercepted without participants:\n%s", got)
-	}
-	if !strings.Contains(got, "--dport 53 -j REDIRECT --to-ports 5354") {
-		t.Errorf("DNS must always be intercepted:\n%s", got)
-	}
+	assert.NotContains(t, got, "REDIRECT --to-ports 7901", "traffic must not be intercepted without participants")
+	assert.NotContains(t, got, "TPROXY", "traffic must not be intercepted without participants")
+	assert.NotContains(t, got, "REJECT", "traffic must not be intercepted without participants")
+	assert.Contains(t, got, "--dport 53 -j REDIRECT --to-ports 5354", "DNS must always be intercepted")
 }
 
 func TestInterfaceRuleCountMatchesRender(t *testing.T) {
@@ -189,12 +175,8 @@ func TestInterfaceRuleCountMatchesRender(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := tc.build(tc.mode)
-			if got := p.InterfaceRuleCount(); got != tc.want {
-				t.Errorf("InterfaceRuleCount() = %d, want %d", got, tc.want)
-			}
-			if got := strings.Count(p.Render(), "-i "); got != tc.want {
-				t.Errorf("Render has %d interface-scoped rules, want %d", got, tc.want)
-			}
+			assert.Equal(t, tc.want, p.InterfaceRuleCount(), "InterfaceRuleCount()")
+			assert.Equal(t, tc.want, strings.Count(p.Render(), "-i "), "Render interface-scoped rules")
 		})
 	}
 }

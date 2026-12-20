@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClassifyInterfaceRegression(t *testing.T) {
@@ -54,12 +55,11 @@ func TestClassifyInterfaceRegression(t *testing.T) {
 		t.Run(tc.label, func(t *testing.T) {
 			row := routerInterface{Name: name, Label: "Synthetic label", Up: true, Kind: "stale"}
 			classifyInterface(&row, kernelInterface{kind: tc.kernelKind, master: tc.master}, tc.ndm, tc.lan, tc.routes, tc.route, tc.blockLAN)
-			if row.Kind != tc.wantKind || row.Role != tc.wantRole {
-				t.Fatalf("kind/role = %q/%q, want %q/%q", row.Kind, row.Role, tc.wantKind, tc.wantRole)
-			}
-			if row.Name != name || row.Label != "Synthetic label" || !row.Up {
-				t.Fatalf("classification changed inventory identity: name=%q label=%q up=%t", row.Name, row.Label, row.Up)
-			}
+			require.Equal(t, tc.wantKind, row.Kind)
+			require.Equal(t, tc.wantRole, row.Role)
+			require.Equal(t, name, row.Name, "classification changed inventory identity")
+			require.Equal(t, "Synthetic label", row.Label, "classification changed inventory identity")
+			require.True(t, row.Up, "classification changed inventory identity")
 		})
 	}
 }

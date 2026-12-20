@@ -17,14 +17,15 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRouterLabels(t *testing.T) {
 	// Synthetic rows using the host-level fields observed on KeeneticOS 5.1.3.
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/rci/show/ip/hotspot" || r.Method != "GET" {
-			t.Error(r.URL.Path)
-		}
+		assert.Equal(t, "/rci/show/ip/hotspot", r.URL.Path)
+		assert.Equal(t, http.MethodGet, r.Method)
 		fmt.Fprint(w, `{"host":[{"mac":"02-00-00-00-00-AA","name":" Café 1 ","hostname":"laptop","interface":{"name":"LAN"}},
 		{"mac":"02:00:00:00:00:bb","name":"Café 1"},null,{"mac":"bad","name":"Invalid"},
 		{"mac":"02:00:00:00:00:cc","hostname":"phone","interface":{"name":"LAN"}},
@@ -32,9 +33,10 @@ func TestRouterLabels(t *testing.T) {
 	}))
 	defer s.Close()
 	got := readRouterLabels(t.Context(), s.Client(), s.URL)
-	if len(got) != 2 || got["02:00:00:00:00:aa"] != "Café 1" || got["02:00:00:00:00:bb"] != "Café 1" {
-		t.Fatal(got)
-	}
+	require.Equal(t, map[string]string{
+		"02:00:00:00:00:aa": "Café 1",
+		"02:00:00:00:00:bb": "Café 1",
+	}, got)
 }
 
 func TestClientIdentityAtEvent(t *testing.T) {
@@ -62,31 +64,36 @@ func TestClientIdentityAtEvent(t *testing.T) {
 	d.observedOwners = devices.IPv4Owners(d.neighbors)
 	d.refreshDeviceNames(t.Context(), now)
 	d.recordDNSBlock("example.org", "192.0.2.2:53", "filter")
-	if got := d.Devices()[0]; got.RouterLabel != "Phone" || got.Hostname != "local" {
-		t.Fatal(got)
-	}
+	gotDevices := d.Devices()
+	require.NotEmpty(t, gotDevices)
+	require.Equal(t, "Phone", gotDevices[0].RouterLabel)
+	require.Equal(t, "local", gotDevices[0].Hostname)
 	d.neighbors.Unique[a] = devices.ARPBinding{IP: ip}
 	d.observedOwners = devices.IPv4Owners(d.neighbors)
 	d.refreshDeviceNames(t.Context(), now)
 	d.recordDNSBlock("example.org", "192.0.2.2:53", "filter")
 	rows := d.journals[journal.Routes].Find(journal.Query{}, nil).Entries
-	if len(rows) != 4 || rows[0].ClientName != "" || rows[1].ClientName != "Phone" ||
-		rows[2].Client != "192.0.2.2:123" || rows[2].ClientName != "" || rows[3].ClientName != "Applied" {
-		t.Fatal(rows)
-	}
+	require.Len(t, rows, 4)
+	require.Empty(t, rows[0].ClientName)
+	require.Equal(t, "Phone", rows[1].ClientName)
+	require.Equal(t, "192.0.2.2:123", rows[2].Client)
+	require.Empty(t, rows[2].ClientName)
+	require.Equal(t, "Applied", rows[3].ClientName)
 	delete(d.neighbors.Unique, a)
 	d.observedOwners = devices.IPv4Owners(d.neighbors)
 	d.labelsUntil = now.Add(-time.Second)
 	d.publishClientsLocked(now)
-	if got := d.clientName(ip); got != "local" {
-		t.Fatal(got)
-	}
+	require.Equal(t, "local", d.clientName(ip))
 	d.opt.NativeOpenWrt = true
-	d.readLabels = func(context.Context) map[string]string { t.Fatal("OpenWrt attempted RCI"); return nil }
-	d.refreshDeviceNames(t.Context(), now.Add(6*time.Minute))
-	if got := d.Devices()[0]; got.RouterLabel != "" || got.Hostname != "local" {
-		t.Fatal(got)
+	d.readLabels = func(context.Context) map[string]string {
+		require.FailNow(t, "OpenWrt attempted RCI")
+		return nil
 	}
+	d.refreshDeviceNames(t.Context(), now.Add(6*time.Minute))
+	gotDevices = d.Devices()
+	require.NotEmpty(t, gotDevices)
+	require.Empty(t, gotDevices[0].RouterLabel)
+	require.Equal(t, "local", gotDevices[0].Hostname)
 }
 
 func TestRouterLabelLifecycle(t *testing.T) {
@@ -107,15 +114,15 @@ func TestRouterLabelLifecycle(t *testing.T) {
 		d.refreshDeviceNames(t.Context(), now.Add(time.Duration(i)*time.Minute))
 		rows := d.Devices()
 		if tc.want == "" {
-			if len(rows) != 0 {
-				t.Fatal(rows)
-			}
-		} else if len(rows) != 1 || rows[0].RouterLabel != tc.want || rows[0].Online == nil || *rows[0].Online || rows[0].RoutingSource != "" {
-			t.Fatal(rows)
+			require.Empty(t, rows)
+		} else {
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.want, rows[0].RouterLabel)
+			require.NotNil(t, rows[0].Online)
+			require.False(t, *rows[0].Online)
+			require.Empty(t, rows[0].RoutingSource)
 		}
-		if d.cfg.Clients[0].Name != "" {
-			t.Fatal("discovery edited configuration")
-		}
+		require.Empty(t, d.cfg.Clients[0].Name, "discovery edited configuration")
 	}
 }
 
@@ -125,22 +132,14 @@ func TestStaleRoutingCannotReassignJournalNames(t *testing.T) {
 	d := &Daemon{opt: Options{ARPPath: filepath.Join(t.TempDir(), "arp"), WatchInterval: time.Minute}}
 	d.live.Store(&model.Config{Clients: []model.Client{{MAC: mac, Name: "Old"}}})
 	read := func(owner string) devices.Neighbors {
-		if err := os.WriteFile(d.opt.ARPPath, []byte("header\n192.0.2.2 0x1 0x2 "+owner+" * lan\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte("header\n192.0.2.2 0x1 0x2 "+owner+" * lan\n"), 0600))
 		return d.readNeighbors([]string{"lan"}, false)
 	}
 	d.neighbors = read(mac)
 	d.publishClientsLocked(time.Now())
-	if d.clientName(ip) != "Old" {
-		t.Fatal("no initial association")
-	}
+	require.Equal(t, "Old", d.clientName(ip), "no initial association")
 	read("02:00:00:00:00:02") // New ARP observation; the compiler kept the old table.
-	if d.clientName(ip) != "" {
-		t.Fatal("failed to invalidate old owner")
-	}
+	require.Empty(t, d.clientName(ip), "failed to invalidate old owner")
 	d.publishClientsLocked(time.Now())
-	if d.clientName(ip) != "" {
-		t.Fatal("rollback revived old owner")
-	}
+	require.Empty(t, d.clientName(ip), "rollback revived old owner")
 }

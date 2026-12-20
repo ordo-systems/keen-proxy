@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkParse100K(b *testing.B) {
@@ -17,7 +19,7 @@ func BenchmarkParse100K(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		p, err := Parse(strings.NewReader(data))
 		if err != nil || len(p.Domains) != 100000 {
-			b.Fatal(err, len(p.Domains))
+			require.FailNowf(b, "unexpected parse result", "err=%v domains=%d", err, len(p.Domains))
 		}
 	}
 }

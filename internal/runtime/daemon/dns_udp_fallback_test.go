@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +16,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Plain fallback rejects loopback; bind the fixture to one local unicast
@@ -24,9 +25,7 @@ import (
 func startLocalUDPFallback(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, addr := range addrs {
 		prefix, err := netip.ParsePrefix(addr.String())
 		if err != nil || !prefix.Addr().IsGlobalUnicast() || !prefix.Addr().Is4() {
@@ -46,7 +45,7 @@ func startLocalUDPFallback(t *testing.T, handler dns.HandlerFunc) string {
 			return pc.LocalAddr().String()
 		case err := <-done:
 			_ = pc.Close()
-			t.Fatal(err)
+			require.FailNowf(t, "DNS server exited before start", "%v", err)
 		}
 	}
 	t.Skip("no local unicast IPv4 address for the opt-in UDP resolver fixture")
@@ -70,9 +69,7 @@ func udpFallbackTestQuery(t *testing.T, addr, name string) int {
 	t.Helper()
 	q := new(dns.Msg).SetQuestion(name, dns.TypeA)
 	r, _, err := (&dns.Client{Timeout: 3 * time.Second}).ExchangeContext(t.Context(), q, addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return r.Rcode
 }
 
@@ -106,8 +103,7 @@ func TestUDPFallbackLiveRouteAndAudit(t *testing.T) {
 		}
 		wire, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
-		if err := q.Unpack(wire); err != nil {
-			t.Error(err)
+		if !assert.NoError(t, q.Unpack(wire)) {
 			return
 		}
 		answer, _ := new(dns.Msg).SetReply(q).Pack()
@@ -118,53 +114,47 @@ func TestUDPFallbackLiveRouteAndAudit(t *testing.T) {
 	d := newMemoryDaemon(t, "", &watchdogRunner{})
 	d.cfg = udpFallbackTestConfig(t, upstream.URL+"/dns-query", fallback)
 	// The selected Direct member must not bypass the explicit encrypted retry.
-	if _, err := d.eng.Apply([]byte(`{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"failover-vpn","outbounds":["direct"]}]}`)); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply([]byte(`{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"failover-vpn","outbounds":["direct"]}]}`))
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = d.eng.Close() })
 	c := d.dnsListenerConfig()
 	c.TLSRoots = x509.NewCertPool()
 	c.TLSRoots.AddCert(upstream.Certificate())
 	s := dnsfront.New(c)
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.Start())
 	t.Cleanup(func() { _ = s.Close() })
 	d.dnsAdmission.Resume()
 
 	const name = "private-query.example."
 	for range 2 {
-		if rcode := udpFallbackTestQuery(t, s.Addr(), name); rcode != dns.RcodeServerFailure {
-			t.Fatalf("invalid UDP reply gave rcode %d, want SERVFAIL", rcode)
-		}
+		require.Equal(t, dns.RcodeServerFailure, udpFallbackTestQuery(t, s.Addr(), name), "invalid UDP reply gave unexpected rcode")
 	}
 	info := d.DNSInfo()
 	events := udpFallbackTestAudit(d)
-	if udpHits.Load() != 2 || info.Route != "" || info.Fallbacks != 0 || len(events) != 1 || events[0].Result != "warn" {
-		t.Fatalf("failed attempts: UDP hits=%d info=%+v events=%+v", udpHits.Load(), info, events)
-	}
-	if text := events[0].Action + events[0].Target + events[0].Details; strings.Contains(text, name) || strings.Contains(text, fallback) {
-		t.Fatalf("audit exposed query or endpoint: %+v", events[0])
-	}
+	require.Equal(t, int32(2), udpHits.Load(), "failed attempts: info=%+v events=%+v", info, events)
+	require.Empty(t, info.Route, "failed attempts: info=%+v events=%+v", info, events)
+	require.Equal(t, uint64(0), info.Fallbacks, "failed attempts: info=%+v events=%+v", info, events)
+	require.Len(t, events, 1, "failed attempts: info=%+v events=%+v", info, events)
+	require.Equal(t, "warn", events[0].Result, "failed attempts: info=%+v events=%+v", info, events)
+	text := events[0].Action + events[0].Target + events[0].Details
+	require.NotContains(t, text, name, "audit exposed query or endpoint: %+v", events[0])
+	require.NotContains(t, text, fallback, "audit exposed query or endpoint: %+v", events[0])
 
 	udpUp.Store(true)
-	if rcode := udpFallbackTestQuery(t, s.Addr(), name); rcode != dns.RcodeSuccess {
-		t.Fatalf("UDP fallback rcode = %d, want NOERROR", rcode)
-	}
-	if info := d.DNSInfo(); info.Route != "udp-fallback" || info.Fallbacks != 1 {
-		t.Fatalf("successful plaintext fallback: %+v", info)
-	}
+	require.Equal(t, dns.RcodeSuccess, udpFallbackTestQuery(t, s.Addr(), name), "UDP fallback rcode")
+	info = d.DNSInfo()
+	require.Equal(t, "udp-fallback", info.Route, "successful plaintext fallback: %+v", info)
+	require.Equal(t, uint64(1), info.Fallbacks, "successful plaintext fallback: %+v", info)
 	encryptedUp.Store(true)
-	if rcode := udpFallbackTestQuery(t, s.Addr(), name); rcode != dns.RcodeSuccess {
-		t.Fatalf("direct encrypted recovery rcode = %d, want NOERROR", rcode)
-	}
-	if info := d.DNSInfo(); info.Route != "direct-fallback" || info.Fallbacks != 2 {
-		t.Fatalf("encrypted recovery: %+v", info)
-	}
+	require.Equal(t, dns.RcodeSuccess, udpFallbackTestQuery(t, s.Addr(), name), "direct encrypted recovery rcode")
+	info = d.DNSInfo()
+	require.Equal(t, "direct-fallback", info.Route, "encrypted recovery: %+v", info)
+	require.Equal(t, uint64(2), info.Fallbacks, "encrypted recovery: %+v", info)
 	events = udpFallbackTestAudit(d)
-	if udpHits.Load() != 3 || encryptedHits.Load() != 4 || len(events) != 2 || events[0].Result != "ok" {
-		t.Fatalf("recovery: UDP hits=%d encrypted hits=%d events=%+v", udpHits.Load(), encryptedHits.Load(), events)
-	}
+	require.Equal(t, int32(3), udpHits.Load(), "recovery: encrypted hits=%d events=%+v", encryptedHits.Load(), events)
+	require.Equal(t, int32(4), encryptedHits.Load(), "recovery: UDP hits=%d events=%+v", udpHits.Load(), events)
+	require.Len(t, events, 2, "recovery: events=%+v", events)
+	require.Equal(t, "ok", events[0].Result, "recovery: events=%+v", events)
 }
 
 func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
@@ -180,9 +170,7 @@ func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
 	})
 	// Reserve the endpoint but close every connection before TLS negotiation.
 	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer upstream.Close()
 	go func() {
 		for {
@@ -204,15 +192,11 @@ func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
 	}
 	apply := func(cfg *model.Config) {
 		t.Helper()
-		if err := d.Apply(t.Context(), cfg); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.Apply(t.Context(), cfg))
 	}
 	query := func(want int) {
 		t.Helper()
-		if got := udpFallbackTestQuery(t, d.dns.Addr(), "client.example."); got != want {
-			t.Fatalf("live query rcode = %d, want %d", got, want)
-		}
+		require.Equal(t, want, udpFallbackTestQuery(t, d.dns.Addr(), "client.example."), "live query rcode")
 	}
 	apply(cfg)
 	activeAddr := netip.MustParseAddrPort(d.dns.Addr())
@@ -221,71 +205,63 @@ func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
 	self.DNS.Listen = "127.0.0.1:0"
 	self.DNS.UDPFallback = netip.AddrPortFrom(localAddr, activeAddr.Port()).String()
 	check, err := d.CheckDNS(t.Context(), self)
-	if err != nil || check.RCode != dns.RcodeServerFailure || check.Route != "" || directTLSHits.Load() != 1 {
-		t.Fatalf("check targeting the active wildcard listener = %+v, %v; TLS hits=%d", check, err, directTLSHits.Load())
-	}
+	require.NoError(t, err, "check targeting the active wildcard listener = %+v; TLS hits=%d", check, directTLSHits.Load())
+	require.Equal(t, dns.RcodeServerFailure, check.RCode, "check targeting the active wildcard listener = %+v; TLS hits=%d", check, directTLSHits.Load())
+	require.Empty(t, check.Route, "check targeting the active wildcard listener = %+v; TLS hits=%d", check, directTLSHits.Load())
+	require.Equal(t, int32(1), directTLSHits.Load(), "check targeting the active wildcard listener = %+v", check)
 
 	draft := cfg.Clone()
 	draft.DNS.UDPFallback = fallback
 	query(dns.RcodeServerFailure)
 	before := d.DNSInfo()
 	check, err = d.CheckDNS(t.Context(), draft)
-	if err != nil || check.RCode != dns.RcodeSuccess || check.Route != "udp-fallback" {
-		t.Fatalf("draft check = %+v, %v", check, err)
-	}
+	require.NoError(t, err, "draft check = %+v", check)
+	require.Equal(t, dns.RcodeSuccess, check.RCode, "draft check = %+v", check)
+	require.Equal(t, "udp-fallback", check.Route, "draft check = %+v", check)
 	assertName := func(want string) {
 		t.Helper()
 		select {
 		case name := <-udpNames:
-			if name != want {
-				t.Fatalf("plaintext question = %q, want %q", name, want)
-			}
+			require.Equal(t, want, name, "plaintext question")
 		default:
-			t.Fatalf("no plaintext question %q", want)
+			require.FailNowf(t, "no plaintext question", "%q", want)
 		}
 	}
 	assertName("example.com.")
-	if after := d.DNSInfo(); after != before || len(udpFallbackTestAudit(d)) != 0 {
-		t.Fatalf("draft contaminated live DNS: before=%+v after=%+v events=%+v", before, after, udpFallbackTestAudit(d))
-	}
+	require.Equal(t, before, d.DNSInfo(), "draft contaminated live DNS: events=%+v", udpFallbackTestAudit(d))
+	require.Empty(t, udpFallbackTestAudit(d), "draft contaminated live DNS")
 
 	apply(draft)
-	if rcode := udpFallbackTestQuery(t, d.dns.Addr(), "blocked.example."); rcode != dns.RcodeSuccess || udpHits.Load() != 1 || d.DNSInfo().Blocked != 1 {
-		t.Fatalf("blocked query rcode=%d, UDP hits=%d, status=%+v", rcode, udpHits.Load(), d.DNSInfo())
-	}
+	require.Equal(t, dns.RcodeSuccess, udpFallbackTestQuery(t, d.dns.Addr(), "blocked.example."), "blocked query: UDP hits=%d, status=%+v", udpHits.Load(), d.DNSInfo())
+	require.Equal(t, int32(1), udpHits.Load(), "blocked query: status=%+v", d.DNSInfo())
+	require.Equal(t, uint64(1), d.DNSInfo().Blocked, "blocked query: status=%+v", d.DNSInfo())
 	query(dns.RcodeSuccess)
 	assertName("client.example.")
 	for _, preview := range []bool{false, true} {
-		if _, err := d.RefreshDomains(t.Context(), []string{"service.example"}, preview); err != nil {
-			t.Fatal(err)
-		}
+		_, err := d.RefreshDomains(t.Context(), []string{"service.example"}, preview)
+		require.NoError(t, err)
 	}
-	if udpHits.Load() != 2 {
-		t.Fatalf("plaintext escaped approved callers: UDP hits=%d", udpHits.Load())
-	}
+	require.Equal(t, int32(2), udpHits.Load(), "plaintext escaped approved callers")
 
 	retired := d.dnsListenerConfig()
 	disabled := draft.Clone()
 	disabled.DNS.UDPFallback = ""
 	apply(disabled)
 	query(dns.RcodeServerFailure)
-	if info := d.DNSInfo(); info.Route == "udp-fallback" || info.Fallbacks != 1 || udpHits.Load() != 2 {
-		t.Fatalf("disabled policy retained UDP state: %+v, UDP hits=%d", info, udpHits.Load())
-	}
+	info := d.DNSInfo()
+	require.NotEqual(t, "udp-fallback", info.Route, "disabled policy retained UDP state: %+v, UDP hits=%d", info, udpHits.Load())
+	require.Equal(t, uint64(1), info.Fallbacks, "disabled policy retained UDP state: %+v, UDP hits=%d", info, udpHits.Load())
+	require.Equal(t, int32(2), udpHits.Load(), "disabled policy retained UDP state: %+v", info)
 	// Protected raw resolution does not join the listener's socket handlers;
 	// completing its route callback late cannot reinstate old telemetry.
 	before = d.DNSInfo()
 	retired.OnRoute("connection:vpn")
-	if after := d.DNSInfo(); after != before {
-		t.Fatalf("retired resolver updated DNS status: before=%+v after=%+v", before, after)
-	}
+	require.Equal(t, before, d.DNSInfo(), "retired resolver updated DNS status")
 
 	// Hold the draft in its direct encrypted leg while another Apply retires
 	// the captured policy. The obsolete probe may fail, but cannot send UDP.
 	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer blocker.Close()
 	blockingDraft := disabled.Clone()
 	blockingDraft.DNS.UDPFallback = fallback
@@ -299,13 +275,9 @@ func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
 		check, err := d.CheckDNS(t.Context(), blockingDraft)
 		done <- result{check, err}
 	}()
-	if err := blocker.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, blocker.(*net.TCPListener).SetDeadline(time.Now().Add(3*time.Second)))
 	conn, err := blocker.Accept()
-	if err != nil {
-		t.Fatalf("waiting for direct encrypted draft query: %v", err)
-	}
+	require.NoError(t, err, "waiting for direct encrypted draft query")
 	defer conn.Close()
 	next := disabled.Clone()
 	next.DNS.FirefoxCanary = !next.DNS.FirefoxCanary
@@ -313,18 +285,20 @@ func TestUDPFallbackAppliedOnlyAndDraftIsolated(t *testing.T) {
 	_ = conn.Close()
 	select {
 	case got := <-done:
-		if got.err != nil || got.check.RCode != dns.RcodeServerFailure || got.check.Route != "" || udpHits.Load() != 2 {
-			t.Fatalf("retired draft check = %+v, %v; UDP hits=%d", got.check, got.err, udpHits.Load())
-		}
+		require.NoError(t, got.err, "retired draft check = %+v; UDP hits=%d", got.check, udpHits.Load())
+		require.Equal(t, dns.RcodeServerFailure, got.check.RCode, "retired draft check = %+v; UDP hits=%d", got.check, udpHits.Load())
+		require.Empty(t, got.check.Route, "retired draft check = %+v; UDP hits=%d", got.check, udpHits.Load())
+		require.Equal(t, int32(2), udpHits.Load(), "retired draft check = %+v", got.check)
 	case <-time.After(3 * time.Second):
-		t.Fatal("retired draft check did not stop")
+		require.FailNow(t, "retired draft check did not stop")
 	}
 
 	enabled := next.Clone()
 	enabled.DNS.UDPFallback = fallback
 	apply(enabled)
 	query(dns.RcodeSuccess)
-	if info, events := d.DNSInfo(), udpFallbackTestAudit(d); info.Route != "udp-fallback" || info.Fallbacks != 2 || len(events) != 2 {
-		t.Fatalf("re-enabled policy: status=%+v, events=%+v", info, events)
-	}
+	info, events := d.DNSInfo(), udpFallbackTestAudit(d)
+	require.Equal(t, "udp-fallback", info.Route, "re-enabled policy: status=%+v, events=%+v", info, events)
+	require.Equal(t, uint64(2), info.Fallbacks, "re-enabled policy: status=%+v, events=%+v", info, events)
+	require.Len(t, events, 2, "re-enabled policy: status=%+v, events=%+v", info, events)
 }

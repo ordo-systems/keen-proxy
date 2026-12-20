@@ -15,6 +15,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
@@ -44,40 +46,41 @@ func testTopologyReadFailureQueuesSameIngressRollback(t *testing.T, denyDetach b
 			return topology.Topology{ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}, nil
 		}
 	}
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	draft := d.Config()
 	draft.DNS.BypassSources = []string{"192.168.7.53"}
 	runner.applyErr, runner.applyErrAt = errors.New("reject draft firewall"), 2
 	runner.denyDetach = denyDetach
 	err := d.Apply(ctx, draft)
-	if !errors.Is(err, runner.applyErr) || !errors.Is(err, errInstallInterception) ||
-		!strings.Contains(err.Error(), "rollback failed") ||
-		strings.Contains(err.Error(), "detach failed") != denyDetach ||
-		strings.Contains(err.Error(), runner.applyErr.Error()) || strings.Contains(err.Error(), rollbackErr.Error()) ||
-		strings.Contains(err.Error(), "xtables lock is busy") {
-		t.Errorf("draft Apply returned unexpected rollback error: %v", err)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, runner.applyErr)
+		assert.ErrorIs(t, err, errInstallInterception)
+		assert.ErrorContains(t, err, "rollback failed")
+		assert.Equal(t, denyDetach, strings.Contains(err.Error(), "detach failed"), "draft Apply rollback error: %v", err)
+		assert.NotContains(t, err.Error(), runner.applyErr.Error())
+		assert.NotContains(t, err.Error(), rollbackErr.Error())
+		assert.NotContains(t, err.Error(), "xtables lock is busy")
 	}
 	wantReads := 3
 	if denyDetach {
 		wantReads = 2 // Rollback stops at the still-failing detach before reading topology.
 	}
-	if reads != wantReads || d.apply.rollbackPending == nil || d.planOn != denyDetach || d.planPending ||
-		d.planDetachPending != denyDetach || runner.missing == denyDetach || len(d.Config().DNS.BypassSources) != 0 {
-		t.Fatal("failed rollback read did not retain previous configuration and correct detach state")
-	}
+	require.Equal(t, wantReads, reads, "failed rollback read did not retain previous configuration and correct detach state")
+	require.NotNil(t, d.apply.rollbackPending)
+	require.Equal(t, denyDetach, d.planOn)
+	require.False(t, d.planPending)
+	require.Equal(t, denyDetach, d.planDetachPending)
+	require.NotEqual(t, denyDetach, runner.missing)
+	require.Empty(t, d.Config().DNS.BypassSources)
 	runner.denyDetach = false
 	d.checkFirewallEvent(ctx, "netfilter_hook")
-	if runner.applyCalls != 2 {
-		t.Fatal("firewall hook retried an unprepared draft")
-	}
+	require.Equal(t, 2, runner.applyCalls, "firewall hook retried an unprepared draft")
 	d.watch(ctx)
-	if d.apply.rollbackPending != nil || !d.Status(ctx).Firewall || runner.applyCalls != 3 ||
-		!strings.Contains(runner.restoreInput, "-d 192.0.2.0/24 -j RETURN") ||
-		strings.Contains(runner.restoreInput, "198.18.0.0/24") {
-		t.Fatal("watchdog did not install freshly observed protection for the previous configuration")
-	}
+	require.Nil(t, d.apply.rollbackPending, "watchdog did not install freshly observed protection for the previous configuration")
+	require.True(t, d.Status(ctx).Firewall)
+	require.Equal(t, 3, runner.applyCalls)
+	require.Contains(t, runner.restoreInput, "-d 192.0.2.0/24 -j RETURN")
+	require.NotContains(t, runner.restoreInput, "198.18.0.0/24")
 }
 
 func TestTopologyPreflightRetainsPendingPlan(t *testing.T) {
@@ -85,12 +88,11 @@ func TestTopologyPreflightRetainsPendingPlan(t *testing.T) {
 	d.planPending = true
 	readErr := errors.New("route feed unavailable")
 	d.readTopology = func(*model.Config) (topology.Topology, error) { return topology.Topology{}, readErr }
-	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, readErr) {
-		t.Fatalf("Apply returned %v, want route error", err)
-	}
-	if !d.planPending || !d.planOn || d.apply.rollbackPending != nil || runner.applyCalls != 0 {
-		t.Fatal("topology preflight disturbed the pending firewall plan")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), d.Config()), readErr, "Apply should return route error")
+	require.True(t, d.planPending, "topology preflight disturbed the pending firewall plan")
+	require.True(t, d.planOn)
+	require.Nil(t, d.apply.rollbackPending)
+	require.Zero(t, runner.applyCalls)
 }
 
 type topologyDetachRunner struct {
@@ -124,24 +126,27 @@ func TestTopologyFailureRetriesUnconfirmedDetach(t *testing.T) {
 	}
 
 	d.watch(ctx)
-	if !d.planDetachPending || !d.planOn || !d.planPending || d.Status(ctx).Firewall || base.missing || runner.applyCalls != 0 {
-		t.Fatal("failed detach hid residual jumps or exposed a stale plan as healthy")
-	}
+	require.True(t, d.planDetachPending, "failed detach hid residual jumps or exposed a stale plan as healthy")
+	require.True(t, d.planOn)
+	require.True(t, d.planPending)
+	require.False(t, d.Status(ctx).Firewall)
+	require.False(t, base.missing)
+	require.Zero(t, runner.applyCalls)
 	runner.denyDetach = false
 	d.checkFirewallEvent(ctx, "netfilter_hook")
-	if d.planDetachPending || d.planOn || !d.planPending || !base.missing || runner.applyCalls != 0 {
-		t.Fatal("firewall hook did not finish detaching or reinstalled without fresh topology")
-	}
+	require.False(t, d.planDetachPending, "firewall hook did not finish detaching or reinstalled without fresh topology")
+	require.False(t, d.planOn)
+	require.True(t, d.planPending)
+	require.True(t, base.missing)
+	require.Zero(t, runner.applyCalls)
 	deletions := runner.deletions
 	d.watch(ctx)
-	if runner.deletions != deletions || runner.applyCalls != 0 {
-		t.Fatal("watchdog mutated confirmed-detached rules without a topology snapshot")
-	}
+	require.Equal(t, deletions, runner.deletions, "watchdog mutated confirmed-detached rules without a topology snapshot")
+	require.Zero(t, runner.applyCalls)
 	unavailable = false
 	d.watch(ctx)
-	if !d.Status(ctx).Firewall || runner.applyCalls != 1 {
-		t.Fatal("watchdog did not restore interception after fresh topology became available")
-	}
+	require.True(t, d.Status(ctx).Firewall, "watchdog did not restore interception after fresh topology became available")
+	require.Equal(t, 1, runner.applyCalls)
 }
 
 func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
@@ -155,9 +160,11 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 || d.Status(t.Context()).Firewall {
-		t.Fatalf("startup with unreadable topology did not detach residual rules and park interception: blocked=%t err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup with unreadable topology")
+	require.NotNil(t, blocked, "startup with unreadable topology should park interception")
+	require.True(t, runner.missing)
+	require.Zero(t, runner.applyCalls)
+	require.False(t, d.Status(t.Context()).Firewall)
 }
 
 func TestRouterDNSRequiresTopologyOnlyForEnabledMembers(t *testing.T) {
@@ -175,29 +182,19 @@ func TestRouterDNSRequiresTopologyOnlyForEnabledMembers(t *testing.T) {
 	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "proxy", "strict"
 	cfg.DNS.Upstreams = []string{"tls://192.0.2.53"}
 	missing := func(string) bool { return false }
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateDNSRouterVPN(cfg, missing); err != nil {
-		t.Fatalf("disabled fallback must not require topology: %v", err)
-	}
+	require.NoError(t, cfg.Validate())
+	require.NoError(t, ValidateDNSRouterVPN(cfg, missing), "disabled fallback must not require topology")
 	cfg.Connections[1].Disabled = false
-	if err := ValidateDNSRouterVPN(cfg, missing); err == nil {
-		t.Fatal("enabled but unselected fallback must require topology")
-	}
+	require.Error(t, ValidateDNSRouterVPN(cfg, missing), "enabled but unselected fallback must require topology")
 	cfg.Connections[1].Disabled = true
 	cfg.LAN.WAN = "wg-test"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("disabled fallback must still reject WAN in static validation")
-	}
+	require.Error(t, cfg.Validate(), "disabled fallback must still reject WAN in static validation")
 }
 
 func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
 	holdMemoryLimit(t)
 	links, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var loopback string
 	for _, link := range links {
 		if link.Flags&net.FlagLoopback != 0 {
@@ -205,9 +202,7 @@ func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
 			break
 		}
 	}
-	if loopback == "" {
-		t.Fatal("test requires a loopback interface")
-	}
+	require.NotEmpty(t, loopback, "test requires a loopback interface")
 	for _, tc := range []struct {
 		device string
 		block  bool
@@ -226,14 +221,13 @@ func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
 			d.mu.Lock()
 			blocked, err := d.startLocked(t.Context(), d.applyLocked)
 			d.mu.Unlock()
-			if err != nil || (blocked != nil) != tc.block || d.Status(t.Context()).Firewall == tc.block {
-				t.Fatalf("unexpected startup: rejected=%t, want %t; err=%v", blocked != nil, tc.block, err)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.block, blocked != nil)
+			require.NotEqual(t, tc.block, d.Status(t.Context()).Firewall)
 			if tc.block {
 				err := d.RetrySavedTProxy(t.Context())
-				if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") || d.Status(t.Context()).Firewall {
-					t.Fatalf("recovery activated a known non-VPN interface: %v", err)
-				}
+				require.ErrorContains(t, err, "not a verified outbound VPN", "recovery activated a known non-VPN interface")
+				require.False(t, d.Status(t.Context()).Firewall)
 			}
 		})
 	}
@@ -249,9 +243,7 @@ func oversizedIngressARP(t *testing.T) string {
 		fmt.Fprintf(&arp, "198.18.%d.%d 0x1 0x2 %s * br0\n", i/256, i%256, budgetClientMAC)
 	}
 	path := filepath.Join(t.TempDir(), "arp")
-	if err := os.WriteFile(path, []byte(arp.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(arp.String()), 0o600))
 	return path
 }
 
@@ -273,16 +265,16 @@ func TestIngressBudgetKeepsManagementAvailableOnStartup(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
 		err := d.applyProtectedLocked(ctx, cfg, topology.Topology{}, ndmsRouting{}, true)
-		if !errors.Is(err, compile.ErrIngressRuleBudget) {
-			t.Errorf("startup activation returned %v, want budget rejection", err)
-		}
+		assert.ErrorIs(t, err, compile.ErrIngressRuleBudget, "startup activation should return budget rejection")
 		return err
 	})
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 ||
-		d.Status(t.Context()).Firewall || d.Config().LAN.Interface != "br0" {
-		t.Fatalf("oversized plan did not detach residual rules and leave management available: blocked=%t err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err)
+	require.NotNil(t, blocked, "oversized plan did not detach residual rules and leave management available")
+	require.True(t, runner.missing)
+	require.Zero(t, runner.applyCalls)
+	require.False(t, d.Status(t.Context()).Firewall)
+	require.Equal(t, "br0", d.Config().LAN.Interface)
 }
 
 func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
@@ -300,18 +292,17 @@ func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
 	accepted := d.plan.Render()
 
 	d.watch(t.Context())
-	if !d.neighborUpdatePending || runner.missing || runner.applyCalls != 1 || runner.restoreInput != accepted {
-		t.Fatal("watchdog did not repair the last accepted firewall plan after rejecting the oversized neighbor snapshot")
-	}
+	require.True(t, d.neighborUpdatePending, "watchdog did not repair the last accepted firewall plan after rejecting the oversized neighbor snapshot")
+	require.False(t, runner.missing)
+	require.Equal(t, 1, runner.applyCalls)
+	require.Equal(t, accepted, runner.restoreInput)
 
 	// Apply with the same ingress must not accept the stale neighbor snapshot.
 	draft := *d.cfg
-	if err := d.Apply(t.Context(), &draft); !errors.Is(err, compile.ErrIngressRuleBudget) {
-		t.Fatalf("same-ingress Apply returned %v, want budget rejection", err)
-	}
-	if runner.applyCalls != 1 || d.plan.Render() != accepted || !d.neighborUpdatePending {
-		t.Fatal("rejected same-ingress Apply disturbed the last accepted firewall plan")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), &draft), compile.ErrIngressRuleBudget, "same-ingress Apply should return budget rejection")
+	require.Equal(t, 1, runner.applyCalls, "rejected same-ingress Apply disturbed the last accepted firewall plan")
+	require.Equal(t, accepted, d.plan.Render())
+	require.True(t, d.neighborUpdatePending)
 }
 
 func TestIngressBudgetRejectsApplyWithoutReplacingAcceptedPlan(t *testing.T) {
@@ -327,10 +318,9 @@ func TestIngressBudgetRejectsApplyWithoutReplacingAcceptedPlan(t *testing.T) {
 	draft.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
 	accepted, plan := d.cfg, d.plan.Render()
 
-	if err := d.Apply(t.Context(), draft); !errors.Is(err, compile.ErrIngressRuleBudget) {
-		t.Fatalf("Apply returned %v, want budget rejection", err)
-	}
-	if d.cfg != accepted || d.plan.Render() != plan || !d.planOn || runner.applyCalls != 0 {
-		t.Fatal("rejected draft changed the accepted configuration or firewall plan")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), draft), compile.ErrIngressRuleBudget, "Apply should return budget rejection")
+	require.Same(t, accepted, d.cfg, "rejected draft changed the accepted configuration or firewall plan")
+	require.Equal(t, plan, d.plan.Render())
+	require.True(t, d.planOn)
+	require.Zero(t, runner.applyCalls)
 }

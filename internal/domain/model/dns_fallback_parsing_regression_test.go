@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestParseDNSFallbackLiteralOutputs(t *testing.T) {
 	for _, tc := range []struct {
@@ -14,12 +18,9 @@ func TestParseDNSFallbackLiteralOutputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseDNSFallback(tc.input)
-			if err != nil || got != tc.want {
-				t.Fatalf("ParseDNSFallback(%q) = %+v, %v; want %+v, nil", tc.input, got, err, tc.want)
-			}
-			if addr := got.Addr(); addr != tc.addr {
-				t.Fatalf("Addr() = %q; want %q", addr, tc.addr)
-			}
+			require.NoError(t, err, "ParseDNSFallback(%q)", tc.input)
+			require.Equal(t, tc.want, got, "ParseDNSFallback(%q)", tc.input)
+			require.Equal(t, tc.addr, got.Addr(), "Addr()")
 		})
 	}
 }

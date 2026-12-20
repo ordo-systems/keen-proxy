@@ -25,6 +25,8 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Shared native-platform listeners stay below the usual Linux ephemeral port
@@ -43,9 +45,7 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 	if iptables == "" && restore == "" {
 		t.Skip("requires the native platform container")
 	}
-	if !filepath.IsAbs(iptables) || !filepath.IsAbs(restore) {
-		t.Fatal("KP_PLATFORM_IPTABLES and KP_PLATFORM_IPTABLES_RESTORE must both be absolute paths")
-	}
+	require.True(t, filepath.IsAbs(iptables) && filepath.IsAbs(restore), "KP_PLATFORM_IPTABLES and KP_PLATFORM_IPTABLES_RESTORE must both be absolute paths")
 	const (
 		targetIP        = "203.0.113.70"
 		carrierIP       = "203.0.113.71"
@@ -85,9 +85,7 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
-		}
+		require.NoError(t, err, "%s %v\n%s", name, args, out)
 		return string(out)
 	}
 	for _, addr := range []string{targetIP + "/32", carrierIP + "/32"} {
@@ -123,7 +121,7 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 				}
 			}
 		}
-		t.Fatalf("counter for %v missing in %s/%s:\n%s", match, table, chain, out)
+		require.FailNowf(t, "missing iptables counter", "counter for %v missing in %s/%s:\n%s", match, table, chain, out)
 		return 0
 	}
 	type counts struct{ tcp, udp uint64 }
@@ -138,22 +136,15 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 	if c != nil {
 		_ = c.Close()
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Fatalf("WAN TCP control: expected a reachable closed port at %v, got %v", target, err)
-	}
+	require.ErrorIs(t, err, syscall.ECONNREFUSED, "WAN TCP control: expected a reachable closed port at %v", target)
 	udp, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(peer))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, err = udp.Write([]byte("WAN counter control"))
 	_ = udp.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	baseline := direct()
-	if baseline.tcp <= before.tcp || baseline.udp <= before.udp {
-		t.Fatalf("direct packet counters did not see both positive controls: before %+v, after %+v", before, baseline)
-	}
+	require.Greater(t, baseline.tcp, before.tcp, "direct packet counters did not see TCP positive control: before %+v, after %+v", before, baseline)
+	require.Greater(t, baseline.udp, before.udp, "direct packet counters did not see UDP positive control: before %+v, after %+v", before, baseline)
 
 	dir := t.TempDir()
 	configPath, tokenPath := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "token")
@@ -171,15 +162,9 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 		cfg.GeoIP.Databases[i].Enabled = false
 	}
 	raw, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configPath, raw, 0o600))
+	require.NoError(t, os.WriteFile(tokenPath, []byte(token+"\n"), 0o600))
 	done := startPlatformDetourDaemon(t, dir, configPath, iptables, restore)
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{}}
 	t.Cleanup(client.CloseIdleConnections)
@@ -210,11 +195,11 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("daemon did not publish its initial config: %v", err)
+			require.FailNowf(t, "daemon did not publish its initial config", "%v", err)
 		}
 		select {
 		case <-done:
-			t.Fatal("daemon exited before initial Apply")
+			require.FailNow(t, "daemon exited before initial Apply")
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -229,48 +214,40 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 			"--max-time", timeout, "--data-binary", payload, "http://"+target.String()+"/echo").Output()
 	}
 	start := redirected()
-	if body, err := lanRequest("8"); err != nil || string(body) != payload {
+	body, err := lanRequest("8")
+	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			t.Logf("LAN curl: %s", exit.Stderr)
 		}
-		t.Fatalf("LAN AWG 3.1 via AWG 3.1 echo: got %q, err=%v", body, err)
 	}
-	if n := redirected(); n <= start {
-		t.Fatalf("successful request did not hit native LAN REDIRECT: %d -> %d", start, n)
-	}
-	if got := direct(); got != baseline {
-		t.Fatalf("successful tunneled request emitted direct WAN packets: before %+v, after %+v", baseline, got)
-	}
+	require.NoError(t, err, "LAN AWG 3.1 via AWG 3.1 echo: got %q", body)
+	require.Equal(t, payload, string(body), "LAN AWG 3.1 via AWG 3.1 echo")
+	require.Greater(t, redirected(), start, "successful request did not hit native LAN REDIRECT")
+	require.Equal(t, baseline, direct(), "successful tunneled request emitted direct WAN packets")
 	t.Log("LAN received the exact echoed payload through both AWG 3.1 peers and native REDIRECT")
 
 	cfg.Revision = snapshot.Revision
 	cfg.Connections[1].Disabled = true // Keep the child detour and the carrier's direct fallback.
 	draft, err := json.Marshal(&cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	applied, err := api(http.MethodPut, draft)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if applied.Revision == "" || applied.Revision == cfg.Revision || len(applied.Connections) != 2 ||
-		applied.Connections[0].Detour != outer.ID || applied.Connections[1].ID != outer.ID ||
-		!applied.Connections[1].Disabled || applied.Connections[1].Fallback != model.TargetDirect {
-		t.Fatal("Apply did not commit the disabled carrier with the original child detour and direct fallback")
-	}
+	require.NoError(t, err)
+	require.NotEmpty(t, applied.Revision, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.NotEqual(t, cfg.Revision, applied.Revision, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.Len(t, applied.Connections, 2, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.Equal(t, outer.ID, applied.Connections[0].Detour, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.Equal(t, outer.ID, applied.Connections[1].ID, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.True(t, applied.Connections[1].Disabled, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
+	require.Equal(t, model.TargetDirect, applied.Connections[1].Fallback, "Apply did not commit the disabled carrier with the original child detour and direct fallback")
 	start = redirected()
-	body, err := lanRequest("2")
+	body, err = lanRequest("2")
 	var exit *exec.ExitError
-	if len(body) != 0 || !errors.As(err, &exit) || !slices.Contains([]int{28, 52, 55, 56}, exit.ExitCode()) {
-		t.Fatalf("disabled carrier: expected no response and a curl transfer failure; body=%q, err=%v", body, err)
-	}
-	if n := redirected(); n <= start {
-		t.Fatalf("disabled-carrier probe did not hit native LAN REDIRECT: %d -> %d", start, n)
-	}
-	if got := direct(); got != baseline {
-		t.Fatalf("disabled carrier leaked direct TCP or nested peer UDP: before %+v, after %+v", baseline, got)
-	}
+	require.Empty(t, body, "disabled carrier: expected no response")
+	require.ErrorAs(t, err, &exit, "disabled carrier: expected a curl transfer failure")
+	require.Contains(t, []int{28, 52, 55, 56}, exit.ExitCode(), "disabled carrier: expected a curl transfer failure")
+	require.Greater(t, redirected(), start, "disabled-carrier probe did not hit native LAN REDIRECT")
+	require.Equal(t, baseline, direct(), "disabled carrier leaked direct TCP or nested peer UDP")
 	t.Log("disabled carrier still intercepted LAN TCP but sent neither direct application TCP nor direct inner-peer UDP")
 }
 
@@ -278,18 +255,14 @@ func startPlatformDetourDaemon(t *testing.T, dir, config, iptables, restore stri
 	t.Helper()
 	logPath := filepath.Join(dir, "daemon.log")
 	log, err := os.Create(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cmd := exec.Command("/work/keenproxy", "-config", config, "-rule-sets", filepath.Join(dir, "rules"), "-watch", "10m",
 		"-iptables", iptables, "-iptables-restore", restore)
 	cmd.Env = append(cmd.Environ(), "KEENPROXY_STARTUP_STATE_FILE=", "KEENPROXY_FW4_EVENTS=0")
 	cmd.Stdout, cmd.Stderr = log, log
 	err = cmd.Start()
 	_ = log.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	done := make(chan struct{})
 	var waitErr error
 	go func() {
@@ -299,28 +272,25 @@ func startPlatformDetourDaemon(t *testing.T, dir, config, iptables, restore stri
 	t.Cleanup(func() {
 		select {
 		case <-done:
-			t.Error("daemon exited before shutdown")
+			assert.Fail(t, "daemon exited before shutdown")
 		default:
 			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				t.Errorf("signaling daemon: %v", err)
+				assert.NoError(t, err, "signaling daemon")
 			}
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
-				t.Error("daemon did not shut down on SIGTERM")
+				assert.Fail(t, "daemon did not shut down on SIGTERM")
 				_ = cmd.Process.Kill()
 				<-done
 			}
 		}
-		if waitErr != nil {
-			t.Errorf("daemon exit: %v", waitErr)
-		}
+		assert.NoError(t, waitErr, "daemon exit")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if out, err := exec.CommandContext(ctx, iptables, "-w", "-t", "nat", "-S", "PREROUTING").CombinedOutput(); err != nil {
-			t.Errorf("reading native firewall after shutdown: %v\n%s", err, out)
-		} else if bytes.Contains(out, []byte("KEENPROXY_TCP")) {
-			t.Errorf("daemon left native TCP interception attached:\n%s", out)
+		out, err := exec.CommandContext(ctx, iptables, "-w", "-t", "nat", "-S", "PREROUTING").CombinedOutput()
+		if assert.NoError(t, err, "reading native firewall after shutdown:\n%s", out) {
+			assert.NotContains(t, string(out), "KEENPROXY_TCP", "daemon left native TCP interception attached")
 		}
 		if t.Failed() {
 			if raw, err := os.ReadFile(logPath); err == nil {

@@ -11,13 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -105,9 +106,8 @@ func TestUDPFallbackSocketBudget(t *testing.T) {
 					before = first.clientDownUntil
 					first.mu.Unlock()
 					now := time.Now()
-					if !before[0].After(now) || !before[1].After(now) {
-						t.Errorf("cold failures did not start cooldown on both routes: %v", before)
-					}
+					assert.True(t, before[0].After(now), "cold failures did not start cooldown on both routes: %v", before)
+					assert.True(t, before[1].After(now), "cold failures did not start cooldown on both routes: %v", before)
 				}
 				// Cooldown never suppresses a current encrypted attempt.
 				checkFallbackSocketRound(t, s.Addr(), "cooldown", 4*time.Second, events, wantIP, wantTraffic, minFirstUDP)
@@ -115,9 +115,7 @@ func TestUDPFallbackSocketBudget(t *testing.T) {
 					first.mu.Lock()
 					after := first.clientDownUntil
 					first.mu.Unlock()
-					if after != before {
-						t.Errorf("cooled retries changed the expiry: before=%v, after=%v", before, after)
-					}
+					assert.Equal(t, before, after, "cooled retries changed the expiry")
 				}
 				if directHealthy {
 					recoveredTunnel.Store(2)
@@ -155,15 +153,12 @@ func TestUDPFallbackSocketBudgetWarnsOnTerminalUDPTimeout(t *testing.T) {
 	elapsed := time.Since(start)
 	t.Logf("silent UDP: client=%s, warning=%s", elapsed.Round(time.Millisecond), strings.TrimSpace(logs.String()))
 	traffic.check(t, "tunnel", "direct", "attempt", "udp")
-	if resp.Rcode != dns.RcodeServerFailure {
-		t.Errorf("want SERVFAIL after UDP timeout, got %v", resp)
-	}
-	if elapsed < 4*time.Second || elapsed >= 4500*time.Millisecond {
-		t.Errorf("silent UDP returned after %s, want the 4s query budget", elapsed)
-	}
-	if got := logs.String(); !strings.Contains(got, "level=WARN") || !strings.Contains(got, "reason=timeout") {
-		t.Errorf("missing UDP timeout warning: %q", got)
-	}
+	assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL after UDP timeout, got %v", resp)
+	assert.GreaterOrEqual(t, elapsed, 4*time.Second, "silent UDP returned after %s, want the 4s query budget", elapsed)
+	assert.Less(t, elapsed, 4500*time.Millisecond, "silent UDP returned after %s, want the 4s query budget", elapsed)
+	got := logs.String()
+	assert.Contains(t, got, "level=WARN", "missing UDP timeout warning")
+	assert.Contains(t, got, "reason=timeout", "missing UDP timeout warning")
 }
 
 func fallbackLoopback(u model.Upstream) netip.AddrPort {
@@ -180,7 +175,7 @@ func startFallbackBudgetUpstream(t *testing.T, protocol string, handle func(*dns
 		raw, err := io.ReadAll(r.Body)
 		q := new(dns.Msg)
 		if err != nil || q.Unpack(raw) != nil || len(q.Question) != 1 {
-			t.Error("DoH resolver did not receive a DNS question")
+			assert.Fail(t, "DoH resolver did not receive a DNS question")
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
@@ -193,8 +188,7 @@ func startFallbackBudgetUpstream(t *testing.T, protocol string, handle func(*dns
 			return
 		}
 		wire, err := resp.Pack()
-		if err != nil {
-			t.Error(err)
+		if !assert.NoError(t, err) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
@@ -202,9 +196,7 @@ func startFallbackBudgetUpstream(t *testing.T, protocol string, handle func(*dns
 	}))
 	t.Cleanup(s.Close)
 	u, err := model.ParseUpstream("https://" + s.Listener.Addr().String() + "/dns-query")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return u, s.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 }
 
@@ -215,18 +207,12 @@ func checkFallbackSocketRound(t *testing.T, addr, name string, maxLatency time.D
 	t.Helper()
 	client := &dns.Client{Net: "udp"}
 	conn, err := client.Dial(addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer conn.Close()
 	q := fallbackQuestion(name)
 	start := time.Now()
-	if err := conn.SetDeadline(start.Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.WriteMsg(q); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.SetDeadline(start.Add(5*time.Second)))
+	require.NoError(t, conn.WriteMsg(q))
 	resp, err := conn.ReadMsg()
 	elapsed := time.Since(start)
 	var traffic []string
@@ -250,8 +236,8 @@ collect:
 			counts[e.stage]++
 			if e.stage == "udp" && firstUDP == "" {
 				arrival := e.at.Sub(start)
-				if minFirstUDP > 0 && arrival < minFirstUDP {
-					t.Errorf("%s: first UDP reached resolver at %s, want >= %s", name, arrival, minFirstUDP)
+				if minFirstUDP > 0 {
+					assert.GreaterOrEqual(t, arrival, minFirstUDP, "%s: first UDP reached resolver at %s, want >= %s", name, arrival, minFirstUDP)
 				}
 				firstUDP = arrival.Round(time.Millisecond).String()
 			}
@@ -264,21 +250,12 @@ collect:
 		firstUDP = "none"
 	}
 	t.Logf("%s: client=%s (%v); first UDP=%s; traffic=%v; counts=%v", name, elapsed.Round(time.Millisecond), err, firstUDP, traffic, counts)
-	if !slices.Equal(traffic, wantTraffic) {
-		t.Errorf("%s: traffic=%v, want %v", name, traffic, wantTraffic)
-	}
-	if noResolution {
-		t.Fatalf("%s: no upstream result within the observation window after client error: %v", name, err)
-	}
-	if err != nil {
-		t.Errorf("%s: query did not answer within the 5s client socket deadline: %v", name, err)
+	assert.Equal(t, wantTraffic, traffic, "%s: traffic", name)
+	require.False(t, noResolution, "%s: no upstream result within the observation window after client error: %v", name, err)
+	if !assert.NoError(t, err, "%s: query did not answer within the 5s client socket deadline", name) {
 		return
 	}
-	if elapsed >= maxLatency {
-		t.Errorf("%s: client answer took %s, want < %s", name, elapsed, maxLatency)
-	}
-	if resp.Id != q.Id {
-		t.Errorf("%s: response ID=%d, want %d", name, resp.Id, q.Id)
-	}
+	assert.Less(t, elapsed, maxLatency, "%s: client answer took %s, want < %s", name, elapsed, maxLatency)
+	assert.Equal(t, q.Id, resp.Id, "%s: response ID", name)
 	checkFallbackIP(t, resp, wantIP)
 }

@@ -6,6 +6,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionStatusNextCheck(t *testing.T) {
@@ -40,15 +42,11 @@ func TestSubscriptionStatusNextCheck(t *testing.T) {
 			d.mu.Lock()
 			got, ok := d.subscriptionInfoLocked()[id]
 			d.mu.Unlock()
-			if !ok {
-				t.Fatal("configured subscription is missing from status")
+			require.True(t, ok, "configured subscription is missing from status")
+			if tt.state == nil {
+				assert.True(t, got.LastCheck.IsZero(), "LastCheck = %s, want zero before the first check", got.LastCheck)
 			}
-			if tt.state == nil && !got.LastCheck.IsZero() {
-				t.Errorf("LastCheck = %s, want zero before the first check", got.LastCheck)
-			}
-			if next := got.NextCheck.Format(time.RFC3339); next != tt.wantNext {
-				t.Errorf("NextCheck = %s, want %s", next, tt.wantNext)
-			}
+			assert.Equal(t, tt.wantNext, got.NextCheck.Format(time.RFC3339), "NextCheck")
 		})
 	}
 }

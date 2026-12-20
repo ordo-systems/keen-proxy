@@ -3,18 +3,16 @@ package compile
 import (
 	"encoding/json"
 	"net/netip"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionMemberUsesRestrictedDetour(t *testing.T) {
 	cfg, err := model.Parse([]byte(subscriptionYAML("auto")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	member := model.Connection{
 		ID: "feed-member", Type: model.ConnSingBox, Subscription: "feed",
 		Outbound: obj{
@@ -30,38 +28,29 @@ func TestSubscriptionMemberUsesRestrictedDetour(t *testing.T) {
 	}
 	cfg.Connections = []model.Connection{member, standalone}
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var doc obj
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	o := outboundByTag(t, doc, member.ID)
 	tag, ok := o["detour"].(string)
-	if !ok || tag == "" || tag == "direct" || tag == standalone.ID {
-		t.Fatalf("expected compiler-owned detour, got %q", tag)
-	}
-	if o["server"] != "8.8.8.8" || o["tls"].(obj)["server_name"] != "sni.example" {
-		t.Fatalf("member server or TLS settings changed: %v", o)
-	}
+	require.True(t, ok, "expected compiler-owned detour, got %T", o["detour"])
+	require.NotEmpty(t, tag, "expected compiler-owned detour")
+	require.NotEqual(t, "direct", tag, "expected compiler-owned detour")
+	require.NotEqual(t, standalone.ID, tag, "expected compiler-owned detour")
+	require.Equal(t, "8.8.8.8", o["server"], "member server changed: %v", o)
+	require.Equal(t, "sni.example", o["tls"].(obj)["server_name"], "member TLS settings changed: %v", o)
 	egress := outboundByTag(t, doc, tag)
-	if egress["type"] != "subscription-egress" || egress["connect_timeout"] != "3s" || egress["detour"] != nil {
-		t.Fatalf("unexpected egress: %v", egress)
-	}
-	if local := outboundByTag(t, doc, standalone.ID); local["detour"] != nil || local["server"] != "192.168.77.5" {
-		t.Fatalf("standalone proxy unexpectedly changed: %v", local)
-	}
-	if slices.Contains(out.Plan.Bypass, netip.MustParsePrefix("8.8.8.8/32")) || out.ServerHosts[member.ID] != "8.8.8.8" {
-		t.Fatalf("subscription host affected firewall policy or was lost from inventory: %v", out.ServerHosts)
-	}
+	require.Equal(t, "subscription-egress", egress["type"], "unexpected egress: %v", egress)
+	require.Equal(t, "3s", egress["connect_timeout"], "unexpected egress: %v", egress)
+	require.Nil(t, egress["detour"], "unexpected egress: %v", egress)
+	local := outboundByTag(t, doc, standalone.ID)
+	require.Nil(t, local["detour"], "standalone proxy unexpectedly changed: %v", local)
+	require.Equal(t, "192.168.77.5", local["server"], "standalone proxy unexpectedly changed: %v", local)
+	require.NotContains(t, out.Plan.Bypass, netip.MustParsePrefix("8.8.8.8/32"), "subscription host affected firewall policy")
+	require.Equal(t, "8.8.8.8", out.ServerHosts[member.ID], "subscription host was lost from inventory: %v", out.ServerHosts)
 	raw, err := ConnectionValidationConfig(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := engine.Validate(t.Context(), raw); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, engine.Validate(t.Context(), raw))
 }
 
 func TestSubscriptionMemberRejectsUnrestrictedOutbound(t *testing.T) {
@@ -69,9 +58,8 @@ func TestSubscriptionMemberRejectsUnrestrictedOutbound(t *testing.T) {
 		ID: "feed-member", Type: model.ConnSingBox, Subscription: "feed",
 		Outbound: obj{"type": "direct"},
 	}}}
-	if _, err := ConnectionValidationConfig(cfg); err == nil {
-		t.Fatal("unrestricted subscription proxy accepted")
-	}
+	_, err := ConnectionValidationConfig(cfg)
+	require.Error(t, err, "unrestricted subscription proxy accepted")
 }
 
 func TestSubscriptionMemberRejectsPersistedPortRangesOverBudget(t *testing.T) {
@@ -79,7 +67,6 @@ func TestSubscriptionMemberRejectsPersistedPortRangesOverBudget(t *testing.T) {
 		ID: "feed-member", Type: model.ConnSingBox, Subscription: "feed",
 		Outbound: obj{"type": "hysteria2", "server": "a.example", "server_ports": []string{"20000:20256"}},
 	}}}
-	if _, err := ConnectionValidationConfig(cfg); err == nil {
-		t.Fatal("oversized hopping profile reached the engine")
-	}
+	_, err := ConnectionValidationConfig(cfg)
+	require.Error(t, err, "oversized hopping profile reached the engine")
 }

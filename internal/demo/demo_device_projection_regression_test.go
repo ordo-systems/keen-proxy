@@ -1,12 +1,13 @@
 package demo
 
 import (
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoDeviceProjectionRegression(t *testing.T) {
@@ -21,9 +22,7 @@ func TestDemoDeviceProjectionRegression(t *testing.T) {
 	unnamed := daemon.Device{MAC: "3c:22:fb:77:88:99", IP: "192.168.7.52", RoutingSource: "network"}
 	assertDevices := func(t *testing.T, got, want []daemon.Device) {
 		t.Helper()
-		if !slices.Equal(got, want) {
-			t.Fatalf("device snapshot:\n got %+v\nwant %+v", got, want)
-		}
+		require.Equal(t, want, got, "device snapshot")
 	}
 
 	for _, tt := range []struct {
@@ -103,7 +102,7 @@ func TestDemoDeviceSnapshotsDuringConfigReplacement(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("configuration writer did not finish")
+			assert.Fail(t, "configuration writer did not finish")
 		}
 	})
 	go func() {
@@ -126,8 +125,7 @@ func TestDemoDeviceSnapshotsDuringConfigReplacement(t *testing.T) {
 	manual.Client, manual.Mode, manual.RoutingSource = "Manual name", model.ModeOff, "manual"
 	for range 32 {
 		got := d.Devices()
-		if len(got) != 3 || (got[1] != profile && got[1] != manual) {
-			t.Fatalf("snapshot did not contain a complete NAS state: %+v", got)
-		}
+		require.Len(t, got, 3, "snapshot did not contain a complete NAS state: %+v", got)
+		require.True(t, got[1] == profile || got[1] == manual, "snapshot did not contain a complete NAS state: %+v", got)
 	}
 }

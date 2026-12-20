@@ -1,11 +1,12 @@
 package model
 
 import (
-	"bytes"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFakeIPNamesRegression(t *testing.T) {
@@ -32,13 +33,9 @@ func TestFakeIPNamesRegression(t *testing.T) {
 	}}
 
 	before, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []string{"alpha.example", "beta.example", "shared.example", "xn--bcher-kva.example", "zeta.example"}
-	if got := cfg.FakeIPNames(); !slices.Equal(got, want) {
-		t.Errorf("FakeIPNames = %q, want %q", got, want)
-	} else {
+	if got := cfg.FakeIPNames(); assert.Equal(t, want, got, "FakeIPNames") {
 		got[0] = "changed.example"
 	}
 
@@ -46,9 +43,7 @@ func TestFakeIPNamesRegression(t *testing.T) {
 	got := cfg.fakeIPNames(func(format string, args ...any) {
 		diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
 	})
-	if !slices.Equal(got, want) {
-		t.Errorf("FakeIP names with diagnostics = %q, want %q", got, want)
-	}
+	assert.Equal(t, want, got, "FakeIP names with diagnostics")
 	wantDiagnostics := []string{
 		`groups[0] "Manual" fake_ip: " *.wild.example # comment" must be a plain domain name (no wildcard or leading dot)`,
 		`groups[0] "Manual" fake_ip: ".suffix.example" must be a plain domain name (no wildcard or leading dot)`,
@@ -61,18 +56,10 @@ func TestFakeIPNamesRegression(t *testing.T) {
 		`groups[8] "Countries" fake_ip: only ordinary manual groups support FakeIP`,
 		`groups[9] "Categories" fake_ip: only ordinary manual groups support FakeIP`,
 	}
-	if !slices.Equal(diagnostics, wantDiagnostics) {
-		t.Errorf("FakeIP diagnostics = %q, want %q", diagnostics, wantDiagnostics)
-	}
+	assert.Equal(t, wantDiagnostics, diagnostics, "FakeIP diagnostics")
 
 	after, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(after, before) {
-		t.Error("collecting or changing the returned names modified the configuration")
-	}
-	if got := (&Config{}).FakeIPNames(); got != nil {
-		t.Errorf("empty configuration returned %q, want nil", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "collecting or changing the returned names modified the configuration")
+	assert.Nil(t, (&Config{}).FakeIPNames(), "empty configuration")
 }

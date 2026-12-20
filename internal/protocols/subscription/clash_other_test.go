@@ -1,8 +1,10 @@
 package subscription
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseClashOther(t *testing.T) {
@@ -170,29 +172,24 @@ func TestParseClashOther(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			profile := "proxies: [{name: node, server: edge.example, type: " + tc.kind + ", " + tc.yaml + "}]"
 			servers, err := Parse([]byte(profile))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			require.NotEmpty(t, servers)
 			out := servers[0].Outbound
 			for key, want := range tc.want {
 				if want == nil {
-					if _, present := out[key]; present {
-						t.Errorf("%s is present, want omitted", key)
-					}
+					assert.NotContains(t, out, key, "%s should be omitted", key)
 					continue
 				}
-				if got := out[key]; !reflect.DeepEqual(got, want) {
-					t.Errorf("%s = %#v, want %#v", key, got, want)
-				}
+				assert.Equal(t, want, out[key], "field %s", key)
 			}
-			if tc.kind == "hysteria2" && out["server_port"] != nil {
-				t.Error("an ignored Hysteria2 base port survived hopping conversion")
+			if tc.kind == "hysteria2" {
+				assert.Nil(t, out["server_port"], "an ignored Hysteria2 base port survived hopping conversion")
 			}
-			if out["auth"] != nil && out["auth_str"] != nil {
-				t.Error("Hysteria auth-str must not override its base64 credential")
+			if out["auth"] != nil {
+				assert.Nil(t, out["auth_str"], "Hysteria auth-str must not override its base64 credential")
 			}
-			if out["udp_over_stream"] == true && out["udp_relay_mode"] != nil {
-				t.Error("TUIC UDP over stream excludes the native relay setting")
+			if out["udp_over_stream"] == true {
+				assert.Nil(t, out["udp_relay_mode"], "TUIC UDP over stream excludes the native relay setting")
 			}
 		})
 	}
@@ -255,9 +252,8 @@ func TestRejectNonportableClashOther(t *testing.T) {
 	for name, proxy := range tests {
 		t.Run(name, func(t *testing.T) {
 			body := "proxies: [{name: nonportable, server: edge.example, " + proxy + "}]"
-			if servers, err := Parse([]byte(body)); err == nil {
-				t.Fatalf("imported %d nonportable profiles", len(servers))
-			}
+			servers, err := Parse([]byte(body))
+			require.Error(t, err, "imported %d nonportable profiles", len(servers))
 		})
 	}
 }

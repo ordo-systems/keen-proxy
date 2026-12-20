@@ -2,9 +2,10 @@ package topology
 
 import (
 	"net"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -45,16 +46,15 @@ func TestLANConfirmationCountsTableAndLinkDefaultsSeparately(t *testing.T) {
 				tt.other,
 			}
 			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got.Ingress.Interfaces) != 0 || !strings.Contains(got.Ingress.Reason("br-home"), "700") {
-				t.Fatalf("the bridge must retain its route veto before confirmation: %+v", got)
-			}
+			require.NoError(t, err)
+			require.Empty(t, got.Ingress.Interfaces, "the bridge must retain its route veto before confirmation: %+v", got)
+			require.Contains(t, got.Ingress.Reason("br-home"), "700", "the bridge must retain its route veto before confirmation: %+v", got)
 			candidates := got.LANConfirmationCandidates
-			if tt.confirmable && (len(candidates) != 1 || candidates["br-home"] == "") ||
-				!tt.confirmable && len(candidates) != 0 {
-				t.Fatalf("confirmable=%v, got candidates %v", tt.confirmable, candidates)
+			if tt.confirmable {
+				assert.Len(t, candidates, 1, "confirmable=%v, got candidates %v", tt.confirmable, candidates)
+				assert.NotEmpty(t, candidates["br-home"], "confirmable=%v, got candidates %v", tt.confirmable, candidates)
+			} else {
+				assert.Empty(t, candidates, "confirmable=%v, got candidates %v", tt.confirmable, candidates)
 			}
 		})
 	}

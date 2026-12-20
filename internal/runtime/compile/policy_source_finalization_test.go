@@ -2,13 +2,13 @@ package compile
 
 import (
 	"net/netip"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestPolicySourceFinalization(t *testing.T) {
@@ -25,14 +25,8 @@ func TestPolicySourceFinalization(t *testing.T) {
 				plan.OpenWrtScope = &netfilter.OpenWrtScopePlan{Ingress: wantPlan.OpenWrtScope.Ingress}
 			}
 			clients, _ := policies(in, &plan, nil)
-			if !reflect.DeepEqual(plan, wantPlan) {
-				t.Errorf("pass %d: firewall sources and exclusions:\ngot  %v, %v, %v, %v, %+v\nwant %v, %v, %v, %v, %+v", i+1,
-					plan.Sources, plan.SourcesIngress, plan.Excluded, plan.ExcludedIngress, plan.OpenWrtScope,
-					wantPlan.Sources, wantPlan.SourcesIngress, wantPlan.Excluded, wantPlan.ExcludedIngress, wantPlan.OpenWrtScope)
-			}
-			if !reflect.DeepEqual(clients, wantClients) {
-				t.Errorf("pass %d: engine clients = %+v, want %+v", i+1, clients, wantClients)
-			}
+			assert.Equal(t, wantPlan, plan, "pass %d: firewall sources and exclusions", i+1)
+			assert.Equal(t, wantClients, clients, "pass %d: engine clients", i+1)
 			clear(plan.Sources)
 			clear(plan.SourcesIngress)
 			clear(plan.Excluded)

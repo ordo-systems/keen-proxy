@@ -1,15 +1,14 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPresetPreviewAppendAndReplace(t *testing.T) {
@@ -25,16 +24,14 @@ func TestPresetPreviewAppendAndReplace(t *testing.T) {
 	const token = "preview-test-token"
 	h := (&Server{D: d, Token: token}).Handler()
 	liveBefore, err := json.Marshal(d.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	request := func(t *testing.T, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		w := doAt(t, h, "panel.localhost", http.MethodPost, "/api/presets/preview", body, token, "127.0.0.1:5000")
 		liveAfter, err := json.Marshal(d.cfg)
-		if err != nil || !bytes.Equal(liveAfter, liveBefore) || d.applyCalls != 0 {
-			t.Fatalf("preview changed live state: %s (%d Apply calls, marshal error %v)", liveAfter, d.applyCalls, err)
-		}
+		require.NoError(t, err, "preview changed live state")
+		require.Equal(t, liveBefore, liveAfter, "preview changed live state: %s", liveAfter)
+		require.Zero(t, d.applyCalls, "preview changed live state: %d Apply calls", d.applyCalls)
 		return w
 	}
 
@@ -62,10 +59,9 @@ func TestPresetPreviewAppendAndReplace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := request(t, tc.body)
 			var body map[string]string
-			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil ||
-				w.Code != http.StatusBadRequest || !reflect.DeepEqual(body, map[string]string{"error": tc.message}) {
-				t.Fatalf("response = %d %s; want 400 with error %q", w.Code, w.Body, tc.message)
-			}
+			require.Equal(t, http.StatusBadRequest, w.Code, "response body %s", w.Body)
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), "response body %s", w.Body)
+			require.Equal(t, map[string]string{"error": tc.message}, body, "response body %s", w.Body)
 		})
 	}
 
@@ -99,15 +95,12 @@ func TestPresetPreviewAppendAndReplace(t *testing.T) {
 				Config model.Config `json:"config"`
 				Diff   catalog.Diff `json:"diff"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
-				t.Fatalf("preview response = %d %s (decode error %v)", w.Code, w.Body, err)
-			}
-			if got.Config.SchemaVersion != 1 || got.Config.API.Listen != "127.0.0.1:18087" {
-				t.Fatalf("preview lost draft settings or defaults: schema=%d api.listen=%q", got.Config.SchemaVersion, got.Config.API.Listen)
-			}
-			if !reflect.DeepEqual(got.Config.Groups, tc.groups) || !reflect.DeepEqual(got.Diff, tc.diff) {
-				t.Fatalf("group order, draft merge, or entry diff mismatch: %s", w.Body)
-			}
+			require.Equal(t, http.StatusOK, w.Code, "preview response: %s", w.Body)
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "preview response: %s", w.Body)
+			require.Equal(t, 1, got.Config.SchemaVersion, "preview lost draft settings or defaults")
+			require.Equal(t, "127.0.0.1:18087", got.Config.API.Listen, "preview lost draft settings or defaults")
+			require.Equal(t, tc.groups, got.Config.Groups, "group order or draft merge mismatch: %s", w.Body)
+			require.Equal(t, tc.diff, got.Diff, "entry diff mismatch: %s", w.Body)
 		})
 	}
 }

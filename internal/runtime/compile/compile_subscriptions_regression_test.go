@@ -2,10 +2,11 @@ package compile
 
 import (
 	"encoding/json"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -51,13 +52,9 @@ func TestCompileSubscriptionsRegression(t *testing.T) {
 		})
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	out, err := Compile(Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	type selector struct {
 		Tag       string   `json:"tag"`
@@ -76,9 +73,7 @@ func TestCompileSubscriptionsRegression(t *testing.T) {
 			Rules []routeRule `json:"rules"`
 		} `json:"route"`
 	}
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	var selectors []selector
 	for _, ob := range doc.Outbounds {
 		if strings.HasPrefix(ob.Tag, "subscription-") {
@@ -100,56 +95,43 @@ func TestCompileSubscriptionsRegression(t *testing.T) {
 		{"unavailable", "manual", "u-off", "block", []string{"block"}, nil},
 		{"no-backups", "manual", "n-primary", "n-primary", []string{"n-other", "n-primary"}, nil},
 	}
-	if len(out.Subscriptions) != len(want) || len(selectors) != len(want) {
-		t.Fatalf("got %d subscription chains and %d engine selectors, want %d each", len(out.Subscriptions), len(selectors), len(want))
-	}
+	require.Len(t, out.Subscriptions, len(want))
+	require.Len(t, selectors, len(want))
 	for i, w := range want {
 		t.Run(w.id, func(t *testing.T) {
 			tag := "subscription-" + w.id
 			chain := out.Subscriptions[i]
 			expected := SubscriptionChain{ID: w.id, Tag: tag, Mode: w.mode, Selected: w.selected, Members: w.members, ManualOrder: w.order}
-			if !reflect.DeepEqual(chain, expected) {
-				t.Errorf("chain = %+v, want %+v", chain, expected)
-			}
-			if got := chain.DefaultMember(); got != w.runtimeDefault {
-				t.Errorf("runtime default = %q, want %q", got, w.runtimeDefault)
-			}
+			assert.Equal(t, expected, chain)
+			assert.Equal(t, w.runtimeDefault, chain.DefaultMember())
 			ob := selectors[i]
-			if ob.Tag != tag || ob.Type != "selector" || !slices.Equal(ob.Members, w.members) || ob.Default != w.members[0] || ob.Interrupt == nil || *ob.Interrupt {
-				t.Errorf("engine selector = %+v, want %s over %v, default %s, preserving existing sessions", ob, tag, w.members, w.members[0])
+			assert.Equal(t, tag, ob.Tag)
+			assert.Equal(t, "selector", ob.Type)
+			assert.Equal(t, w.members, ob.Members)
+			assert.Equal(t, w.members[0], ob.Default)
+			if assert.NotNil(t, ob.Interrupt, "engine selector must preserve existing sessions") {
+				assert.False(t, *ob.Interrupt, "engine selector must preserve existing sessions")
 			}
 		})
 	}
-	if !slices.ContainsFunc(doc.Route.Rules, func(r routeRule) bool {
-		return slices.Equal(r.Source, []string{"192.0.2.0/24"}) && r.Outbound == "subscription-ordered"
-	}) {
-		t.Error("full network route must target the subscription selector")
-	}
+	assert.Contains(t, doc.Route.Rules, routeRule{Source: []string{"192.0.2.0/24"}, Outbound: "subscription-ordered"}, "full network route must target the subscription selector")
 
 	t.Run("ownership", func(t *testing.T) {
 		ordered, paused, empty := &out.Subscriptions[0], &out.Subscriptions[3], &out.Subscriptions[4]
-		if len(ordered.ManualOrder) < 2 || len(ordered.Members) == 0 || len(paused.Members) == 0 {
-			t.Fatal("missing members or manual order for ownership check")
-		}
+		require.GreaterOrEqual(t, len(ordered.ManualOrder), 2, "missing members or manual order for ownership check")
+		require.NotEmpty(t, ordered.Members, "missing members or manual order for ownership check")
+		require.NotEmpty(t, paused.Members, "missing members or manual order for ownership check")
 		ordered.Members[0] = "changed"
-		if !slices.Equal(ordered.ManualOrder, []string{"o-primary", "o-a", "o-z"}) {
-			t.Errorf("changing engine members changed manual order: %v", ordered.ManualOrder)
-		}
+		assert.Equal(t, []string{"o-primary", "o-a", "o-z"}, ordered.ManualOrder, "changing engine members changed manual order")
 		ordered.ManualOrder[1] = "changed"
-		if !slices.Equal(cfg.Subscriptions[0].ManualBackups, []string{"o-a", "o-off", "o-z"}) {
-			t.Errorf("changing manual order changed input backups: %v", cfg.Subscriptions[0].ManualBackups)
-		}
+		assert.Equal(t, []string{"o-a", "o-off", "o-z"}, cfg.Subscriptions[0].ManualBackups, "changing manual order changed input backups")
 		paused.Members[0] = "changed"
-		if !slices.Equal(empty.Members, []string{"block"}) {
-			t.Errorf("changing the paused chain changed the empty chain: %v", empty.Members)
-		}
+		assert.Equal(t, []string{"block"}, empty.Members, "changing the paused chain changed the empty chain")
 		again, err := Compile(Input{Config: cfg})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(again.Subscriptions) == 0 || !slices.Equal(again.Subscriptions[0].Members, []string{"o-z", "o-primary", "o-a"}) ||
-			!slices.Equal(again.Subscriptions[0].ManualOrder, []string{"o-primary", "o-a", "o-z"}) {
-			t.Errorf("changing the first results affected recompilation: %+v", again.Subscriptions)
+		require.NoError(t, err)
+		if assert.NotEmpty(t, again.Subscriptions) {
+			assert.Equal(t, []string{"o-z", "o-primary", "o-a"}, again.Subscriptions[0].Members, "changing the first results affected recompilation")
+			assert.Equal(t, []string{"o-primary", "o-a", "o-z"}, again.Subscriptions[0].ManualOrder, "changing the first results affected recompilation")
 		}
 	})
 }

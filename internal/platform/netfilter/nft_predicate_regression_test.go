@@ -2,11 +2,12 @@ package netfilter
 
 import (
 	"encoding/json"
-	"errors"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTPredicateJSONRegression(t *testing.T) {
@@ -54,19 +55,15 @@ func TestNFTPredicateJSONRegression(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var want nftExpr
-			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(tc.want), &want))
 			got, count, err := nftPredicateJSON(strings.Fields(tc.clause))
-			if count != tc.count || !reflect.DeepEqual(got, want) {
-				t.Errorf("predicate %q = (%#v, %d); want (%#v, %d)", tc.clause, got, count, want, tc.count)
-			}
+			assert.Equal(t, tc.count, count, "predicate %q", tc.clause)
+			assert.Equal(t, want, got, "predicate %q", tc.clause)
 			if tc.err == "" {
-				if err != nil {
-					t.Errorf("predicate %q returned unexpected error: %v", tc.clause, err)
-				}
-			} else if err == nil || err.Error() != tc.err || !errors.Is(err, strconv.ErrSyntax) {
-				t.Errorf("predicate %q error = %v; want %q wrapping strconv.ErrSyntax", tc.clause, err, tc.err)
+				assert.NoError(t, err, "predicate %q", tc.clause)
+			} else {
+				assert.EqualError(t, err, tc.err, "predicate %q", tc.clause)
+				assert.ErrorIs(t, err, strconv.ErrSyntax, "predicate %q", tc.clause)
 			}
 		})
 	}

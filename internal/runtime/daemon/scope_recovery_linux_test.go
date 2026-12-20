@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"strings"
 	"syscall"
 	"testing"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScopeColdStartupListenerConflicts(t *testing.T) {
@@ -23,7 +23,7 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOPROTOOPT) {
 			t.Skipf("requires Linux transparent/mark socket support: %v", err)
 		}
-		t.Fatalf("test socket preflight: %v", err)
+		require.NoError(t, err, "test socket preflight")
 	}
 	const (
 		ordinaryTCP = iota
@@ -54,9 +54,7 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 					continue
 				}
 				ln, err := net.Listen("tcp4", "0.0.0.0:0")
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				sockets[i] = ln
 				ports[i] = uint16(ln.Addr().(*net.TCPAddr).Port)
 				t.Cleanup(func() { _ = ln.Close() })
@@ -87,9 +85,7 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 			testutil.CloseTCPRange(ordinary[:31])
 			for i, ln := range sockets {
 				if i != tc.occupied {
-					if err := ln.Close(); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, ln.Close())
 				}
 			}
 			var activationErr error
@@ -103,59 +99,62 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 				if errors.Is(err, errPolicyRouteAcquisition) && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)) {
 					t.Skipf("active scope requires permission to install its TPROXY policy route: %v", err)
 				}
-				if err != nil || blocked != nil || managementReady || d.dnsScoped == nil ||
-					d.scopeBoundIfIndex != iface.Index || !d.planOn {
-					t.Fatalf("scope did not start: blocked=%t ready=%t err=%v", blocked != nil, managementReady, err)
-				}
+				require.NoError(t, err, "scope did not start")
+				require.Nil(t, blocked)
+				require.False(t, managementReady)
+				require.NotNil(t, d.dnsScoped)
+				require.Equal(t, iface.Index, d.scopeBoundIfIndex)
+				require.True(t, d.planOn)
 				core, ordinaryDNS, detaches := d.eng.Generation(), d.dns, runner.detaches
 				topology := d.topology
 				topology.ScopeIfIndex = 0
 				topology.ScopeUnavailable = "scoped DNS listen address is not assigned to ingress"
 				_, ok := d.reconcileTopologyLocked(t.Context(), topology,
 					func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
-						t.Fatal("attempted to rebind scoped TCP while DNS was unavailable")
+						require.FailNow(t, "attempted to rebind scoped TCP while DNS was unavailable")
 						return nil
 					}, func() error {
-						t.Fatal("attempted to bind unavailable scoped DNS")
+						require.FailNow(t, "attempted to bind unavailable scoped DNS")
 						return nil
 					})
-				if !ok || !d.planOn || !d.plan.ScopeGuardOnly || d.dnsScoped != nil ||
-					d.scopeBoundIfIndex != iface.Index || d.eng.Generation() != core ||
-					d.dns != ordinaryDNS || runner.detaches != detaches {
-					t.Fatal("guarding the scope disrupted an active TCP inlet or ordinary interception")
-				}
-				if !strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " tproxy to ") ||
-					strings.Contains(runner.nft, " dnat to ") {
-					t.Fatalf("scope continued to intercept traffic after losing its DNS address:\n%s", runner.nft)
-				}
+				require.True(t, ok, "guarding the scope disrupted an active TCP inlet or ordinary interception")
+				require.True(t, d.planOn)
+				require.True(t, d.plan.ScopeGuardOnly)
+				require.Nil(t, d.dnsScoped)
+				require.Equal(t, iface.Index, d.scopeBoundIfIndex)
+				require.True(t, d.eng.Generation() == core)
+				require.Same(t, ordinaryDNS, d.dns)
+				require.Equal(t, detaches, runner.detaches)
+				require.Contains(t, runner.nft, " drop", "scope did not drop traffic after losing its DNS address")
+				require.NotContains(t, runner.nft, " tproxy to ")
+				require.NotContains(t, runner.nft, " dnat to ")
 				return
 			}
-			if !errors.Is(activationErr, syscall.EADDRINUSE) {
-				t.Fatalf("activation did not encounter the occupied port: %v (startup: %v)", activationErr, err)
-			}
+			require.ErrorIs(t, activationErr, syscall.EADDRINUSE, "activation did not encounter the occupied port (startup: %v)", err)
 			if !tc.wantBlocked {
-				if !errors.Is(err, syscall.EADDRINUSE) || blocked != nil || managementReady {
-					t.Fatalf("unrelated listener failure was masked: blocked=%t ready=%t err=%v", blocked != nil, managementReady, err)
-				}
+				require.ErrorIs(t, err, syscall.EADDRINUSE, "unrelated listener failure was masked")
+				require.Nil(t, blocked)
+				require.False(t, managementReady)
 				return
 			}
 			status := d.Status(t.Context())
-			if err != nil || blocked == nil || !managementReady || status.Firewall || status.DNS != "" ||
-				status.OpenWrtScope != openWrtScopeUnavailable || runner.applyCalls != 0 {
-				t.Fatalf("scoped bind conflict did not allow management recovery: blocked=%t ready=%t err=%v status=%+v",
-					blocked != nil, managementReady, err, status)
-			}
+			require.NoError(t, err, "scoped bind conflict did not allow management recovery")
+			require.NotNil(t, blocked)
+			require.True(t, managementReady)
+			require.False(t, status.Firewall)
+			require.Empty(t, status.DNS)
+			require.Equal(t, openWrtScopeUnavailable, status.OpenWrtScope)
+			require.Zero(t, runner.applyCalls)
 			// Recover from the saved configuration through the normal Apply path
 			// without changing routes or releasing the conflicting listener.
 			draft := d.Config()
 			draft.OpenWrtScope = nil
 			draft.Intercept.Mode = model.InterceptRedirect
-			if err := d.Apply(t.Context(), draft); err != nil {
-				t.Fatalf("recover routing without the scope: %v", err)
-			}
-			if status := d.Status(t.Context()); !status.Firewall || status.DNS == "" || d.TProxyReadiness(t.Context()).StartupBlocked {
-				t.Fatalf("management recovery did not restore ordinary routing: %+v", status)
-			}
+			require.NoError(t, d.Apply(t.Context(), draft), "recover routing without the scope")
+			status = d.Status(t.Context())
+			require.True(t, status.Firewall, "management recovery did not restore ordinary routing")
+			require.NotEmpty(t, status.DNS)
+			require.False(t, d.TProxyReadiness(t.Context()).StartupBlocked)
 		})
 	}
 }
@@ -163,17 +162,13 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 func scopeSocketTestInterface(t *testing.T) (net.Interface, netip.Addr) {
 	t.Helper()
 	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, err := iface.Addrs()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, addr := range addrs {
 			p, err := netip.ParsePrefix(addr.String())
 			if err == nil && p.Addr().Is4() && p.Addr().IsGlobalUnicast() {

@@ -2,8 +2,9 @@ package model
 
 import (
 	"fmt"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestTypedDetourReferencePrefersFirstDiagnostic(t *testing.T) {
@@ -38,9 +39,7 @@ func TestTypedDetourReferencePrefersFirstDiagnostic(t *testing.T) {
 			validateDetourReference(where, &source, tt.carrier, tt.router, func(format string, args ...any) {
 				got = append(got, fmt.Sprintf(format, args...))
 			})
-			if !slices.Equal(got, want) {
-				t.Errorf("detour diagnostics = %q; want %q", got, want)
-			}
+			assert.Equal(t, want, got, "detour diagnostics")
 		})
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func subscriptionYAML(mode string) string {
@@ -44,17 +46,11 @@ networks:
 func compileSubscription(t *testing.T, mode string) (Output, map[string]any) {
 	t.Helper()
 	cfg, err := model.Parse([]byte(subscriptionYAML(mode)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var doc map[string]any
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	return out, doc
 }
 
@@ -66,7 +62,7 @@ func outboundByTag(t *testing.T, doc map[string]any, tag string) map[string]any 
 			return ob
 		}
 	}
-	t.Fatalf("outbound %q not found", tag)
+	require.Failf(t, "outbound not found", "outbound %q not found", tag)
 	return nil
 }
 
@@ -84,20 +80,14 @@ func TestPresetSubscriptionMember(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := strings.Replace(subscriptionYAML("manual"), "target: feed, entries", "target: feed, preset: {id: youtube, version: v1}, subscription_member: "+tc.member+", entries", 1)
 			cfg, err := model.Parse([]byte(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if tc.change != nil {
 				tc.change(cfg)
 			}
 			out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var doc map[string]any
-			if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 			outboundByTag(t, doc, tc.want)
 			clientHits, networkHits := 0, 0
 			full := false
@@ -110,14 +100,10 @@ func TestPresetSubscriptionMember(t *testing.T) {
 				if !strings.Contains(string(rawRule), `"group-0"`) && !strings.Contains(string(rawRule), `"dns-`) {
 					continue
 				}
-				if r["outbound"] != tc.want {
-					t.Fatalf("want route via %s: %v", tc.want, r)
-				}
+				require.Equal(t, tc.want, r["outbound"], "want route via %s: %v", tc.want, r)
 				source := r
 				if r["type"] == "logical" {
-					if r["mode"] != "and" {
-						t.Fatalf("source must be required: %v", r)
-					}
+					require.Equal(t, "and", r["mode"], "source must be required: %v", r)
 					source = r["rules"].([]any)[0].(map[string]any)
 				}
 				switch {
@@ -126,12 +112,12 @@ func TestPresetSubscriptionMember(t *testing.T) {
 				case reflect.DeepEqual(source["source_ip_cidr"], []any{"192.168.7.0/24"}):
 					networkHits++
 				default:
-					t.Fatalf("missing split source: %v", r)
+					require.Failf(t, "missing split source", "missing split source: %v", r)
 				}
 			}
-			if clientHits != 2 || networkHits != 2 || !full {
-				t.Fatalf("expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
-			}
+			require.Equal(t, 2, clientHits, "expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
+			require.Equal(t, 2, networkHits, "expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
+			require.True(t, full, "expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
 		})
 	}
 }
@@ -139,25 +125,14 @@ func TestPresetSubscriptionMember(t *testing.T) {
 func TestSubscriptionSelectorAuto(t *testing.T) {
 	out, doc := compileSubscription(t, "auto")
 	sel := outboundByTag(t, doc, "subscription-feed")
-	if sel["type"] != "selector" {
-		t.Fatalf("type: %v", sel["type"])
-	}
-	if sel["interrupt_exist_connections"] != false {
-		t.Error("subscription switches must keep existing connections")
-	}
+	require.Equal(t, "selector", sel["type"], "type")
+	assert.Equal(t, false, sel["interrupt_exist_connections"], "subscription switches must keep existing connections")
 	members := sel["outbounds"].([]any)
-	if len(members) != 2 || members[0] != "feed-aaa" || members[1] != "feed-bbb" {
-		t.Errorf("members: %v", members)
-	}
-	if sel["default"] != "feed-aaa" {
-		t.Errorf("auto default: %v", sel["default"])
-	}
-	if len(out.Subscriptions) != 1 || out.Subscriptions[0].ID != "feed" {
-		t.Fatalf("output chains: %+v", out.Subscriptions)
-	}
-	if !strings.Contains(string(out.SingBox), `"outbound": "subscription-feed"`) {
-		t.Error("group does not route through the subscription selector")
-	}
+	assert.Equal(t, []any{"feed-aaa", "feed-bbb"}, members, "members")
+	assert.Equal(t, "feed-aaa", sel["default"], "auto default")
+	require.Len(t, out.Subscriptions, 1, "output chains: %+v", out.Subscriptions)
+	require.Equal(t, "feed", out.Subscriptions[0].ID, "output chains: %+v", out.Subscriptions)
+	assert.Contains(t, string(out.SingBox), `"outbound": "subscription-feed"`, "group does not route through the subscription selector")
 }
 
 func TestSubscriptionSelectorManual(t *testing.T) {
@@ -165,77 +140,52 @@ func TestSubscriptionSelectorManual(t *testing.T) {
 	sel := outboundByTag(t, doc, "subscription-feed")
 	// The compiled default stays selection-independent so manual switches
 	// never restart the engine; the daemon applies Selected at runtime.
-	if sel["default"] != "feed-aaa" {
-		t.Errorf("compiled default: %v", sel["default"])
-	}
-	if len(out.Subscriptions) != 1 || out.Subscriptions[0].Selected != "feed-bbb" || out.Subscriptions[0].Mode != "manual" {
-		t.Fatalf("chain selection: %+v", out.Subscriptions)
-	}
-	if out.Subscriptions[0].DefaultMember() != "feed-bbb" {
-		t.Error("runtime default must honor the manual selection")
-	}
+	assert.Equal(t, "feed-aaa", sel["default"], "compiled default")
+	require.Len(t, out.Subscriptions, 1, "chain selection: %+v", out.Subscriptions)
+	require.Equal(t, "feed-bbb", out.Subscriptions[0].Selected, "chain selection: %+v", out.Subscriptions)
+	require.Equal(t, "manual", out.Subscriptions[0].Mode, "chain selection: %+v", out.Subscriptions)
+	assert.Equal(t, "feed-bbb", out.Subscriptions[0].DefaultMember(), "runtime default must honor the manual selection")
 }
 
 func TestSubscriptionDisabledBlocks(t *testing.T) {
 	cfg, err := model.Parse([]byte(subscriptionYAML("auto")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.Subscriptions[0].Disabled = true
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var doc map[string]any
-	json.Unmarshal(out.SingBox, &doc)
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	sel := outboundByTag(t, doc, "subscription-feed")
 	members := sel["outbounds"].([]any)
-	if len(members) != 1 || members[0] != model.TargetBlock {
-		t.Errorf("disabled subscription must block, got %v", members)
-	}
+	assert.Equal(t, []any{model.TargetBlock}, members, "disabled subscription must block")
 	outboundByTag(t, doc, model.TargetBlock)
 }
 
 func TestSubscriptionEmptyBlocks(t *testing.T) {
 	cfg, err := model.Parse([]byte(subscriptionYAML("auto")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.Connections = nil
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var doc map[string]any
-	json.Unmarshal(out.SingBox, &doc)
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	sel := outboundByTag(t, doc, "subscription-feed")
 	members := sel["outbounds"].([]any)
-	if len(members) != 1 || members[0] != model.TargetBlock {
-		t.Errorf("empty subscription must block, got %v", members)
-	}
+	assert.Equal(t, []any{model.TargetBlock}, members, "empty subscription must block")
 }
 
 func TestSubscriptionFullClientClass(t *testing.T) {
 	cfg, err := model.Parse([]byte(subscriptionYAML("auto")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.Clients = []model.Client{{Name: "Phone", MAC: "02:00:00:00:00:10", IP: "192.168.7.104", Mode: model.ModeFull, Target: "feed"}}
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := out.RuleSets[FullClientRuleSetFilename("feed")]; !ok {
-		t.Fatal("missing clients-full-feed class")
-	}
-	if !strings.Contains(string(out.SingBox), `"clients-full-feed"`) {
-		t.Error("class not referenced in routing")
-	}
+	require.NoError(t, err)
+	require.Contains(t, out.RuleSets, FullClientRuleSetFilename("feed"), "missing clients-full-feed class")
+	assert.Contains(t, string(out.SingBox), `"clients-full-feed"`, "class not referenced in routing")
 }
 
 func TestSubscriptionServerHosts(t *testing.T) {
 	out, _ := compileSubscription(t, "auto")
-	if out.ServerHosts["feed-aaa"] != "a.example" || out.ServerHosts["feed-bbb"] != "b.example" {
-		t.Errorf("server hosts: %v", out.ServerHosts)
-	}
+	assert.Equal(t, "a.example", out.ServerHosts["feed-aaa"], "server hosts: %v", out.ServerHosts)
+	assert.Equal(t, "b.example", out.ServerHosts["feed-bbb"], "server hosts: %v", out.ServerHosts)
 }

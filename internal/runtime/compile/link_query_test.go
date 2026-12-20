@@ -3,12 +3,12 @@ package compile
 import (
 	"bytes"
 	"encoding/base64"
-	"errors"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/links"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A saved link with a malformed query must never become a partial outbound,
@@ -33,26 +33,20 @@ func TestMalformedLinkQueryIsNotActivated(t *testing.T) {
 			cfg.Connections = append(cfg.Connections, *carrier)
 		}
 		cfg.Connections = append(cfg.Connections, source)
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+		require.NoError(t, cfg.Validate(), "%s", name)
 		_, err := connectionGraph(cfg, false)
 		var linkQuery *LinkQueryError
-		if !errors.As(err, &linkQuery) || linkQuery.Connection != "saved" || !errors.Is(err, links.ErrMalformedQuery) {
-			t.Fatalf("%s: expected LinkQueryError for the saved connection, got %v", name, err)
-		}
-		if strings.Contains(err.Error(), "a;b") {
-			t.Errorf("%s: error exposes the rejected query pair: %v", name, err)
-		}
+		require.ErrorAs(t, err, &linkQuery, "%s: expected LinkQueryError for the saved connection", name)
+		require.Equal(t, "saved", linkQuery.Connection, "%s: expected LinkQueryError for the saved connection", name)
+		require.ErrorIs(t, err, links.ErrMalformedQuery, "%s: expected LinkQueryError for the saved connection", name)
+		assert.NotContains(t, err.Error(), "a;b", "%s: error exposes the rejected query pair", name)
 
 		cfg.Connections[len(cfg.Connections)-1].Disabled = true
 		out, err := connectionGraph(cfg, false)
-		if err != nil {
-			t.Fatalf("%s: a disabled connection must not be compiled: %v", name, err)
-		}
+		require.NoError(t, err, "%s: a disabled connection must not be compiled", name)
 		for _, o := range out.outbounds {
-			if o["tag"] == "saved" && o["type"] != "block" {
-				t.Fatalf("%s: disabled connection produced a %v outbound", name, o["type"])
+			if o["tag"] == "saved" {
+				require.Equal(t, "block", o["type"], "%s: disabled connection produced a %v outbound", name, o["type"])
 			}
 		}
 	}

@@ -2,13 +2,12 @@ package resourceexchange
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/sagernet/sing-box/common/srs"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -28,37 +27,23 @@ func TestGeoSiteCatalogAndSelection(t *testing.T) {
 		data = append(data, geoBytes(1, entry)...)
 	}
 	catalog, err := ReadGeoSite(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tags := catalog.Tags()
-	if err != nil || len(tags) != 2 || tags[0] != "github" || tags[1] != "openai" {
-		t.Fatalf("catalog: %v, %v", tags, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"github", "openai"}, catalog.Tags())
 	raw, err := catalog.Compile([]string{"openai"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ValidateNativeSRS(raw); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = ValidateNativeSRS(raw)
+	require.NoError(t, err)
 	read, err := srs.Read(bytes.NewReader(raw), true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rule := read.Options.Rules[0].DefaultOptions
-	if len(rule.Domain) != 1 || rule.Domain[0] != "exact.example" ||
-		len(rule.DomainSuffix) != 1 || rule.DomainSuffix[0] != "example.com" ||
-		len(rule.DomainKeyword) != 1 || rule.DomainKeyword[0] != "keyword" ||
-		len(rule.DomainRegex) != 1 || rule.DomainRegex[0] != "^regex$" {
-		t.Fatalf("unexpected matchers: %+v", rule)
-	}
-	if _, err := catalog.Compile([]string{"absent"}); err == nil {
-		t.Fatal("missing tag should fail compilation")
-	}
-	if _, err := ReadGeoSite(bytes.NewReader(data[:len(data)-1]), int64(len(data)-1)); err == nil {
-		t.Fatal("truncated catalog passed")
-	}
+	require.Equal(t, []string{"exact.example"}, []string(rule.Domain))
+	require.Equal(t, []string{"example.com"}, []string(rule.DomainSuffix))
+	require.Equal(t, []string{"keyword"}, []string(rule.DomainKeyword))
+	require.Equal(t, []string{"^regex$"}, []string(rule.DomainRegex))
+	_, err = catalog.Compile([]string{"absent"})
+	require.Error(t, err, "missing tag should fail compilation")
+	_, err = ReadGeoSite(bytes.NewReader(data[:len(data)-1]), int64(len(data)-1))
+	require.Error(t, err, "truncated catalog passed")
 }
 
 func TestGeoSiteCatalogSkipsUnsupportedAndAmbiguousTags(t *testing.T) {
@@ -69,19 +54,14 @@ func TestGeoSiteCatalogSkipsUnsupportedAndAmbiguousTags(t *testing.T) {
 		data = append(data, geoBytes(1, entry)...)
 	}
 	catalog, err := ReadGeoSite(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tags := catalog.Tags(); !slices.Equal(tags, []string{"openai"}) {
-		t.Fatalf("available tags: %v", tags)
-	}
-	if _, err := catalog.Compile([]string{"openai"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"openai"}, catalog.Tags())
+	_, err = catalog.Compile([]string{"openai"})
+	require.NoError(t, err)
 	var unavailable *GeoSiteTagUnavailableError
-	if _, err := catalog.Compile([]string{"github"}); !errors.As(err, &unavailable) || !strings.Contains(unavailable.Error(), "github") {
-		t.Fatalf("ambiguous tag must be unavailable: %v", err)
-	}
+	_, err = catalog.Compile([]string{"github"})
+	require.ErrorAs(t, err, &unavailable, "ambiguous tag must be unavailable")
+	require.Contains(t, unavailable.Error(), "github")
 }
 
 func TestGeoSiteUnsupportedCategoryIsUnavailable(t *testing.T) {
@@ -90,14 +70,11 @@ func TestGeoSiteUnsupportedCategoryIsUnavailable(t *testing.T) {
 	entry := append(geoBytes(1, []byte("routes")), geoBytes(2, domain)...)
 	data := geoBytes(1, entry)
 	catalog, err := ReadGeoSite(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var unavailable *GeoSiteTagUnavailableError
-	if _, err := catalog.Compile([]string{"routes"}); !errors.As(err, &unavailable) ||
-		!strings.Contains(unavailable.Error(), "unsupported GeoSite domain match type") {
-		t.Fatalf("unsupported match type should make the category unavailable: %v", err)
-	}
+	_, err = catalog.Compile([]string{"routes"})
+	require.ErrorAs(t, err, &unavailable, "unsupported match type should make the category unavailable")
+	require.Contains(t, unavailable.Error(), "unsupported GeoSite domain match type")
 }
 
 func TestGeoSiteMatcherKeyBudget(t *testing.T) {
@@ -117,19 +94,13 @@ func TestGeoSiteMatcherKeyBudget(t *testing.T) {
 	compile := func(entry []byte) ([]byte, error) {
 		data := geoBytes(1, entry)
 		catalog, err := ReadGeoSite(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return catalog.Compile([]string{"routes"})
 	}
 	raw, err := compile(entry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ValidateNativeSRS(raw); err != nil {
-		t.Fatalf("matcher at the limit is not a valid native SRS: %v", err)
-	}
-	if _, err := compile(append(entry, record(3, "a")...)); err == nil || !strings.Contains(err.Error(), "matcher key size limit") {
-		t.Fatalf("matcher over the limit = %v", err)
-	}
+	require.NoError(t, err)
+	_, err = ValidateNativeSRS(raw)
+	require.NoError(t, err, "matcher at the limit is not a valid native SRS")
+	_, err = compile(append(entry, record(3, "a")...))
+	require.ErrorContains(t, err, "matcher key size limit")
 }

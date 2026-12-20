@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"regexp"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestScopeChainsExactRules(t *testing.T) {
@@ -90,12 +91,8 @@ func TestScopeChainsExactRules(t *testing.T) {
 func assertScopeChains(t *testing.T, p Plan, guardOnly bool, want []scopeChain) {
 	t.Helper()
 	got, err := scopeChains(p, guardOnly)
-	if err != nil {
-		t.Fatalf("want ordered chains without error, got %v", err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("want ordered chains:\n%+v\ngot:\n%+v", want, got)
-	}
+	require.NoError(t, err, "want ordered chains without error")
+	require.Equal(t, want, got, "want ordered chains")
 }
 
 func TestScopeChainsExactErrors(t *testing.T) {
@@ -175,22 +172,20 @@ func TestScopeChainsExactErrors(t *testing.T) {
 			badPrefix, netip.PrefixFrom(netip.MustParseAddr("192.0.2.4"), -1),
 		}
 		got, err := scopeChains(p, false)
+		require.Nil(t, got)
+		require.Error(t, err)
 		cause := errors.Unwrap(err)
-		if got != nil || cause == nil || err.Error() != "openwrt_scope: invalid excluded sources: "+cause.Error() {
-			t.Fatalf("want wrapped excluded IPv4 builder error and no chains, got chains=%v error=%v", got, err)
-		}
+		require.NotNil(t, cause)
+		require.EqualError(t, err, "openwrt_scope: invalid excluded sources: "+cause.Error())
 		// The builder appends runtime file locations to each underlying error.
 		reasons := regexp.MustCompile(` @ [^;]+`).ReplaceAllString(cause.Error(), "")
-		if want := "AddPrefix(192.0.2.9/-1); AddPrefix(192.0.2.4/-1)"; reasons != want {
-			t.Fatalf("want ordered builder diagnostics %q, got %q", want, reasons)
-		}
+		require.Equal(t, "AddPrefix(192.0.2.9/-1); AddPrefix(192.0.2.4/-1)", reasons, "want ordered builder diagnostics")
 	})
 }
 
 func assertScopeChainError(t *testing.T, p Plan, guardOnly bool, want string) {
 	t.Helper()
 	got, err := scopeChains(p, guardOnly)
-	if got != nil || err == nil || err.Error() != want {
-		t.Fatalf("want exact error %q and no chains, got chains=%v error=%v", want, got, err)
-	}
+	require.Nil(t, got)
+	require.EqualError(t, err, want)
 }

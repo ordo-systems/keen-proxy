@@ -7,13 +7,13 @@ import (
 	"io/fs"
 	"log/slog"
 	"runtime/debug"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
@@ -38,27 +38,16 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 			polls, releases := 0, 0
 			d.readNDMS = func(got context.Context) (ndmsSnapshot, string) {
 				polls++
-				if got != ctx {
-					t.Error("initial poll did not receive the caller's context")
-				}
+				assert.True(t, got == ctx, "initial poll did not receive the caller's context")
 				return ndmsSnapshot{policies: []NDMSPolicy{{ID: "rejected"}}}, ""
 			}
 			d.routeRelease = func() error { releases++; return nil }
-			if err := d.Run(ctx); err == nil || err.Error() != duplicateReason {
-				t.Errorf("Run = %v, want %q", err, duplicateReason)
-			}
-			if polls != 1 || releases != 0 {
-				t.Errorf("polls = %d, cleanup calls = %d, want 1 and 0", polls, releases)
-			}
-			if got := d.NDMSPolicy().Policies; !slices.Equal(got, []NDMSPolicy{{ID: "retained"}}) {
-				t.Errorf("rejected Run published its observation: %+v", got)
-			}
-			if audits := daemonRunAuditActions(d); len(audits) != 0 {
-				t.Errorf("rejected Run wrote lifecycle audit entries: %v", audits)
-			}
-			if !strings.Contains(logs.String(), duplicateReason) {
-				t.Errorf("rejected Run did not log its diagnostic: %s", logs)
-			}
+			assert.EqualError(t, d.Run(ctx), duplicateReason)
+			assert.Equal(t, 1, polls, "polls")
+			assert.Equal(t, 0, releases, "cleanup calls")
+			assert.Equal(t, []NDMSPolicy{{ID: "retained"}}, d.NDMSPolicy().Policies, "rejected Run published its observation")
+			assert.Empty(t, daemonRunAuditActions(d), "rejected Run wrote lifecycle audit entries")
+			assert.Contains(t, logs.String(), duplicateReason, "rejected Run did not log its diagnostic")
 		})
 	}
 
@@ -79,14 +68,9 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 			d.log = slog.New(slog.NewJSONHandler(daemonRunLogWriter(func(line []byte) (int, error) {
 				if bytes.Contains(line, []byte(startupReason)) {
 					reported++
-					if !d.mu.TryLock() {
-						t.Error("startup error was reported while the daemon lock was held")
-					} else {
+					if assert.True(t, d.mu.TryLock(), "startup error was reported while the daemon lock was held") {
 						d.mu.Unlock()
-						err := d.RefreshSubscription(ctx, "absent")
-						if err == nil || err.Error() != "daemon is not running" {
-							t.Errorf("subscription admission during failure report = %v, want daemon closed", err)
-						}
+						assert.EqualError(t, d.RefreshSubscription(ctx, "absent"), "daemon is not running", "subscription admission during failure report")
 					}
 				}
 				return logs.Write(line)
@@ -97,27 +81,21 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 			releases := 0
 			d.routeRelease = func() error {
 				releases++
-				if cause := context.Cause(updateCtx); cause != context.Canceled {
-					t.Errorf("synthetic update at route cleanup has cause %v, want canceled", cause)
-				}
-				if got := daemonRunAuditActions(d); !slices.Equal(got, [][3]string{startFailed}) {
-					t.Errorf("audit before route cleanup completes = %v, want only startup failure", got)
-				}
+				assert.Same(t, context.Canceled, context.Cause(updateCtx), "synthetic update at route cleanup")
+				assert.Equal(t, [][3]string{startFailed}, daemonRunAuditActions(d), "audit before route cleanup completes")
 				return tc.cleanupErr
 			}
 			err := d.Run(ctx)
-			if !errors.Is(err, fs.ErrInvalid) || errors.Is(err, cleanupErr) != (tc.cleanupErr != nil) {
-				t.Errorf("Run = %v, want invalid startup and cleanup error %v", err, tc.cleanupErr)
+			assert.ErrorIs(t, err, fs.ErrInvalid, "Run startup error")
+			if tc.cleanupErr != nil {
+				assert.ErrorIs(t, err, cleanupErr, "Run cleanup error")
+			} else {
+				assert.NotErrorIs(t, err, cleanupErr, "Run unexpected cleanup error")
 			}
-			if reported != 1 || releases != 1 {
-				t.Errorf("startup reports = %d, cleanup calls = %d, want one each", reported, releases)
-			}
-			if got := daemonRunAuditActions(d); !slices.Equal(got, tc.audits) {
-				t.Errorf("lifecycle audit = %v, want %v", got, tc.audits)
-			}
-			if strings.Contains(logs.String(), cleanupErr.Error()) {
-				t.Errorf("logs disclosed raw cleanup error: %s", logs)
-			}
+			assert.Equal(t, 1, reported, "startup reports")
+			assert.Equal(t, 1, releases, "cleanup calls")
+			assert.Equal(t, tc.audits, daemonRunAuditActions(d), "lifecycle audit")
+			assert.NotContains(t, logs.String(), cleanupErr.Error(), "logs disclosed raw cleanup error")
 		})
 	}
 
@@ -140,7 +118,7 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 			select {
 			case <-polled:
 			case <-wait.C:
-				t.Error("both initial polls did not start before either was released")
+				assert.Fail(t, "both initial polls did not start before either was released")
 				break polling
 			}
 		}
@@ -157,18 +135,15 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 				case err != nil && err.Error() == duplicateReason:
 					duplicate++
 				default:
-					t.Errorf("Run = %v, want startup rejection or duplicate admission", err)
+					assert.Failf(t, "unexpected Run error", "Run = %v, want startup rejection or duplicate admission", err)
 				}
 			case <-joined.C:
-				t.Fatal("Run did not return after releasing both polls")
+				require.FailNow(t, "Run did not return after releasing both polls")
 			}
 		}
-		if invalid != 1 || duplicate != 1 {
-			t.Errorf("startup failures = %d, duplicate rejections = %d, want one each", invalid, duplicate)
-		}
-		if got := daemonRunAuditActions(d); !slices.Equal(got, [][3]string{startFailed}) {
-			t.Errorf("lifecycle audit = %v, want only one startup failure", got)
-		}
+		assert.Equal(t, 1, invalid, "startup failures")
+		assert.Equal(t, 1, duplicate, "duplicate rejections")
+		assert.Equal(t, [][3]string{startFailed}, daemonRunAuditActions(d), "lifecycle audit")
 	})
 }
 

@@ -3,9 +3,11 @@ package netfilter
 import (
 	"encoding/json"
 	"errors"
-	"reflect"
 	"strconv"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTRuleJSON(t *testing.T) {
@@ -92,13 +94,10 @@ func TestNFTRuleJSON(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var want []nftExpr
-			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(tc.want), &want))
 			got, err := nftRuleJSON(tc.rule)
-			if err != nil || !reflect.DeepEqual(got, want) {
-				t.Fatalf("nftRuleJSON(%q) = (%v, %v); want (%v, nil)", tc.rule, got, err, want)
-			}
+			require.NoError(t, err, "nftRuleJSON(%q)", tc.rule)
+			require.Equal(t, want, got, "nftRuleJSON(%q)", tc.rule)
 		})
 	}
 }
@@ -131,11 +130,11 @@ func TestNFTRuleJSONErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := nftRuleJSON(tc.rule)
-			if got != nil || err == nil || err.Error() != tc.message || errors.Unwrap(err) == nil {
-				t.Fatalf("nftRuleJSON(%q) = (%v, %v); want nil and wrapped %q", tc.rule, got, err, tc.message)
-			}
-			if tc.cause != nil && !errors.Is(err, tc.cause) {
-				t.Errorf("error %v does not wrap %v", err, tc.cause)
+			require.Nil(t, got, "nftRuleJSON(%q)", tc.rule)
+			require.EqualError(t, err, tc.message, "nftRuleJSON(%q)", tc.rule)
+			require.NotNil(t, errors.Unwrap(err), "nftRuleJSON(%q) error must wrap a cause", tc.rule)
+			if tc.cause != nil {
+				assert.ErrorIs(t, err, tc.cause)
 			}
 		})
 	}

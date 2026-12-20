@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -16,6 +15,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRouterInterfaceInventory(t *testing.T) {
@@ -92,9 +93,8 @@ Interface, name = Wireguard3
 			want := append([]routerInterface(nil), wantPlain...)
 			want[0].Label = tc.label
 			want[0].Kind, want[0].Role = tc.kind, tc.role
-			if got := interfaceInventory(links, interfaceTopology{}, ndmInterfaces([]byte(tc.raw)), model.LAN{}, tc.addrs); !reflect.DeepEqual(want, got) {
-				t.Fatalf("inventory = %+v, want %+v", got, want)
-			}
+			got := interfaceInventory(links, interfaceTopology{}, ndmInterfaces([]byte(tc.raw)), model.LAN{}, tc.addrs)
+			require.Equal(t, want, got, "inventory")
 		})
 	}
 }
@@ -153,9 +153,10 @@ Interface, name = Bridge12
 				}
 				return []net.Addr{&net.IPNet{IP: net.ParseIP(tc.ip), Mask: net.CIDRMask(24, 32)}}, nil
 			})
-			if len(rows) != 1 || rows[0].Name != tc.name || rows[0].Kind != tc.kind || rows[0].Role != tc.want {
-				t.Fatalf("inventory = %+v, want %q (%q), role %q", rows, tc.name, tc.kind, tc.want)
-			}
+			require.Len(t, rows, 1, "inventory = %+v", rows)
+			require.Equal(t, tc.name, rows[0].Name, "inventory = %+v", rows)
+			require.Equal(t, tc.kind, rows[0].Kind, "inventory = %+v", rows)
+			require.Equal(t, tc.want, rows[0].Role, "inventory = %+v", rows)
 		})
 	}
 }
@@ -173,11 +174,14 @@ func TestRouterInterfaceStaleTopologyAndWANBridge(t *testing.T) {
 	config := model.LAN{WAN: "wan"}
 	raw := interfaceInventory(links, ifaceTopo, nil, config, nil)
 	got := describeInterfaces(raw, links, ifaceTopo, config, wanroles.View{}, topology.IngressSelection{}, false, func(string) bool { return false })
-	if len(got) != 3 || got[0].Name != "br-wan" || got[0].Role != "wan" ||
-		got[1].Name != "nwg0" || got[1].Kind != "" || got[1].Role != "" ||
-		got[2].Name != "wan" || got[2].Role != "wan" {
-		t.Fatalf("expected WAN port and master without stale tunnel attribution: %+v", got)
-	}
+	require.Len(t, got, 3, "expected WAN port and master without stale tunnel attribution: %+v", got)
+	require.Equal(t, "br-wan", got[0].Name, "got = %+v", got)
+	require.Equal(t, "wan", got[0].Role, "got = %+v", got)
+	require.Equal(t, "nwg0", got[1].Name, "got = %+v", got)
+	require.Empty(t, got[1].Kind, "got = %+v", got)
+	require.Empty(t, got[1].Role, "got = %+v", got)
+	require.Equal(t, "wan", got[2].Name, "got = %+v", got)
+	require.Equal(t, "wan", got[2].Role, "got = %+v", got)
 }
 
 func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
@@ -199,12 +203,15 @@ func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
 	got := describeInterfaces(raw, links, ifaceTopo, model.LAN{}, wanroles.View{}, topology.IngressSelection{}, false, func(string) bool { return false })
 	// protectedLinks treats a bridge with a default-route member as an uplink,
 	// so the inventory must not offer it as a discovered LAN.
-	if len(got) != 4 || got[0].Name != "br-home" || got[0].Role != "lan" ||
-		got[1].Name != "br-isp" || got[1].Role != "wan" ||
-		got[2].Name != "eth-home" || got[2].Role != "" ||
-		got[3].Name != "eth-isp" || got[3].Role != "wan" {
-		t.Fatalf("expected WAN role for the default-route port and its master only: %+v", got)
-	}
+	require.Len(t, got, 4, "expected WAN role for the default-route port and its master only: %+v", got)
+	require.Equal(t, "br-home", got[0].Name, "got = %+v", got)
+	require.Equal(t, "lan", got[0].Role, "got = %+v", got)
+	require.Equal(t, "br-isp", got[1].Name, "got = %+v", got)
+	require.Equal(t, "wan", got[1].Role, "got = %+v", got)
+	require.Equal(t, "eth-home", got[2].Name, "got = %+v", got)
+	require.Empty(t, got[2].Role, "got = %+v", got)
+	require.Equal(t, "eth-isp", got[3].Name, "got = %+v", got)
+	require.Equal(t, "wan", got[3].Role, "got = %+v", got)
 }
 
 func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
@@ -237,15 +244,13 @@ func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
 	raw := interfaceInventory(links, ifaceTopo, nil, config, nil)
 	verify := func(name string) bool { return name != "fw-sibling" } // The daemon does not verify enslaved WireGuard.
 	got := describeInterfaces(raw, links, ifaceTopo, config, roles, topology.IngressSelection{}, false, verify)
-	if len(got) != len(links) {
-		t.Fatalf("a present alternative WAN name must not create a missing row: %+v", got)
-	}
+	require.Len(t, got, len(links), "a present alternative WAN name must not create a missing row: %+v", got)
 	for _, row := range got {
 		protected := strings.HasPrefix(row.Name, "manual-") || strings.HasPrefix(row.Name, "fw-") || row.Name == "wg-independent"
-		if row.Ingress != "unselected" || (row.Role == "wan") != protected || row.DNSVPN != (row.Name == "wg-independent") ||
-			(row.DiscoveryWarning != "") != protected {
-			t.Errorf("unexpected discovery or DNS status: %+v", row)
-		}
+		assert.Equal(t, "unselected", row.Ingress, "unexpected discovery or DNS status: %+v", row)
+		assert.Equal(t, protected, row.Role == "wan", "unexpected discovery or DNS status: %+v", row)
+		assert.Equal(t, row.Name == "wg-independent", row.DNSVPN, "unexpected discovery or DNS status: %+v", row)
+		assert.Equal(t, protected, row.DiscoveryWarning != "", "unexpected discovery or DNS status: %+v", row)
 	}
 }
 
@@ -267,9 +272,7 @@ func TestRouterInterfaceTunnelOnlyBridge(t *testing.T) {
 	want := []routerInterface{{Name: "mixed-bridge", Kind: "bridge", Role: "lan"},
 		{Name: "port1", Kind: "tap"}, {Name: "port2", Kind: "tuntap"}, {Name: "port3", Kind: "tap"},
 		{Name: "tunnel-bridge", Kind: "bridge"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("inventory = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "inventory")
 }
 
 func TestRouterInterfaceConflictedNDMHints(t *testing.T) {
@@ -311,9 +314,7 @@ Interface, name = Wireguard0
 			}
 			got := interfaceInventory([]net.Interface{{Index: 1, Name: "br0"}}, topology, ndmInterfaces([]byte(ndm)), model.LAN{}, nil)
 			want := []routerInterface{{Name: "br0", Kind: "bridge", Label: tc.want, IPv4Subnets: []string{"192.0.2.0/24"}}}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("inventory = %+v, want %+v", got, want)
-			}
+			require.Equal(t, want, got, "inventory")
 		})
 	}
 }
@@ -333,9 +334,10 @@ func TestRouterInterfaceNDMSystemNamePreventsAddressMisattribution(t *testing.T)
 		routesKnown: true,
 	}
 	got := interfaceInventory(links, topology, ndmInterfaces(raw), model.LAN{}, nil)
-	if len(got) != 1 || got[0].Name != "br0" || got[0].Label != "" || got[0].Role != "lan" {
-		t.Fatalf("the NDM record identifies eth-isp, not br0: %+v", got)
-	}
+	require.Len(t, got, 1, "the NDM record identifies eth-isp, not br0: %+v", got)
+	require.Equal(t, "br0", got[0].Name, "the NDM record identifies eth-isp, not br0: %+v", got)
+	require.Empty(t, got[0].Label, "the NDM record identifies eth-isp, not br0: %+v", got)
+	require.Equal(t, "lan", got[0].Role, "the NDM record identifies eth-isp, not br0: %+v", got)
 }
 
 func TestRouterInterfaceIngressUsesInstalledSnapshot(t *testing.T) {
@@ -367,28 +369,20 @@ func TestRouterInterfaceIngressUsesInstalledSnapshot(t *testing.T) {
 			want["br0"], want["firmware-wan"] = "active", "skipped"
 		}
 		for _, row := range rows {
-			if row.Ingress != want[row.Name] || row.IngressReason == "" {
-				t.Errorf("known=%v: unexpected ingress %+v", known, row)
-			}
+			assert.Equal(t, want[row.Name], row.Ingress, "known=%v: unexpected ingress %+v", known, row)
+			assert.NotEmpty(t, row.IngressReason, "known=%v: unexpected ingress %+v", known, row)
 			delete(want, row.Name)
-			if row.DNSVPN != (row.Name == "wg0") {
-				t.Errorf("unexpected DNS VPN availability: %+v", row)
-			}
-			if row.Missing != strings.HasPrefix(row.Name, "missing-") {
-				t.Errorf("unexpected presence: %+v", row)
-			}
+			assert.Equal(t, row.Name == "wg0", row.DNSVPN, "unexpected DNS VPN availability: %+v", row)
+			assert.Equal(t, strings.HasPrefix(row.Name, "missing-"), row.Missing, "unexpected presence: %+v", row)
 			if row.Name == "firmware-wan" {
-				if row.Role != "wan" || row.Label != "Provider connection" ||
-					row.DiscoveryWarning != "firmware identifies a provider uplink" ||
-					strings.Contains(row.IngressReason, row.DiscoveryWarning) ||
-					strings.Contains(row.IngressReason, "carries the default route") != known {
-					t.Errorf("installed skip and discovery warning must be distinct: %+v", row)
-				}
+				assert.Equal(t, "wan", row.Role, "installed skip and discovery warning must be distinct: %+v", row)
+				assert.Equal(t, "Provider connection", row.Label, "installed skip and discovery warning must be distinct: %+v", row)
+				assert.Equal(t, "firmware identifies a provider uplink", row.DiscoveryWarning, "installed skip and discovery warning must be distinct: %+v", row)
+				assert.NotContains(t, row.IngressReason, row.DiscoveryWarning, "installed skip and discovery warning must be distinct: %+v", row)
+				assert.Equal(t, known, strings.Contains(row.IngressReason, "carries the default route"), "installed skip and discovery warning must be distinct: %+v", row)
 			}
 		}
-		if len(want) != 0 {
-			t.Errorf("known=%v: omitted configured names: %v", known, want)
-		}
+		assert.Empty(t, want, "known=%v: omitted configured names", known)
 	}
 }
 
@@ -420,22 +414,19 @@ func TestRouterInterfaceLegacyIngressException(t *testing.T) {
 			}
 			got := describeInterfaces(append([]routerInterface(nil), rows...), nil, interfaceTopology{}, config, roles, selection, tc.known, nil)
 			raw, err := json.Marshal(got)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var wire []map[string]any
-			if err := json.Unmarshal(raw, &wire); err != nil || len(wire) != len(rows)+1 {
-				t.Fatalf("unexpected inventory: %s (%v)", raw, err)
-			}
+			require.NoError(t, json.Unmarshal(raw, &wire), "unexpected inventory: %s", raw)
+			require.Len(t, wire, len(rows)+1, "unexpected inventory: %s", raw)
 			for _, row := range wire {
 				value, flagged := row["legacy_ingress_exception"]
 				_, candidate := row["lan_confirmation_candidate"]
 				if row["name"] == tc.marked {
-					if value != true || row["ingress"] != "active" || candidate {
-						t.Errorf("expected active legacy exception without a candidate: %v", row)
-					}
-				} else if flagged {
-					t.Errorf("unexpected legacy exception flag: %v", row)
+					assert.Equal(t, true, value, "expected active legacy exception without a candidate: %v", row)
+					assert.Equal(t, "active", row["ingress"], "expected active legacy exception without a candidate: %v", row)
+					assert.False(t, candidate, "expected active legacy exception without a candidate: %v", row)
+				} else {
+					assert.False(t, flagged, "unexpected legacy exception flag: %v", row)
 				}
 			}
 		})
@@ -462,9 +453,7 @@ func TestRouterInterfacePrefixes(t *testing.T) {
 	want := []routerInterface{{Name: "wg-not-evidence", Up: true, IPv4Subnets: []string{
 		"10.2.0.0/24", "10.20.0.0/24", "100.64.0.0/10", "198.51.100.0/24", "198.51.100.7/32",
 	}}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("inventory = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "inventory")
 }
 
 // Exercise the production handler against the actual kernel inventory, including
@@ -473,26 +462,28 @@ func TestRouterInterfacesProduction(t *testing.T) {
 	s, _ := newServer()
 	w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
 	var got []routerInterface
-	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || got == nil {
-		t.Fatalf("unexpected kernel inventory: %d %s (%v)", w.Code, w.Body, err)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "unexpected kernel inventory: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "unexpected kernel inventory: %s", w.Body)
+	require.NotNil(t, got, "unexpected kernel inventory: %s", w.Body)
 	ndmReady := ndms.PlatformReady()
 	expected := os.Getenv("KEENPROXY_TEST_ROUTER_INTERFACE")
 	seen := make(map[string]routerInterface, len(got))
 	for _, link := range got {
-		if _, duplicate := seen[link.Name]; link.Name == "" || link.Name == "lo" || link.Name == "lo0" || duplicate {
-			t.Fatalf("unselectable or duplicate kernel interface exposed: %+v", link)
-		}
+		_, duplicate := seen[link.Name]
+		require.NotEmpty(t, link.Name, "unselectable kernel interface exposed: %+v", link)
+		require.NotEqual(t, "lo", link.Name, "unselectable kernel interface exposed: %+v", link)
+		require.NotEqual(t, "lo0", link.Name, "unselectable kernel interface exposed: %+v", link)
+		require.False(t, duplicate, "duplicate kernel interface exposed: %+v", link)
 		seen[link.Name] = link
-		if !ndmReady && link.Label != "" {
-			t.Fatalf("unexpected firmware description without NDM: %+v", link)
+		if !ndmReady {
+			require.Empty(t, link.Label, "unexpected firmware description without NDM: %+v", link)
 		}
 	}
 	if expected != "" {
 		got, found := seen[expected]
-		if !found || !got.Up || got.Label != "" {
-			t.Fatalf("expected an enabled, unlabeled kernel interface %q, got %+v", expected, got)
-		}
+		require.True(t, found, "expected an enabled, unlabeled kernel interface %q", expected)
+		require.True(t, got.Up, "expected an enabled, unlabeled kernel interface %q, got %+v", expected, got)
+		require.Empty(t, got.Label, "expected an enabled, unlabeled kernel interface %q, got %+v", expected, got)
 	}
 }
 
@@ -524,21 +515,20 @@ func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
 		}
 		w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
 		var rows []routerInterface
-		if err := json.Unmarshal(w.Body.Bytes(), &rows); w.Code != http.StatusOK || err != nil {
-			t.Fatalf("unexpected inventory: %d %s (%v)", w.Code, w.Body, err)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "unexpected inventory: %s", w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rows), "unexpected inventory: %s", w.Body)
 		var got routerInterface
 		for _, row := range rows {
 			if row.Name == missingName {
 				got = row
 			}
-			if row.Name == staleName && row.Missing {
-				t.Errorf("inventory used Config() instead of the atomic snapshot: %+v", row)
+			if row.Name == staleName {
+				assert.False(t, row.Missing, "inventory used Config() instead of the atomic snapshot: %+v", row)
 			}
 		}
-		if !got.Missing || got.Ingress != tc.want || !strings.Contains(strings.ToLower(got.IngressReason), "missing") {
-			t.Errorf("known=%v: wanted missing %q row, got %+v", tc.known, tc.want, got)
-		}
+		assert.True(t, got.Missing, "known=%v: wanted missing %q row, got %+v", tc.known, tc.want, got)
+		assert.Equal(t, tc.want, got.Ingress, "known=%v: wanted missing %q row, got %+v", tc.known, tc.want, got)
+		assert.Contains(t, strings.ToLower(got.IngressReason), "missing", "known=%v: wanted missing %q row, got %+v", tc.known, tc.want, got)
 	}
 }
 
@@ -570,41 +560,35 @@ func TestRouterInterfaceLANConfirmationCandidates(t *testing.T) {
 	for _, readErr := range []error{nil, errors.New(lowLevelError)} {
 		got := append([]routerInterface(nil), rows...)
 		addLANConfirmationCandidates(got, configured, "br-scope", func(lan model.LAN) (topology.Topology, error) {
-			if lan.Interface != "br0" || !reflect.DeepEqual(lan.AdditionalInterfaces, configured.AdditionalInterfaces) {
-				t.Fatalf("unexpected topology request: %+v", lan)
-			}
+			require.Equal(t, "br0", lan.Interface, "unexpected topology request: %+v", lan)
+			require.Equal(t, configured.AdditionalInterfaces, lan.AdditionalInterfaces, "unexpected topology request: %+v", lan)
 			return topology.Topology{LANConfirmationCandidates: candidates}, readErr
 		})
 		raw, err := json.Marshal(got)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(raw), lowLevelError) {
-			t.Errorf("inventory leaked low-level topology error: %s", raw)
-		}
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), lowLevelError, "inventory leaked low-level topology error")
 		var wire []map[string]any
-		if err := json.Unmarshal(raw, &wire); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(raw, &wire))
 		for _, row := range wire {
 			token, present := row["lan_confirmation_candidate"]
 			unavailable, flagged := row["lan_confirmation_unavailable"]
 			switch row["name"] {
 			case "br-scope", "br-gone", "br-other":
-				if flagged {
-					t.Errorf("unavailable flag on non-candidate row: %v", row)
-				}
+				assert.False(t, flagged, "unavailable flag on non-candidate row: %v", row)
 			default:
-				if readErr != nil && unavailable != true || readErr == nil && flagged {
-					t.Errorf("unexpected availability flag (read error %v): %v", readErr, row)
+				if readErr != nil {
+					assert.Equal(t, true, unavailable, "unexpected availability flag (read error %v): %v", readErr, row)
+				} else {
+					assert.False(t, flagged, "unexpected availability flag (read error %v): %v", readErr, row)
 				}
 			}
 			if row["name"] == "br0" && readErr == nil {
-				if token != fingerprint || row["ingress"] != "skipped" || row["role"] != "wan" || row["discovery_warning"] != warning {
-					t.Errorf("eligible row did not retain its warning and state: %v", row)
-				}
-			} else if present {
-				t.Errorf("unexpected candidate (read error %v): %v", readErr, row)
+				assert.Equal(t, fingerprint, token, "eligible row did not retain its warning and state: %v", row)
+				assert.Equal(t, "skipped", row["ingress"], "eligible row did not retain its warning and state: %v", row)
+				assert.Equal(t, "wan", row["role"], "eligible row did not retain its warning and state: %v", row)
+				assert.Equal(t, warning, row["discovery_warning"], "eligible row did not retain its warning and state: %v", row)
+			} else {
+				assert.False(t, present, "unexpected candidate (read error %v): %v", readErr, row)
 			}
 		}
 	}
@@ -632,12 +616,12 @@ func TestLANConfirmationConfigRoundTrip(t *testing.T) {
 				ConfirmedLANs map[string]string `json:"confirmed_lans"`
 			} `json:"lan"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
-			t.Fatalf("%s /api/config: %d %s (%v)", step.method, w.Code, w.Body, err)
-		}
-		if got.LAN.StrictIngress != step.strict || got.LAN.ConfirmedLANs["br0"] != step.confirmation ||
-			step.confirmation == "" && len(got.LAN.ConfirmedLANs) != 0 {
-			t.Errorf("%s /api/config: inconsistent LAN confirmation state: %+v", step.method, got.LAN)
+		require.Equal(t, http.StatusOK, w.Code, "%s /api/config: %s", step.method, w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "%s /api/config: %s", step.method, w.Body)
+		assert.Equal(t, step.strict, got.LAN.StrictIngress, "%s /api/config: inconsistent LAN confirmation state: %+v", step.method, got.LAN)
+		assert.Equal(t, step.confirmation, got.LAN.ConfirmedLANs["br0"], "%s /api/config: inconsistent LAN confirmation state: %+v", step.method, got.LAN)
+		if step.confirmation == "" {
+			assert.Empty(t, got.LAN.ConfirmedLANs, "%s /api/config: inconsistent LAN confirmation state: %+v", step.method, got.LAN)
 		}
 	}
 }
@@ -650,9 +634,7 @@ func TestRouterInterfacesAPI(t *testing.T) {
 		status        int
 	}{{"", lan, http.StatusUnauthorized}, {"secret", "203.0.113.10:4567", http.StatusForbidden}, {"secret", lan, http.StatusOK}} {
 		w := do(t, s.Handler(), "GET", "/api/interfaces", "", req.token, req.remote)
-		if w.Code != req.status {
-			t.Fatalf("status = %d, want %d: %s", w.Code, req.status, w.Body)
-		}
+		require.Equal(t, req.status, w.Code, "body: %s", w.Body)
 		if w.Code == http.StatusOK {
 			var got []map[string]any
 			want := []map[string]any{
@@ -662,27 +644,22 @@ func TestRouterInterfacesAPI(t *testing.T) {
 				{"name": "nwg0", "label": "Home WireGuard", "up": true, "kind": "wireguard", "role": "vpn-server", "ipv4_subnets": []any{"10.20.0.0/24"}},
 				{"name": "wg0", "up": false, "kind": "wireguard", "role": "vpn-candidate", "dns_vpn": true},
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-				t.Fatalf("unexpected interface response: %s (%v)", w.Body, err)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "unexpected interface response: %s", w.Body)
 			for _, row := range got {
 				status := "unselected"
 				if row["name"] == d.cfg.LAN.Interface {
 					status = "unknown" // The offline demo installs no firewall.
 				}
-				if reason, _ := row["ingress_reason"].(string); row["ingress"] != status || reason == "" {
-					t.Errorf("expected %q ingress with a reason: %v", status, row)
-				}
+				reason, _ := row["ingress_reason"].(string)
+				assert.Equal(t, status, row["ingress"], "expected %q ingress with a reason: %v", status, row)
+				assert.NotEmpty(t, reason, "expected %q ingress with a reason: %v", status, row)
 				delete(row, "ingress")
 				delete(row, "ingress_reason")
-				if warning, _ := row["discovery_warning"].(string); (warning != "") != (row["name"] == "eth3") {
-					t.Errorf("unexpected discovery warning: %v", row)
-				}
+				warning, _ := row["discovery_warning"].(string)
+				assert.Equal(t, row["name"] == "eth3", warning != "", "unexpected discovery warning: %v", row)
 				delete(row, "discovery_warning")
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("unexpected interface response: %s", w.Body)
-			}
+			require.Equal(t, want, got, "unexpected interface response: %s", w.Body)
 		}
 	}
 }
@@ -694,22 +671,27 @@ func TestRouterInterfacesAPIMissingAndManualWAN(t *testing.T) {
 	s.D = demo.New(d.cfg)
 	w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
 	var rows []routerInterface
-	if err := json.Unmarshal(w.Body.Bytes(), &rows); w.Code != http.StatusOK || err != nil {
-		t.Fatalf("unexpected demo inventory: %d %s (%v)", w.Code, w.Body, err)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "unexpected demo inventory: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rows), "unexpected demo inventory: %s", w.Body)
 	byName := make(map[string]routerInterface, len(rows))
 	for _, row := range rows {
 		byName[row.Name] = row
 	}
-	if row := byName["missing-guest"]; !row.Missing || row.Up || row.Ingress != "unknown" {
-		t.Errorf("unexpected missing ingress row: %+v", row)
-	}
-	if row := byName["missing-isp"]; !row.Missing || row.Up || row.Ingress != "unselected" || row.Role != "wan" {
-		t.Errorf("unexpected missing provider row: %+v", row)
-	}
-	if row := byName["wg0"]; row.Missing || row.Role != "wan" || row.DNSVPN {
-		t.Errorf("a verified VPN also configured as WAN cannot be picked for DNS: %+v", row)
-	}
+	row := byName["missing-guest"]
+	assert.True(t, row.Missing, "unexpected missing ingress row: %+v", row)
+	assert.False(t, row.Up, "unexpected missing ingress row: %+v", row)
+	assert.Equal(t, "unknown", row.Ingress, "unexpected missing ingress row: %+v", row)
+
+	row = byName["missing-isp"]
+	assert.True(t, row.Missing, "unexpected missing provider row: %+v", row)
+	assert.False(t, row.Up, "unexpected missing provider row: %+v", row)
+	assert.Equal(t, "unselected", row.Ingress, "unexpected missing provider row: %+v", row)
+	assert.Equal(t, "wan", row.Role, "unexpected missing provider row: %+v", row)
+
+	row = byName["wg0"]
+	assert.False(t, row.Missing, "a verified VPN also configured as WAN cannot be picked for DNS: %+v", row)
+	assert.Equal(t, "wan", row.Role, "a verified VPN also configured as WAN cannot be picked for DNS: %+v", row)
+	assert.False(t, row.DNSVPN, "a verified VPN also configured as WAN cannot be picked for DNS: %+v", row)
 }
 
 func TestRouterInterfaceProfileValidateAndApply(t *testing.T) {
@@ -718,17 +700,14 @@ func TestRouterInterfaceProfileValidateAndApply(t *testing.T) {
 	out := map[string]any{"type": "direct", "bind_interface": "wg0"}
 	cfg.Connections = []model.Connection{{ID: "native", Name: "Router tunnel", Type: model.ConnSingBox, Outbound: out}}
 	raw, err := json.Marshal(&cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
-	if w.Code != http.StatusOK || len(d.cfg.Connections) != 0 {
-		t.Fatalf("validation did not accept profile without saving: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "validation did not accept profile without saving: %s", w.Body)
+	require.Empty(t, d.cfg.Connections, "validation did not accept profile without saving")
 	w = do(t, s.Handler(), "PUT", "/api/config", string(raw), "secret", lan)
-	if w.Code != http.StatusOK || len(d.cfg.Connections) != 1 || !reflect.DeepEqual(d.cfg.Connections[0].Outbound, out) {
-		t.Fatalf("the kernel binding did not survive Apply: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "the kernel binding did not survive Apply: %s", w.Body)
+	require.Len(t, d.cfg.Connections, 1, "the kernel binding did not survive Apply")
+	require.Equal(t, out, d.cfg.Connections[0].Outbound, "the kernel binding did not survive Apply")
 }
 
 func TestDNSRouterInterfaceValidation(t *testing.T) {
@@ -758,14 +737,10 @@ func TestDNSRouterInterfaceValidation(t *testing.T) {
 			cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
 			cfg.Connections = []model.Connection{{ID: "native", Name: "Router tunnel", Type: model.ConnSingBox, Outbound: tc.out}}
 			raw, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			for _, request := range [][2]string{{"POST", "/api/config/validate"}, {"PUT", "/api/config"}} {
 				w := do(t, s.Handler(), request[0], request[1], string(raw), "secret", lan)
-				if w.Code != tc.code {
-					t.Fatalf("%s %s: got %d, want %d: %s", request[0], request[1], w.Code, tc.code, w.Body)
-				}
+				require.Equal(t, tc.code, w.Code, "%s %s: %s", request[0], request[1], w.Body)
 			}
 		})
 	}

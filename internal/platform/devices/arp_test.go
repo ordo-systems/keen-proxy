@@ -6,11 +6,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const arpTestHeader = "IP address HW type Flags HW address Mask Device\n"
@@ -28,13 +30,15 @@ func TestReadARPRejectsFailedScan(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "arp")
-			if err := os.WriteFile(path, []byte(tt.arp), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(path, []byte(tt.arp), 0o600))
 			got, err := ReadARP(path, []string{"br0"}, false)
-			if (err != nil) != tt.wantErr || len(got.Unique)+len(got.Multiple) != 0 {
-				t.Errorf("ReadARP = %+v, %v; want no neighbors, scan error=%t", got, err, tt.wantErr)
+			if tt.wantErr {
+				assert.Error(t, err, "ReadARP = %+v", got)
+			} else {
+				assert.NoError(t, err, "ReadARP = %+v", got)
 			}
+			assert.Empty(t, got.Unique, "want no neighbors")
+			assert.Empty(t, got.Multiple, "want no neighbors")
 		})
 	}
 }
@@ -44,14 +48,11 @@ func TestParseARPDiscardsPartialRead(t *testing.T) {
 	for _, contents := range []string{"", arpTestHeader + arpTestRow} {
 		arp := io.MultiReader(strings.NewReader(contents), iotest.ErrReader(readErr))
 		got, err := parseARP(arp, []string{"br0"}, false)
-		if !errors.Is(err, readErr) || !reflect.DeepEqual(got, Neighbors{}) {
-			t.Errorf("parseARP after %d bytes = %+v, %v; want no snapshot and the reader error", len(contents), got, err)
-		}
+		assert.ErrorIs(t, err, readErr, "parseARP after %d bytes", len(contents))
+		assert.Equal(t, Neighbors{}, got, "parseARP after %d bytes should return no snapshot", len(contents))
 	}
 	arp := io.MultiReader(strings.NewReader(arpTestHeader+arpTestRow), iotest.ErrReader(readErr))
-	if got := ParseARP(arp, []string{"br0"}, false); !reflect.DeepEqual(got, Neighbors{}) {
-		t.Errorf("failed read returned partial ARP snapshot: %+v", got)
-	}
+	assert.Equal(t, Neighbors{}, ParseARP(arp, []string{"br0"}, false), "failed read returned partial ARP snapshot")
 }
 
 func TestParseARP(t *testing.T) {
@@ -61,15 +62,16 @@ func TestParseARP(t *testing.T) {
 10.1.30.5        0x1         0x2         aa:bb:cc:dd:ee:01     *        br1
 `
 	got := ParseARP(strings.NewReader(arp), []string{"br0"}, false)
-	if len(got.Unique) != 1 || got.Unique["02:00:00:00:00:10"].IP.String() != "192.168.7.104" {
-		t.Errorf("ParseARP(br0) = %v", got)
-	}
-	if got := ParseARP(strings.NewReader(arp), nil, false); len(got.Unique)+len(got.Multiple) != 0 {
-		t.Errorf("without selected interfaces want no entries, got %v", got)
-	}
-	if got := ParseARP(strings.NewReader(arp), []string{"*"}, false); len(got.Unique)+len(got.Multiple) != 0 {
-		t.Errorf("interface matching must be exact, got %v", got)
-	}
+	assert.Len(t, got.Unique, 1, "ParseARP(br0) = %v", got)
+	assert.Equal(t, "192.168.7.104", got.Unique["02:00:00:00:00:10"].IP.String(), "ParseARP(br0) = %v", got)
+
+	got = ParseARP(strings.NewReader(arp), nil, false)
+	assert.Empty(t, got.Unique, "without selected interfaces want no entries, got %v", got)
+	assert.Empty(t, got.Multiple, "without selected interfaces want no entries, got %v", got)
+
+	got = ParseARP(strings.NewReader(arp), []string{"*"}, false)
+	assert.Empty(t, got.Unique, "interface matching must be exact, got %v", got)
+	assert.Empty(t, got.Multiple, "interface matching must be exact, got %v", got)
 }
 
 func TestIPv4OwnersMarksConflictsAcrossUniqueAndMultiple(t *testing.T) {
@@ -82,15 +84,11 @@ func TestIPv4OwnersMarksConflictsAcrossUniqueAndMultiple(t *testing.T) {
 `
 	neighbors := ParseARP(strings.NewReader(arp), []string{"br0", "br1"}, true)
 	owners := IPv4Owners(neighbors)
-	if owner, ok := owners[netip.MustParseAddr("192.0.2.10")]; !ok || owner != "" {
-		t.Fatalf("shared IPv4 owner = %q, %t", owner, ok)
-	}
-	if owner := owners[netip.MustParseAddr("192.0.2.20")]; owner != "02:00:00:00:00:03" {
-		t.Fatalf("multi-ingress owner of one MAC = %q", owner)
-	}
-	if owner := owners[netip.MustParseAddr("192.0.2.30")]; owner != "02:00:00:00:00:04" {
-		t.Fatalf("unique owner = %q", owner)
-	}
+	owner, ok := owners[netip.MustParseAddr("192.0.2.10")]
+	require.True(t, ok, "shared IPv4 owner should be present")
+	require.Empty(t, owner, "shared IPv4 owner")
+	require.Equal(t, "02:00:00:00:00:03", owners[netip.MustParseAddr("192.0.2.20")], "multi-ingress owner of one MAC")
+	require.Equal(t, "02:00:00:00:00:04", owners[netip.MustParseAddr("192.0.2.30")], "unique owner")
 }
 
 func TestParseARPMultiLANKeepsAmbiguityWithOneEligibleInterface(t *testing.T) {
@@ -99,17 +97,13 @@ func TestParseARPMultiLANKeepsAmbiguityWithOneEligibleInterface(t *testing.T) {
 192.0.2.11 0x1 0x2 02:00:00:00:00:01 * br0
 `
 	neighbors := ParseARP(strings.NewReader(arp), []string{"br0"}, true)
-	if _, ok := neighbors.Unique["02:00:00:00:00:01"]; ok {
-		t.Fatalf("one eligible interface hid a configured multi-LAN ambiguity: %+v", neighbors)
-	}
-	if got := neighbors.Multiple["02:00:00:00:00:01"]; len(got) != 2 ||
-		got[0].IP.String() != "192.0.2.10" || got[1].IP.String() != "192.0.2.11" {
-		t.Fatalf("filtered multi-LAN bindings = %+v", got)
-	}
+	require.NotContains(t, neighbors.Unique, "02:00:00:00:00:01", "one eligible interface hid a configured multi-LAN ambiguity: %+v", neighbors)
+	got := neighbors.Multiple["02:00:00:00:00:01"]
+	require.Len(t, got, 2, "filtered multi-LAN bindings = %+v", got)
+	require.Equal(t, "192.0.2.10", got[0].IP.String(), "filtered multi-LAN bindings = %+v", got)
+	require.Equal(t, "192.0.2.11", got[1].IP.String(), "filtered multi-LAN bindings = %+v", got)
 	single := ParseARP(strings.NewReader(arp), []string{"br0"}, false)
-	if got := single.Unique["02:00:00:00:00:01"].IP.String(); got != "192.0.2.11" {
-		t.Fatalf("single-LAN last row = %s", got)
-	}
+	require.Equal(t, "192.0.2.11", single.Unique["02:00:00:00:00:01"].IP.String(), "single-LAN last row")
 }
 
 func TestParseARPSingleLANKeepsOnlyDistinctNonPrimaryAliases(t *testing.T) {
@@ -131,9 +125,9 @@ func TestParseARPSingleLANKeepsOnlyDistinctNonPrimaryAliases(t *testing.T) {
 	}}
 	for range 2 {
 		got := ParseARP(strings.NewReader(arpTestHeader+strings.Join(rows, "")+arpTestRow), []string{"br0"}, false)
-		if got.Unique[mac] != primary || len(got.Multiple) != 0 || !reflect.DeepEqual(got.Aliases, wantAliases) {
-			t.Errorf("single-LAN snapshot = %+v; want primary %v, aliases %v, no Multiple", got, primary, wantAliases)
-		}
+		assert.Equal(t, primary, got.Unique[mac], "single-LAN snapshot = %+v", got)
+		assert.Empty(t, got.Multiple, "single-LAN snapshot = %+v", got)
+		assert.Equal(t, wantAliases, got.Aliases, "single-LAN snapshot = %+v", got)
 		slices.Reverse(rows)
 	}
 }
@@ -163,9 +157,9 @@ func TestParseARPMultipleIngress(t *testing.T) {
 	parse := func(interfaces []string) Neighbors {
 		return ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), interfaces, true)
 	}
-	if got := ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), []string{"br0"}, false); got.Unique["aa:bb:cc:dd:ee:07"].IP.String() != "192.0.2.51" || len(got.Multiple) != 0 {
-		t.Errorf("single LAN should keep the last entry, got %+v", got)
-	}
+	gotSingle := ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), []string{"br0"}, false)
+	assert.Equal(t, "192.0.2.51", gotSingle.Unique["aa:bb:cc:dd:ee:07"].IP.String(), "single LAN should keep the last entry, got %+v", gotSingle)
+	assert.Empty(t, gotSingle.Multiple, "single LAN should keep the last entry, got %+v", gotSingle)
 	want := Neighbors{
 		Unique: map[string]ARPBinding{
 			"aa:bb:cc:dd:ee:01": {IP: netip.MustParseAddr("192.0.2.10"), Interface: "br0"},
@@ -190,11 +184,7 @@ func TestParseARPMultipleIngress(t *testing.T) {
 		},
 	}
 	interfaces := []string{"br0", "br1", "absent"}
-	if got := parse(interfaces); !reflect.DeepEqual(got, want) {
-		t.Errorf("ParseARP(%v) = %v, want %v", interfaces, got, want)
-	}
+	assert.Equal(t, want, parse(interfaces), "ParseARP(%v)", interfaces)
 	slices.Reverse(rows)
-	if got := parse(interfaces); !reflect.DeepEqual(got, want) {
-		t.Errorf("ParseARP(%v) with reversed rows = %v, want %v", interfaces, got, want)
-	}
+	assert.Equal(t, want, parse(interfaces), "ParseARP(%v) with reversed rows", interfaces)
 }

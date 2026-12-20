@@ -7,12 +7,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // NewJournalTestDaemon exposes the synthetic runtime to the external HTTP test.
@@ -24,9 +25,9 @@ func NewJournalTestDaemon(t *testing.T, dir, level string) *Daemon {
 	cfg.System.LogLevel = level
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
 	useFileJournals(t, d, dir)
-	if blocked, err := d.startLocked(t.Context(), d.applyLocked); err != nil || blocked != nil {
-		t.Fatalf("startup: %v, blocked=%v", err, blocked != nil)
-	}
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup blocked")
 	return d
 }
 
@@ -44,16 +45,17 @@ func TestJournalLevelTokenlessApply(t *testing.T) {
 			d := NewJournalTestDaemon(t, t.TempDir(), tc.from)
 			next := d.Config()
 			next.System.LogLevel = tc.to
-			if err := d.Apply(RestrictPanelAccess(t.Context()), next); !errors.Is(err, tc.wantErr) {
-				t.Fatalf("tokenless Apply = %v, want %v", err, tc.wantErr)
+			err := d.Apply(RestrictPanelAccess(t.Context()), next)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr, "tokenless Apply")
+			} else {
+				require.NoError(t, err, "tokenless Apply")
 			}
 			want := tc.to
 			if tc.wantErr != nil {
 				want = tc.from
 			}
-			if got := d.Config().System.LogLevel; got != want {
-				t.Errorf("applied level = %q, want %q", got, want)
-			}
+			assert.Equal(t, want, d.Config().System.LogLevel, "applied level")
 		})
 	}
 }
@@ -65,64 +67,59 @@ func TestJournalLevelRollbackAndDeferredSave(t *testing.T) {
 	d := newMemoryDaemon(t, path, runner)
 	dir := t.TempDir()
 	useFileJournals(t, d, dir)
-	if blocked, err := d.startLocked(t.Context(), d.applyLocked); err != nil || blocked != nil {
-		t.Fatalf("startup: %v, blocked=%v", err, blocked != nil)
-	}
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup blocked")
 	failure := errors.New("synthetic restore failure")
 	runner.errs = []error{failure}
 	draft := d.Config()
 	draft.DNS.BypassSources = []string{"192.0.2.10"}
 	draft.System.LogLevel = "silent"
-	if err := d.Apply(t.Context(), draft); !errors.Is(err, failure) {
-		t.Fatalf("expected late activation failure: %v", err)
-	}
-	if details := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(details, "previous configuration restored") {
-		t.Fatalf("rollback did not restore previous configuration: %s", details)
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), draft), failure, "expected late activation failure")
+	details := lastAudit(t, d, "Configuration apply failed")
+	require.Contains(t, details, "previous configuration restored", "rollback did not restore previous configuration")
 	d.log.Info("after rollback")
 	file := filepath.Join(dir, "system.jsonl")
-	if raw, err := os.ReadFile(file); err != nil || !bytes.Contains(raw, []byte("after rollback")) {
-		t.Fatalf("rollback lost previous threshold: %s (%v)", raw, err)
-	}
+	raw, err := os.ReadFile(file)
+	require.NoError(t, err, "rollback lost previous threshold")
+	require.Contains(t, string(raw), "after rollback", "rollback lost previous threshold")
 
 	d.saveConfig = func(string, *model.Config) error { return errors.New("disk full") }
 	next := d.Config()
 	next.System.LogLevel = "error"
-	if err := d.Apply(t.Context(), next); !errors.Is(err, ErrConfigNotSaved) {
-		t.Fatalf("expected unsaved commit: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), next), ErrConfigNotSaved, "expected unsaved commit")
 	d.log.Info("unsaved info")
 	d.log.Error("unsaved error")
 	d.saveConfig = configstore.Save
 	d.retryPersistLocked()
 	d.log.Info("retry info")
 	d.log.Error("retry error")
-	if saved, err := configstore.Load(path); err != nil || saved.System.LogLevel != "error" {
-		t.Fatalf("retry did not save the committed threshold: %v", err)
-	}
-	raw, err := os.ReadFile(file)
-	if err != nil || bytes.Contains(raw, []byte("unsaved info")) || bytes.Contains(raw, []byte("retry info")) ||
-		!bytes.Contains(raw, []byte("unsaved error")) || !bytes.Contains(raw, []byte("retry error")) {
-		t.Fatalf("wrong threshold before or after retry: %s (%v)", raw, err)
-	}
+	saved, err := configstore.Load(path)
+	require.NoError(t, err, "retry did not save the committed threshold")
+	require.Equal(t, "error", saved.System.LogLevel, "retry did not save the committed threshold")
+	raw, err = os.ReadFile(file)
+	require.NoError(t, err, "wrong threshold before or after retry")
+	rawText := string(raw)
+	require.NotContains(t, rawText, "unsaved info", "wrong threshold before or after retry")
+	require.NotContains(t, rawText, "retry info", "wrong threshold before or after retry")
+	require.Contains(t, rawText, "unsaved error", "wrong threshold before or after retry")
+	require.Contains(t, rawText, "retry error", "wrong threshold before or after retry")
 }
 
 func TestJournalLevelInvalidStartup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("system:\n  log_level: silent\ninvalid: ["), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("system:\n  log_level: silent\ninvalid: ["), 0600))
 	dir := t.TempDir()
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	useFileJournals(t, d, dir)
-	if _, err := d.startLocked(t.Context(), d.applyLocked); err == nil {
-		t.Fatal("invalid configuration accepted")
-	}
+	_, err := d.startLocked(t.Context(), d.applyLocked)
+	require.Error(t, err, "invalid configuration accepted")
 	raw, err := os.ReadFile(filepath.Join(dir, "system.jsonl"))
+	require.NoError(t, err, "missing configuration phase boundaries")
 	_, tail, found := bytes.Cut(raw, []byte("startup phase started phase=configuration"))
-	if err != nil || !found || !bytes.Contains(tail, []byte("startup phase finished phase=configuration")) || !bytes.Contains(tail, []byte("ok=false")) {
-		t.Fatalf("missing configuration phase boundaries: %s (%v)", raw, err)
-	}
+	require.True(t, found, "missing configuration phase boundaries: %s", raw)
+	require.Contains(t, string(tail), "startup phase finished phase=configuration", "missing configuration phase boundaries: %s", raw)
+	require.Contains(t, string(tail), "ok=false", "missing configuration phase boundaries: %s", raw)
 }
 
 func useFileJournals(t *testing.T, d *Daemon, dir string) {
@@ -140,40 +137,28 @@ func TestJournalLevelStartupAndApply(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	cfg := quietConfig(t)
 	cfg.System.LogLevel = "silent"
-	if err := configstore.Save(path, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, configstore.Save(path, cfg))
 	dir := t.TempDir()
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	useFileJournals(t, d, dir)
-	if blocked, err := d.startLocked(t.Context(), d.applyLocked); err != nil || blocked != nil {
-		t.Fatalf("startup: %v, blocked=%v", err, blocked != nil)
-	}
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup blocked")
 	next := d.Config().Clone()
 	next.System.LogLevel = "verbose"
-	if err := d.Apply(t.Context(), next); err == nil || !strings.Contains(err.Error(), "system.log_level:") {
-		t.Fatalf("invalid log level: %v", err)
-	}
+	require.ErrorContains(t, d.Apply(t.Context(), next), "system.log_level:", "invalid log level")
 	next.System.LogLevel = "error"
-	if err := d.Apply(RestrictPanelAccess(t.Context()), next); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless change: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(RestrictPanelAccess(t.Context()), next), ErrPanelAccess, "tokenless change")
 	d.log.Error("still silent")
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
-		t.Fatalf("silent startup or rejected Apply wrote files: %v (%v)", files, err)
-	}
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
-	if d.apply.coreRestarted {
-		t.Fatal("log level change restarted the core")
-	}
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err, "silent startup or rejected Apply wrote files")
+	require.Empty(t, files, "silent startup or rejected Apply wrote files: %v", files)
+	require.NoError(t, d.Apply(t.Context(), next))
+	require.False(t, d.apply.coreRestarted, "log level change restarted the core")
 	d.log.Error("resumed")
-	if _, err := os.Stat(filepath.Join(dir, "system.jsonl")); err != nil {
-		t.Fatal(err)
-	}
+	_, err = os.Stat(filepath.Join(dir, "system.jsonl"))
+	require.NoError(t, err)
 	saved, err := configstore.Load(path)
-	if err != nil || saved.System.LogLevel != "error" {
-		t.Fatalf("log level not saved: %v", err)
-	}
+	require.NoError(t, err, "log level not saved")
+	require.Equal(t, "error", saved.System.LogLevel, "log level not saved")
 }

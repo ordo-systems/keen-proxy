@@ -1,7 +1,6 @@
 package compile
 
 import (
-	"bytes"
 	"encoding/json"
 	"maps"
 	"net/netip"
@@ -12,38 +11,30 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 func TestDNSFallbackOnlyWithoutDomain(t *testing.T) {
 	item, err := rule.NewDomainRegexItem([]string{".+"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item.Match(&adapter.InboundContext{}) {
-		t.Fatal("empty metadata has domain")
-	}
-	if !item.Match(&adapter.InboundContext{Domain: "other.test"}) {
-		t.Fatal("guard must see unrelated domain")
-	}
+	require.NoError(t, err)
+	assert.False(t, item.Match(&adapter.InboundContext{}), "empty metadata has domain")
+	assert.True(t, item.Match(&adapter.InboundContext{Domain: "other.test"}), "guard must see unrelated domain")
 	cfg, err := model.Parse([]byte(testYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(out.SingBox, []byte(`"domain_regex"`)) || !bytes.Contains(out.SingBox, []byte(`dns-`)) {
-		t.Fatal("DNS fallback absent")
-	}
+	require.NoError(t, err)
+	assert.Contains(t, string(out.SingBox), `"domain_regex"`, "DNS fallback absent")
+	assert.Contains(t, string(out.SingBox), "dns-", "DNS fallback absent")
 }
 
 func TestDuplicateGroupsDoNotDuplicateDNSDeclarations(t *testing.T) {
@@ -54,13 +45,9 @@ groups:
 networks:
   - {name: Home, cidr: 192.0.2.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	type routeRule struct {
 		RuleSet []string    `json:"rule_set"`
 		Rules   []routeRule `json:"rules"`
@@ -71,40 +58,30 @@ networks:
 			Rules   []routeRule            `json:"rules"`
 		} `json:"route"`
 	}
-	if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &compiled))
 	seen := map[string]bool{}
 	dnsDeclarations := 0
 	for _, set := range compiled.Route.RuleSet {
-		if seen[set.Tag] {
-			t.Errorf("duplicate rule-set declaration %q", set.Tag)
-		}
+		assert.False(t, seen[set.Tag], "duplicate rule-set declaration %q", set.Tag)
 		seen[set.Tag] = true
 		if strings.HasPrefix(set.Tag, dnsTagPrefix) {
 			dnsDeclarations++
 		}
 	}
-	if dnsDeclarations != 1 {
-		t.Errorf("DNS rule-set declarations = %d, want 1", dnsDeclarations)
-	}
+	assert.Equal(t, 1, dnsDeclarations, "DNS rule-set declarations")
 	dnsReferenced := false
 	var checkReferences func([]routeRule)
 	checkReferences = func(rules []routeRule) {
 		for _, r := range rules {
 			for _, tag := range r.RuleSet {
-				if !seen[tag] {
-					t.Errorf("unresolved route rule-set reference %q", tag)
-				}
+				assert.True(t, seen[tag], "unresolved route rule-set reference %q", tag)
 				dnsReferenced = dnsReferenced || strings.HasPrefix(tag, dnsTagPrefix)
 			}
 			checkReferences(r.Rules)
 		}
 	}
 	checkReferences(compiled.Route.Rules)
-	if !dnsReferenced {
-		t.Error("routes do not reference the DNS rule set")
-	}
+	assert.True(t, dnsReferenced, "routes do not reference the DNS rule set")
 }
 
 func TestFallbackGroupsReordered(t *testing.T) {
@@ -112,27 +89,20 @@ func TestFallbackGroupsReordered(t *testing.T) {
 	cfg := &model.Config{Groups: []model.Group{g}}
 	sets := DNSRuleSets(cfg, map[string][]string{"www.example.com": {"203.0.113.1"}, "notexample.com": {"203.0.113.2"}})
 	raw := sets[DomainTag(g)+".json"]
-	if !bytes.Contains(raw, []byte("203.0.113.1/32")) || bytes.Contains(raw, []byte("203.0.113.2")) {
-		t.Fatal(string(raw))
-	}
+	assert.Contains(t, string(raw), "203.0.113.1/32")
+	assert.NotContains(t, string(raw), "203.0.113.2")
 	tag := DomainTag(g)
 	cfg.Groups = append([]model.Group{{Name: "new"}}, g)
-	if !bytes.Equal(raw, DNSRuleSets(cfg, map[string][]string{"www.example.com": {"203.0.113.1"}})[tag+".json"]) {
-		t.Fatal("identity depends on index")
-	}
+	assert.Equal(t, raw, DNSRuleSets(cfg, map[string][]string{"www.example.com": {"203.0.113.1"}})[tag+".json"], "identity depends on index")
 	g.Target = "block"
-	if DomainTag(g) == tag {
-		t.Fatal("changed group reused identity")
-	}
+	assert.NotEqual(t, tag, DomainTag(g), "changed group reused identity")
 }
 
 func TestDNSFallbackMatchesTopLevelSuffixAtLabelBoundary(t *testing.T) {
 	group := model.Group{Name: "tld", Target: "direct", Entries: []string{"*.ru"}}
 	cfg := &model.Config{Groups: []model.Group{group}}
 	matcher := NewDomainMatcher(cfg)
-	if matcher.Match(`example\.ru.`) {
-		t.Fatal("escaped dot inside a DNS label matched the ru suffix")
-	}
+	assert.False(t, matcher.Match(`example\.ru.`), "escaped dot inside a DNS label matched the ru suffix")
 	records := map[string][]string{
 		"ru":             {"203.0.113.1"},
 		"www.example.ru": {"203.0.113.2"},
@@ -141,15 +111,11 @@ func TestDNSFallbackMatchesTopLevelSuffixAtLabelBoundary(t *testing.T) {
 	}
 	for name := range records {
 		want := name == "ru" || name == "www.example.ru"
-		if got := matcher.Match(name); got != want {
-			t.Errorf("Match(%q) = %t, want %t", name, got, want)
-		}
+		assert.Equal(t, want, matcher.Match(name), "Match(%q)", name)
 	}
 	got := DNSRuleSets(cfg, records)[DomainTag(group)+".json"]
 	want := `{"rules":[{"ip_cidr":["203.0.113.1/32","203.0.113.2/32"]}],"version":3}`
-	if string(got) != want {
-		t.Fatalf("fallback rule-set = %s, want %s", got, want)
-	}
+	assert.Equal(t, want, string(got))
 }
 
 // referenceDNSRuleSets keeps the original entry-major traversal as an oracle.
@@ -218,24 +184,16 @@ func TestDNSRuleSetsMatchesReference(t *testing.T) {
 	}
 	got := DNSRuleSets(cfg, records)
 	want := referenceDNSRuleSets(cfg, records)
-	if len(got) != len(want) {
-		t.Fatalf("rule-set count = %d, want %d", len(got), len(want))
-	}
+	require.Len(t, got, len(want))
 	for name, raw := range want {
-		if !bytes.Equal(got[name], raw) {
-			t.Errorf("%s = %s, want %s", name, got[name], raw)
-		}
+		assert.Equal(t, raw, got[name], "%s", name)
 	}
 	overlap := got[DomainTag(cfg.Groups[0])+".json"]
 	wantOverlap := `{"rules":[{"ip_cidr":["203.0.113.10/32","203.0.113.11/32","203.0.113.12/32","203.0.113.13/32","203.0.113.14/32"]}],"version":3}`
-	if string(overlap) != wantOverlap {
-		t.Fatalf("overlap set = %s, want %s", overlap, wantOverlap)
-	}
+	assert.Equal(t, wantOverlap, string(overlap))
 	also := got[DomainTag(cfg.Groups[1])+".json"]
 	wantAlso := `{"rules":[{"ip_cidr":["203.0.113.10/32","203.0.113.11/32","203.0.113.12/32","203.0.113.13/32","203.0.113.20/32"]}],"version":3}`
-	if string(also) != wantAlso {
-		t.Fatalf("overlapping group set = %s, want %s", also, wantAlso)
-	}
+	assert.Equal(t, wantAlso, string(also))
 }
 
 func TestDNSRuleSetsDedupesSharedAddresses(t *testing.T) {
@@ -248,9 +206,7 @@ func TestDNSRuleSetsDedupesSharedAddresses(t *testing.T) {
 	records["d.cdn.test"] = []string{"203.0.113.6", "2001:db8::6", "::ffff:203.0.113.8"}
 	got := DNSRuleSets(cfg, records)[DomainTag(group)+".json"]
 	want := `{"rules":[{"ip_cidr":["203.0.113.6/32","203.0.113.7/32"]}],"version":3}`
-	if string(got) != want {
-		t.Fatalf("shared-address set = %s, want %s", got, want)
-	}
+	assert.Equal(t, want, string(got))
 }
 
 func TestDNSRuleSetsEmptyCacheKeepsSentinelAndSkipsDisabledGeo(t *testing.T) {
@@ -262,22 +218,14 @@ func TestDNSRuleSetsEmptyCacheKeepsSentinelAndSkipsDisabledGeo(t *testing.T) {
 	want := `{"rules":[{"ip_cidr":["255.255.255.255/32"]}],"version":3}`
 	for _, records := range []map[string][]string{nil, {}, {"example.com": {"2001:db8::1", "bad"}}} {
 		got := DNSRuleSets(cfg, records)
-		if len(got) != 1 {
-			t.Fatalf("rule-set count = %d, want 1", len(got))
-		}
+		require.Len(t, got, 1)
 		raw := got[DomainTag(cfg.Groups[0])+".json"]
-		if string(raw) != want {
-			t.Fatalf("fallback rule-set = %s, want %s", raw, want)
-		}
+		assert.Equal(t, want, string(raw))
 		for _, g := range cfg.Groups[1:] {
-			if _, ok := got[DomainTag(g)+".json"]; ok {
-				t.Fatalf("disabled/geo group %q produced a set", g.Name)
-			}
+			assert.NotContains(t, got, DomainTag(g)+".json", "disabled/geo group %q produced a set", g.Name)
 		}
 	}
-	if !bytes.Equal(DNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"], referenceDNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"]) {
-		t.Fatal("nil cache diverges from reference")
-	}
+	assert.Equal(t, referenceDNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"], DNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"], "nil cache diverges from reference")
 }
 
 func TestBlockGroupExcludesDNSDerivedIPRules(t *testing.T) {
@@ -295,37 +243,21 @@ groups:
 networks:
   - {name: Home, cidr: 192.0.2.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	blockTag := DomainTag(cfg.Groups[0])
 	routedTag := DomainTag(cfg.Groups[1])
 
-	if _, ok := out.RuleSets[blockTag+".json"]; ok {
-		t.Fatalf("Block group emitted DNS fallback rule set %s.json", blockTag)
-	}
-	if bytes.Contains(out.SingBox, []byte(`"`+blockTag+`"`)) {
-		t.Fatalf("compiled sing-box references Block group DNS fallback tag %s", blockTag)
-	}
-	if got := DomainNames(cfg); !slices.Equal(got, []string{"routed.example", "shared.example"}) {
-		t.Fatalf("DomainNames = %v, want [routed.example shared.example]", got)
-	}
-	if MatchesDomain(cfg, "sub.evil.example") {
-		t.Fatal("Block-only domain matched DomainMatcher")
-	}
+	assert.NotContains(t, out.RuleSets, blockTag+".json", "Block group emitted DNS fallback rule set %s.json", blockTag)
+	assert.NotContains(t, string(out.SingBox), `"`+blockTag+`"`, "compiled sing-box references Block group DNS fallback tag %s", blockTag)
+	assert.Equal(t, []string{"routed.example", "shared.example"}, DomainNames(cfg))
+	assert.False(t, MatchesDomain(cfg, "sub.evil.example"), "Block-only domain matched DomainMatcher")
 	fallback := NewDNSFallbackMatcher(cfg)
-	if tags := slices.Collect(fallback.Tags("evil.example")); len(tags) != 0 {
-		t.Fatalf("Block-only domain matched DNSFallbackMatcher: %v", tags)
-	}
-	if tags := slices.Collect(fallback.Tags("shared.example")); !slices.Equal(tags, []string{routedTag}) {
-		t.Fatalf("shared domain fallback tags = %v, want [%s]", tags, routedTag)
-	}
+	assert.Empty(t, slices.Collect(fallback.Tags("evil.example")), "Block-only domain matched DNSFallbackMatcher")
+	assert.Equal(t, []string{routedTag}, slices.Collect(fallback.Tags("shared.example")))
 
 	records := map[string][]string{
 		"evil.example":   {"198.51.100.1"},
@@ -333,37 +265,26 @@ networks:
 		"routed.example": {"198.51.100.3"},
 	}
 	dnsSets := DNSRuleSets(cfg, records)
-	if _, ok := dnsSets[blockTag+".json"]; ok {
-		t.Fatalf("DNSRuleSets emitted set for Block group %s.json", blockTag)
-	}
-	if raw := dnsSets[routedTag+".json"]; !bytes.Contains(raw, []byte("198.51.100.2/32")) ||
-		!bytes.Contains(raw, []byte("198.51.100.3/32")) ||
-		bytes.Contains(raw, []byte("198.51.100.1/32")) {
-		t.Fatalf("unexpected routed DNS rule set: %s", raw)
-	}
+	assert.NotContains(t, dnsSets, blockTag+".json", "DNSRuleSets emitted set for Block group %s.json", blockTag)
+	raw := string(dnsSets[routedTag+".json"])
+	assert.Contains(t, raw, "198.51.100.2/32", "unexpected routed DNS rule set")
+	assert.Contains(t, raw, "198.51.100.3/32", "unexpected routed DNS rule set")
+	assert.NotContains(t, raw, "198.51.100.1/32", "unexpected routed DNS rule set")
 
 	sets := maps.Clone(out.RuleSets)
 	maps.Copy(sets, dnsSets)
 	for name, raw := range sets {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	ctx := engine.Context(t.Context())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = instance.Close() })
 	rules := instance.Router().Rules()
 	for _, r := range rules {
-		if err := r.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, r.Start())
 	}
 
 	const splitClient, otherClient = "192.0.2.10", "198.51.100.10"
@@ -394,9 +315,7 @@ networks:
 				}
 				break
 			}
-			if got != tc.want {
-				t.Fatalf("route = %q, want %q", got, tc.want)
-			}
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

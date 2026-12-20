@@ -4,10 +4,11 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRouterInterfaceInventoryAddressSources(t *testing.T) {
@@ -56,22 +57,14 @@ func TestRouterInterfaceInventoryAddressSources(t *testing.T) {
 		{Name: "empty", Kind: "bridge", Role: "lan"},
 		{Name: "z-replacement", Up: true, Label: "Replacement"},
 	}
-	if got := interfaceInventory(links, topology, ndm, model.LAN{}, fallback); !reflect.DeepEqual(got, want) {
-		t.Errorf("inventory = %+v, want %+v", got, want)
-	}
-	if wantCalls := []string{"z-replacement", "lo"}; !reflect.DeepEqual(calls, wantCalls) {
-		t.Errorf("fallback calls = %v, want %v", calls, wantCalls)
-	}
+	assert.Equal(t, want, interfaceInventory(links, topology, ndm, model.LAN{}, fallback), "inventory")
+	assert.Equal(t, []string{"z-replacement", "lo"}, calls, "fallback calls")
 
 	calls = nil
 	want[0].Role = "lan"
 	want[2].Label = ""
-	if got := interfaceInventory(links, topology, map[netip.Addr]ndmInterface{}, model.LAN{}, fallback); !reflect.DeepEqual(got, want) {
-		t.Errorf("inventory without NDM = %+v, want %+v", got, want)
-	}
-	if len(calls) != 0 {
-		t.Errorf("fallback called without NDM: %v", calls)
-	}
+	assert.Equal(t, want, interfaceInventory(links, topology, map[netip.Addr]ndmInterface{}, model.LAN{}, fallback), "inventory without NDM")
+	assert.Empty(t, calls, "fallback called without NDM")
 }
 
 func TestRouterInterfaceInventoryIncompleteAddresses(t *testing.T) {
@@ -111,12 +104,8 @@ func TestRouterInterfaceInventoryIncompleteAddresses(t *testing.T) {
 		{Name: "wan-hint", Kind: "bridge"},
 		{Name: "wg-hint", Kind: "bridge"},
 	}
-	if got := interfaceInventory(links, topology, ndm, model.LAN{}, fallback); !reflect.DeepEqual(got, want) {
-		t.Errorf("inventory = %+v, want %+v", got, want)
-	}
-	if wantCalls := []string{"lookup-error", "label-only", "wan-hint", "wg-hint"}; !reflect.DeepEqual(calls, wantCalls) {
-		t.Errorf("fallback calls = %v, want %v", calls, wantCalls)
-	}
+	assert.Equal(t, want, interfaceInventory(links, topology, ndm, model.LAN{}, fallback), "inventory")
+	assert.Equal(t, []string{"lookup-error", "label-only", "wan-hint", "wg-hint"}, calls, "fallback calls")
 }
 
 func TestRouterInterfaceInventoryAmbiguity(t *testing.T) {
@@ -155,16 +144,13 @@ func TestRouterInterfaceInventoryAmbiguity(t *testing.T) {
 		{Name: "last"},
 		{Name: "repeated", Label: "Repeated on one link"},
 	}
-	if got := interfaceInventory(links, topology, ndm, model.LAN{}, nil); !reflect.DeepEqual(got, want) {
-		t.Fatalf("inventory = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, interfaceInventory(links, topology, ndm, model.LAN{}, nil), "inventory")
 }
 
 func TestRouterInterfaceInventoryEmpty(t *testing.T) {
 	for _, links := range [][]net.Interface{nil, {{Name: "lo", Flags: net.FlagLoopback}}} {
 		got := interfaceInventory(links, interfaceTopology{}, nil, model.LAN{}, nil)
-		if got == nil || len(got) != 0 {
-			t.Errorf("inventory = %#v for links %v, want a non-nil empty slice", got, links)
-		}
+		assert.NotNil(t, got, "inventory for links %v, want a non-nil empty slice", links)
+		assert.Empty(t, got, "inventory for links %v, want a non-nil empty slice", links)
 	}
 }

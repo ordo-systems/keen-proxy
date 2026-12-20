@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestLocalPresetValidationKeepsDiagnosticOrder(t *testing.T) {
 	cfg := &Config{LocalPresets: []LocalPreset{
@@ -15,12 +19,5 @@ func TestLocalPresetValidationKeepsDiagnosticOrder(t *testing.T) {
   local_presets[1].name: required
   local_presets[1].entries[1]: duplicate entry
   local_presets[2].disabled_entries[0]: not in entries`
-	err := cfg.Validate()
-	if err == nil {
-		t.Fatal("Validate() accepted invalid local presets")
-	}
-	got := err.Error()
-	if got != want {
-		t.Fatalf("Validate() diagnostics = %q; want %q", got, want)
-	}
+	require.EqualError(t, cfg.Validate(), want)
 }

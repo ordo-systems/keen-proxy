@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +11,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
@@ -24,17 +25,13 @@ func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
 	}}
 	d.failover.setActiveLocked("feed", "backup")
 	err := d.reselectBeforeAdmission(func(group, tag string) bool {
-		if group != "subscription-feed" || tag != "backup" {
-			t.Fatalf("unexpected selection %q/%q", group, tag)
-		}
+		require.Equal(t, "subscription-feed", group)
+		require.Equal(t, "backup", tag)
 		return false
 	})
-	if err == nil || !strings.Contains(err.Error(), "feed") || !strings.Contains(err.Error(), "backup") {
-		t.Fatalf("missing selection failure: %v", err)
-	}
-	if got := d.failover.activeLocked("feed"); got != "backup" {
-		t.Fatalf("published unconfirmed selection %q", got)
-	}
+	require.ErrorContains(t, err, "feed", "missing selection failure")
+	require.ErrorContains(t, err, "backup", "missing selection failure")
+	require.Equal(t, "backup", d.failover.activeLocked("feed"), "published unconfirmed selection")
 }
 
 func TestPick(t *testing.T) {
@@ -70,50 +67,34 @@ func TestPick(t *testing.T) {
 		set("fi", s.fi, at(s.sec))
 		set("nl", s.nl, at(s.sec))
 		set("de", s.de, at(s.sec))
-		if got := pick(chain, s.cur, hs, at(s.sec), down, up); got != s.want {
-			t.Errorf("%s: %s, want %s", s.name, got, s.want)
-		}
+		assert.Equal(t, s.want, pick(chain, s.cur, hs, at(s.sec), down, up), "%s", s.name)
 	}
 	// fi has responded since 300 s; return after two minutes.
 	set("fi", true, at(420))
-	if got := pick(chain, "nl", hs, at(420), down, up); got != "fi" {
-		t.Errorf("return to primary: %s", got)
-	}
+	assert.Equal(t, "fi", pick(chain, "nl", hs, at(420), down, up), "return to primary")
 
 	// Nested fallback: fi and nl are down, so use de.
 	hs = map[string]*health{}
 	set("fi", false, at(0))
 	set("nl", false, at(0))
 	set("de", true, at(0))
-	if got := pick(chain, "fi", hs, at(60), down, up); got != "de" {
-		t.Errorf("fi and nl unavailable: %s, want de", got)
-	}
+	assert.Equal(t, "de", pick(chain, "fi", hs, at(60), down, up), "fi and nl unavailable")
 	// While on de, nl failed later than fi, but fi recovered; return to fi.
 	set("fi", true, at(60))
-	if got := pick(chain, "de", hs, at(180), down, up); got != "fi" {
-		t.Errorf("return past lower priority: %s", got)
-	}
+	assert.Equal(t, "fi", pick(chain, "de", hs, at(180), down, up), "return past lower priority")
 	// When active is down, a recently recovered higher-priority member is usable immediately.
 	hs = map[string]*health{}
 	set("fi", true, at(0))
 	set("nl", false, at(0))
 	set("de", false, at(0))
-	if got := pick(chain, "nl", hs, at(60), down, up); got != "fi" {
-		t.Errorf("active is down, fi healthy: %s", got)
-	}
+	assert.Equal(t, "fi", pick(chain, "nl", hs, at(60), down, up), "active is down, fi healthy")
 	// Keep the current selection when no member responds.
 	set("fi", false, at(0))
-	if got := pick(chain, "nl", hs, at(120), down, up); got != "nl" {
-		t.Errorf("all down: %s", got)
-	}
+	assert.Equal(t, "nl", pick(chain, "nl", hs, at(120), down, up), "all down")
 	// A terminal direct fallback is always considered available.
-	if got := pick([]string{"fi", "nl", "direct"}, "nl", hs, at(120), down, up); got != "direct" {
-		t.Errorf("last fallback direct: %s", got)
-	}
+	assert.Equal(t, "direct", pick([]string{"fi", "nl", "direct"}, "nl", hs, at(120), down, up), "last fallback direct")
 	// An untested primary is considered available.
-	if got := pick(chain, "fi", map[string]*health{}, at(0), down, up); got != "fi" {
-		t.Errorf("before first probe: %s", got)
-	}
+	assert.Equal(t, "fi", pick(chain, "fi", map[string]*health{}, at(0), down, up), "before first probe")
 }
 
 func TestProbeMembersIncludesConnectionsWithoutFallback(t *testing.T) {
@@ -128,9 +109,7 @@ func TestProbeMembersIncludesConnectionsWithoutFallback(t *testing.T) {
 		Subscriptions: []model.Subscription{{ID: "off", Disabled: true}},
 	}
 	got := probeMembers(cfg)
-	if !reflect.DeepEqual(got, []string{"wg", "tt", "backup"}) {
-		t.Fatalf("not all enabled profiles are probed or disabled exclusions leaked: %v", got)
-	}
+	require.Equal(t, []string{"wg", "tt", "backup"}, got, "not all enabled profiles are probed or disabled exclusions leaked")
 }
 
 func TestFailoverKeepsDirectSourceAcrossSelectionAndRestart(t *testing.T) {
@@ -141,49 +120,35 @@ networks:
   - {name: First, cidr: 198.51.100.0/25, mode: full, target: vpn, direct_source_ipv4: 192.0.2.78}
   - {name: Second, cidr: 198.51.100.128/25, mode: full, target: vpn, direct_source_ipv4: 192.0.2.79}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := compile.Compile(compile.Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Failover) != 1 || len(out.Failover[0].BoundDirect) != 2 {
-		t.Fatalf("want one failover chain with two bound policy selectors: %+v", out.Failover)
-	}
+	require.NoError(t, err)
+	require.Len(t, out.Failover, 1, "want one failover chain with two bound policy selectors: %+v", out.Failover)
+	require.Len(t, out.Failover[0].BoundDirect, 2, "want one failover chain with two bound policy selectors: %+v", out.Failover)
 	fc := out.Failover[0]
 	// Exercise the real compiled selectors without opening transparent listeners.
 	var core map[string]json.RawMessage
-	if err := json.Unmarshal(out.SingBox, &core); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &core))
 	delete(core, "inbounds")
 	delete(core, "route")
 	raw, err := json.Marshal(core)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d := New(Options{})
 	t.Cleanup(func() { _ = d.eng.Close() })
 	d.cfg = cfg
 	d.failover.setChainsLocked(out.Failover)
 	start := func() {
 		t.Helper()
-		if _, err := d.eng.Apply(raw); err != nil {
-			t.Fatal(err)
-		}
+		_, err := d.eng.Apply(raw)
+		require.NoError(t, err)
 	}
 	assertSelected := func(t *testing.T, member string) {
 		t.Helper()
 		read := func(group, want string) {
 			t.Helper()
 			o, _, ok := d.eng.Outbound(group)
-			if !ok {
-				t.Fatalf("no selector %q", group)
-			}
-			if got := o.(adapter.OutboundGroup).Selected("tcp").Tag(); got != want {
-				t.Errorf("selector %q chose %q, want %q", group, got, want)
-			}
+			require.True(t, ok, "no selector %q", group)
+			assert.Equal(t, want, o.(adapter.OutboundGroup).Selected("tcp").Tag(), "selector %q", group)
 		}
 		read(fc.Tag, member)
 		for _, variant := range fc.BoundDirect {
@@ -201,15 +166,11 @@ networks:
 	d.failover.health["vpn"].record(false, 0, "test failure", now.Add(-time.Hour))
 	d.switchLocked(now)
 	assertSelected(t, model.TargetDirect)
-	if d.failover.activeLocked(fc.ID) != model.TargetDirect {
-		t.Errorf("failover status should expose logical Direct, got %q", d.failover.activeLocked(fc.ID))
-	}
-	if err := d.eng.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if restarted, err := d.applyCoreLocked(context.Background(), raw); err != nil || !restarted {
-		t.Fatalf("core did not restart: restarted=%v, error=%v", restarted, err)
-	}
+	assert.Equal(t, model.TargetDirect, d.failover.activeLocked(fc.ID), "failover status should expose logical Direct")
+	require.NoError(t, d.eng.Close())
+	restarted, err := d.applyCoreLocked(context.Background(), raw)
+	require.NoError(t, err, "core did not restart: restarted=%v", restarted)
+	require.True(t, restarted, "core did not restart")
 	assertSelected(t, model.TargetDirect)
 	d.failover.healthLocked("vpn").record(true, 0, "", now)
 	d.switchLocked(now.Add(time.Hour))
@@ -223,9 +184,7 @@ networks:
 				Log       json.RawMessage  `json:"log"`
 				Outbounds []map[string]any `json:"outbounds"`
 			}
-			if err := json.Unmarshal(raw, &graph); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(raw, &graph))
 			for _, o := range graph.Outbounds {
 				if o["type"] != "selector" {
 					continue
@@ -237,22 +196,15 @@ networks:
 				}
 			}
 			broken, err := json.Marshal(graph)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := d.eng.Apply(broken); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			_, err = d.eng.Apply(broken)
+			require.NoError(t, err)
 			d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 			assertSelected(t, model.TargetDirect)
 			d.switchLocked(now.Add(time.Hour))
 			assertSelected(t, model.TargetDirect)
-			if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
-				t.Fatalf("failed transition advanced active member to %q", got)
-			}
-			if got := d.Status(t.Context()).Failover[fc.ID].Error; got != "" {
-				t.Errorf("successful rollback reported degraded status: %s", got)
-			}
+			require.Equal(t, model.TargetDirect, d.failover.activeLocked(fc.ID), "failed transition advanced active member")
+			assert.Empty(t, d.Status(t.Context()).Failover[fc.ID].Error, "successful rollback reported degraded status")
 		})
 	}
 
@@ -261,40 +213,32 @@ networks:
 			Log       json.RawMessage  `json:"log"`
 			Outbounds []map[string]any `json:"outbounds"`
 		}
-		if err := json.Unmarshal(raw, &graph); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(raw, &graph))
 		for _, o := range graph.Outbounds {
 			if o["tag"] == fc.BoundDirect[1].Tag {
 				o["outbounds"] = []string{"vpn"}
 			}
 		}
 		broken, err := json.Marshal(graph)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 		restarted, err := d.applyCoreLocked(context.Background(), broken)
-		if err == nil || !strings.Contains(err.Error(), "selector") || restarted || d.eng.Generation() != (engine.Generation{}) {
-			t.Errorf("failed restore admitted a generation: restarted=%v, error=%v", restarted, err)
-		}
-		if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
-			t.Errorf("failed restore overwrote previous active member: %q", got)
-		}
-		if restarted, err := d.applyCoreLocked(context.Background(), raw); err != nil || !restarted {
-			t.Fatalf("healthy graph was not restored: restarted=%v, error=%v", restarted, err)
-		}
+		assert.ErrorContains(t, err, "selector", "failed restore admitted a generation: restarted=%v", restarted)
+		assert.False(t, restarted, "failed restore admitted a generation")
+		assert.True(t, d.eng.Generation() == (engine.Generation{}), "failed restore admitted a generation")
+		assert.Equal(t, model.TargetDirect, d.failover.activeLocked(fc.ID), "failed restore overwrote previous active member")
+		restarted, err = d.applyCoreLocked(context.Background(), raw)
+		require.NoError(t, err, "healthy graph was not restored: restarted=%v", restarted)
+		require.True(t, restarted, "healthy graph was not restored")
 		assertSelected(t, model.TargetDirect)
 	})
 	t.Run("unchanged core keeps already active bound selections", func(t *testing.T) {
 		d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 		d.reselectWith(func(group, tag string) bool {
-			t.Errorf("unchanged failover unexpectedly selected %q on %q", tag, group)
+			assert.Failf(t, "unchanged failover unexpectedly selected", "%q on %q", tag, group)
 			return false
 		})
-		if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
-			t.Errorf("unchanged Apply lost active Direct: %q", got)
-		}
+		assert.Equal(t, model.TargetDirect, d.failover.activeLocked(fc.ID), "unchanged Apply lost active Direct")
 	})
 }
 
@@ -310,12 +254,9 @@ func TestSelectFailoverReportsFailedRollback(t *testing.T) {
 		state[group] = tag
 		return true
 	}, fc, model.TargetDirect, "vpn")
-	if err == nil || !strings.Contains(err.Error(), `cannot restore selector "first"`) {
-		t.Fatalf("rollback failure was not reported: %v", err)
-	}
-	if state["second"] != "second-direct" || state["shared"] != model.TargetDirect {
-		t.Fatalf("rollback failure should not prevent restoring other selectors: %v", state)
-	}
+	require.ErrorContains(t, err, `cannot restore selector "first"`, "rollback failure was not reported")
+	require.Equal(t, "second-direct", state["second"], "rollback failure should not prevent restoring other selectors: %v", state)
+	require.Equal(t, model.TargetDirect, state["shared"], "rollback failure should not prevent restoring other selectors: %v", state)
 }
 
 func TestFailoverRollbackDegraded(t *testing.T) {
@@ -341,34 +282,24 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 			ID: "vpn", Tag: "shared", Chain: []string{"vpn", "backup", "direct"}, BoundDirect: variants,
 		}})
 		d.failover.setActiveLocked("vpn", active)
-		if _, err := d.eng.Apply([]byte(graph)); err != nil {
-			t.Fatal(err)
-		}
+		_, err := d.eng.Apply([]byte(graph))
+		require.NoError(t, err)
 		return d
 	}
 	check := func(t *testing.T, d *Daemon, active string, degraded bool, want ...string) {
 		t.Helper()
 		for i, group := range []string{"first", "second", "shared"} {
 			o, _, ok := d.eng.Outbound(group)
-			if !ok {
-				t.Fatalf("no selector %q", group)
-			}
-			if got := o.(adapter.OutboundGroup).Selected("tcp").Tag(); got != want[i] {
-				t.Errorf("selector %q = %q, want %q", group, got, want[i])
-			}
+			require.True(t, ok, "no selector %q", group)
+			assert.Equal(t, want[i], o.(adapter.OutboundGroup).Selected("tcp").Tag(), "selector %q", group)
 		}
 		status, err := json.Marshal(d.Status(t.Context()).Failover["vpn"])
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		var info map[string]any
-		if err := json.Unmarshal(status, &info); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(status, &info))
 		message, _ := info["error"].(string)
-		if info["active"] != active || (message != "") != degraded {
-			t.Errorf("status = %s, want active %q, degraded %t", status, active, degraded)
-		}
+		assert.Equal(t, active, info["active"], "status = %s", status)
+		assert.Equal(t, degraded, message != "", "status = %s", status)
 	}
 	now := time.Now()
 	t.Run("unchanged logical Direct", func(t *testing.T) {
@@ -397,9 +328,7 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 		graph := strings.Replace(raw, `["first-direct","vpn","backup"]`, `["first-direct","backup"]`, 1)
 		d := setup(t, graph, "vpn", variants)
 		for _, group := range []string{"second", "shared"} {
-			if !d.eng.Select(group, "vpn") {
-				t.Fatalf("could not initialize selector %q", group)
-			}
+			require.True(t, d.eng.Select(group, "vpn"), "could not initialize selector %q", group)
 		}
 		d.cfg.DNS = model.DNS{Route: "connection", Connection: "vpn"}
 		results := map[string]probeResult{
@@ -411,16 +340,14 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 
 		d.reselectLocked() // Same core: reselection must not clear the fault.
 		check(t, d, "vpn", true, "backup", "vpn", "vpn")
-		if !d.eng.Select("second", "backup") {
-			t.Fatal("could not simulate another divergent selector")
-		}
+		require.True(t, d.eng.Select("second", "backup"), "could not simulate another divergent selector")
 		// During another inconclusive DNS cycle, retry the held VPN choice
 		// without waiting for a candidate or choosing Direct.
 		d.switchDNSRecoveryLocked(nil, now.Add(2*time.Second))
 		check(t, d, "vpn", true, "backup", "vpn", "vpn")
-		if restarted, err := d.applyCoreLocked(t.Context(), []byte(raw)); err != nil || !restarted {
-			t.Fatalf("healthy replacement: restarted=%v, error=%v", restarted, err)
-		}
+		restarted, err := d.applyCoreLocked(t.Context(), []byte(raw))
+		require.NoError(t, err, "healthy replacement: restarted=%v", restarted)
+		require.True(t, restarted, "healthy replacement")
 		check(t, d, "vpn", false, "vpn", "vpn", "vpn")
 	})
 }
@@ -431,7 +358,8 @@ func TestHealthVisibleWithoutFailoverChain(t *testing.T) {
 	d.failover.health["tt"] = &health{}
 	d.failover.health["tt"].record(false, 0, "timeout", time.Now())
 	_, hs := d.failoverInfoLocked()
-	if h, ok := hs["tt"]; !ok || h.OK || h.Error != "timeout" {
-		t.Fatalf("missing standalone profile health: %v", hs)
-	}
+	h, ok := hs["tt"]
+	require.True(t, ok, "missing standalone profile health: %v", hs)
+	require.False(t, h.OK, "missing standalone profile health: %v", hs)
+	require.Equal(t, "timeout", h.Error, "missing standalone profile health: %v", hs)
 }

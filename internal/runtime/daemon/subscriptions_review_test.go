@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +20,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSourceChangeDiscardsInFlightFetch(t *testing.T) {
@@ -38,36 +39,26 @@ func TestSourceChangeDiscardsInFlightFetch(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: feed.URL}}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	result := make(chan error, 1)
 	go func() { result <- d.RefreshSubscription(t.Context(), "feed") }()
 	select {
 	case <-started:
 	case err := <-result:
-		t.Fatalf("fetch ended before contacting the provider: %v", err)
+		require.FailNowf(t, "fetch ended before contacting the provider", "%v", err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("fetch did not contact the provider")
+		require.FailNow(t, "fetch did not contact the provider")
 	}
 	// Change away and back: URL comparison alone would accept the old fetch.
 	for _, url := range []string{"https://new.example/sub", feed.URL} {
 		next := d.Config()
 		next.Subscriptions[0].URL = url
-		if err := d.Apply(t.Context(), next); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.Apply(t.Context(), next))
 	}
 	resume <- struct{}{}
-	if err := <-result; !errors.Is(err, ErrStaleRevision) {
-		t.Fatalf("old source refresh must fail as stale: %v", err)
-	}
-	if cfg := d.Config(); len(cfg.SubscriptionMembers("feed")) != 0 {
-		t.Fatal("a fetch from a previous source generation installed members")
-	}
-	if st := d.subscriptions.subs["feed"]; st != nil {
-		t.Fatalf("an old response repopulated refresh state: %+v", st)
-	}
+	require.ErrorIs(t, <-result, ErrStaleRevision, "old source refresh must fail as stale")
+	require.Empty(t, d.Config().SubscriptionMembers("feed"), "a fetch from a previous source generation installed members")
+	require.Nil(t, d.subscriptions.subs["feed"], "an old response repopulated refresh state")
 }
 
 // A successful fetch that confirms the live list clears a superseded staged
@@ -84,12 +75,8 @@ func TestUnchangedFetchClearsSupersededPending(t *testing.T) {
 	d.cfg = cfg
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "withdrawn"}
-	if err := d.refreshSubscription(context.Background(), "feed", "periodic"); err != nil {
-		t.Fatal(err)
-	}
-	if st.pending != nil {
-		t.Fatal("a fetch confirming the live list must clear the superseded pending update")
-	}
+	require.NoError(t, d.refreshSubscription(context.Background(), "feed", "periodic"))
+	require.Nil(t, st.pending, "a fetch confirming the live list must clear the superseded pending update")
 }
 
 // A PUT whose base revision predates a background rotation is rejected, while
@@ -99,31 +86,22 @@ func TestStaleConfigRevisionRejected(t *testing.T) {
 	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	stale := d.Config()
 	stale.Revision += "-stale"
-	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
-		t.Fatalf("stale draft must be a conflict, got %v", err)
-	}
-	if d.Config().Revision != cfg.Revision {
-		t.Error("rejected draft changed the revision")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), stale), ErrStaleConfig, "stale draft must be a conflict")
+	assert.Equal(t, cfg.Revision, d.Config().Revision, "rejected draft changed the revision")
 
 	current := d.Config()
-	if err := d.Apply(t.Context(), current); err != nil {
-		t.Fatalf("current revision must apply: %v", err)
-	}
-	if got := d.Config().Revision; got == "" || got == cfg.Revision || got != current.Revision {
-		t.Fatalf("GET and the committed PUT must share the new revision: %q", got)
-	}
+	require.NoError(t, d.Apply(t.Context(), current), "current revision must apply")
+	got := d.Config().Revision
+	require.NotEmpty(t, got, "GET and the committed PUT must share the new revision")
+	require.NotEqual(t, cfg.Revision, got, "GET and the committed PUT must share the new revision")
+	require.Equal(t, current.Revision, got, "GET and the committed PUT must share the new revision")
 
 	legacy := d.Config()
 	legacy.Revision = ""
-	if err := d.Apply(t.Context(), legacy); err != nil {
-		t.Fatalf("revision-less write must stay allowed: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), legacy), "revision-less write must stay allowed")
 }
 
 // An applied configuration whose YAML write failed stays live, is reported as
@@ -132,9 +110,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	holdMemoryLimit(t)
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	// Block the write: the config path is a directory.
-	if err := os.Mkdir(cfgPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(cfgPath, 0o700))
 	runner := &watchdogRunner{missing: true}
 	d := newMemoryDaemon(t, cfgPath, runner)
 	t.Cleanup(d.shutdown)
@@ -147,50 +123,32 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: "pending"}
 	stale := d.Config()
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", stale.Revision, "pending"); !errors.Is(err, ErrConfigNotSaved) {
-		t.Fatalf("YAML write failure must surface after committing the update: %v", err)
-	}
+	require.ErrorIs(t, d.ApplyPendingSubscription(t.Context(), "feed", stale.Revision, "pending"), ErrConfigNotSaved, "YAML write failure must surface after committing the update")
 	applied := d.Config()
-	if applied.Revision == "" || applied.Revision == stale.Revision || d.live.Load().Revision != applied.Revision {
-		t.Fatalf("the unsaved runtime configuration still carries the old revision: %q", applied.Revision)
-	}
-	if st.pending != nil || st.lastUpdated.IsZero() || !d.apply.retiredTags[oldMember] {
-		t.Fatal("the applied list was not recorded as live")
-	}
-	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
-		t.Fatalf("draft loaded before an unsaved rotation was accepted: %v", err)
-	}
-	if st := d.Status(t.Context()); !st.SavePending {
-		t.Error("status must report the pending save")
-	}
+	require.NotEmpty(t, applied.Revision, "the unsaved runtime configuration still carries the old revision")
+	require.NotEqual(t, stale.Revision, applied.Revision, "the unsaved runtime configuration still carries the old revision")
+	require.Equal(t, applied.Revision, d.live.Load().Revision, "the unsaved runtime configuration still carries the old revision")
+	require.Nil(t, st.pending, "the applied list was not recorded as live")
+	require.False(t, st.lastUpdated.IsZero(), "the applied list was not recorded as live")
+	require.True(t, d.apply.retiredTags[oldMember], "the applied list was not recorded as live")
+	require.ErrorIs(t, d.Apply(t.Context(), stale), ErrStaleConfig, "draft loaded before an unsaved rotation was accepted")
+	assert.True(t, d.Status(t.Context()).SavePending, "status must report the pending save")
 
 	applies := runner.applyCalls
 	d.subscriptionTick(t.Context())
-	if !d.Status(t.Context()).SavePending {
-		t.Error("failed retry cleared the pending save")
-	}
+	assert.True(t, d.Status(t.Context()).SavePending, "failed retry cleared the pending save")
 
 	// Unblock the path; the next tick should only persist the live configuration.
-	if err := os.Remove(cfgPath); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(cfgPath))
 	d.subscriptionTick(t.Context())
 	persisted, err := configstore.Load(cfgPath)
-	if err != nil {
-		t.Fatalf("retry did not persist a valid config: %v", err)
-	}
-	if persisted.Revision != "" || len(persisted.Connections) != 1 || persisted.Connections[0].Link != linkA {
-		t.Fatalf("retry did not save just the new runtime list: %+v", persisted)
-	}
-	if d.Config().Revision != applied.Revision {
-		t.Fatal("writing an already live configuration changed its revision")
-	}
-	if runner.applyCalls != applies {
-		t.Errorf("persistence retries reapplied the firewall: restores=%d, want %d", runner.applyCalls, applies)
-	}
-	if st := d.Status(t.Context()); st.SavePending {
-		t.Error("status must clear the pending save after the retry")
-	}
+	require.NoError(t, err, "retry did not persist a valid config")
+	require.Empty(t, persisted.Revision, "retry did not save just the new runtime list: %+v", persisted)
+	require.Len(t, persisted.Connections, 1, "retry did not save just the new runtime list: %+v", persisted)
+	require.Equal(t, linkA, persisted.Connections[0].Link, "retry did not save just the new runtime list: %+v", persisted)
+	require.Equal(t, applied.Revision, d.Config().Revision, "writing an already live configuration changed its revision")
+	assert.Equal(t, applies, runner.applyCalls, "persistence retries reapplied the firewall")
+	assert.False(t, d.Status(t.Context()).SavePending, "status must clear the pending save after the retry")
 }
 
 // Removed connection IDs retire their tracker history and rule-set files once
@@ -203,9 +161,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 	d.cfg = cfg
 	memberID := cfg.SubscriptionMembers("feed")[0]
 	classFile := filepath.Join(dir, compile.FullClientRuleSetFilename(memberID))
-	if err := os.WriteFile(classFile, []byte(`{"version":1,"rules":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(classFile, []byte(`{"version":1,"rules":[]}`), 0o600))
 
 	client, inbound := net.Pipe()
 	defer client.Close()
@@ -222,48 +178,33 @@ func TestRetireRemovedConnections(t *testing.T) {
 	next.Connections = kept
 	d.trackRemovedConnectionsLocked(cfg, next)
 	d.retireRemovedLocked()
-	if !d.apply.retiredTags[memberID] {
-		t.Fatal("a removed tag with live flows must stay tracked")
-	}
-	if _, err := os.Stat(classFile); err != nil {
-		t.Error("class file removed while flows are live")
-	}
+	require.True(t, d.apply.retiredTags[memberID], "a removed tag with live flows must stay tracked")
+	_, err := os.Stat(classFile)
+	assert.NoError(t, err, "class file removed while flows are live")
 
 	flow.Close()
 	d.retireRemovedLocked()
-	if d.apply.retiredTags[memberID] {
-		t.Fatal("tag must retire after its last flow closes")
-	}
-	if _, err := os.Stat(classFile); !os.IsNotExist(err) {
-		t.Error("retired class file not removed")
-	}
+	require.False(t, d.apply.retiredTags[memberID], "tag must retire after its last flow closes")
+	_, err = os.Stat(classFile)
+	assert.True(t, os.IsNotExist(err), "retired class file not removed")
 
 	// Retirement must forget unused tags and keep class files of reintroduced
 	// connections, even if their old flow just closed.
 	d.trackRemovedConnectionsLocked(cfg, next)
-	if err := os.WriteFile(classFile, []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(classFile, []byte(`{}`), 0o600))
 	d.trackRemovedConnectionsLocked(next, &model.Config{Connections: []model.Connection{{ID: memberID}}})
 	d.retireRemovedLocked()
-	if len(d.apply.retiredTags) != 0 {
-		t.Fatalf("retirement should be complete: %v", d.apply.retiredTags)
-	}
-	if _, err := os.Stat(classFile); err != nil {
-		t.Errorf("retirement removed a reintroduced class: %v", err)
-	}
+	require.Empty(t, d.apply.retiredTags, "retirement should be complete")
+	_, err = os.Stat(classFile)
+	assert.NoError(t, err, "retirement removed a reintroduced class")
 
-	if err := os.Remove(classFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(classFile, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(classFile))
+	require.NoError(t, os.Mkdir(classFile, 0o700))
 	d.trackRemovedConnectionsLocked(cfg, next)
 	d.retireRemovedLocked()
-	if info, err := os.Stat(classFile); err != nil || !info.IsDir() {
-		t.Fatalf("retirement did not preserve the directory at the class path: %v", err)
-	}
+	info, err := os.Stat(classFile)
+	require.NoError(t, err, "retirement did not preserve the directory at the class path")
+	require.True(t, info.IsDir(), "retirement did not preserve the directory at the class path")
 }
 
 func startSubscriptionTestDaemon(t *testing.T, path string) *Daemon {
@@ -273,9 +214,8 @@ func startSubscriptionTestDaemon(t *testing.T, path string) *Daemon {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("startup: blocked=%t err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup")
 	return d
 }
 
@@ -284,25 +224,19 @@ func TestStartupIssuesDistinctRevisions(t *testing.T) {
 	path := writeSavedConfig(t, quietConfig(t))
 	d := startSubscriptionTestDaemon(t, path)
 	stale := d.Config()
-	if stale.Revision == "" || d.live.Load().Revision != stale.Revision {
-		t.Fatal("startup must publish a stamped snapshot")
-	}
+	require.NotEmpty(t, stale.Revision, "startup must publish a stamped snapshot")
+	require.Equal(t, stale.Revision, d.live.Load().Revision, "startup must publish a stamped snapshot")
 	changed := d.Config()
 	changed.API.NoTokenFrom = []string{"192.0.2.0/24"}
-	if err := d.Apply(t.Context(), changed); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), changed))
 	d.shutdown()
 	d = startSubscriptionTestDaemon(t, path)
-	if got := d.Config(); got.Revision == "" || got.Revision == stale.Revision || got.Revision == changed.Revision {
-		t.Fatalf("restart reused a previous runtime revision: %q", got.Revision)
-	}
-	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
-		t.Fatalf("a draft from before the restart was accepted: %v", err)
-	}
-	if len(d.Config().API.NoTokenFrom) != 1 {
-		t.Fatal("the rejected draft overwrote the persisted configuration")
-	}
+	got := d.Config()
+	require.NotEmpty(t, got.Revision, "restart reused a previous runtime revision")
+	require.NotEqual(t, stale.Revision, got.Revision, "restart reused a previous runtime revision")
+	require.NotEqual(t, changed.Revision, got.Revision, "restart reused a previous runtime revision")
+	require.ErrorIs(t, d.Apply(t.Context(), stale), ErrStaleConfig, "a draft from before the restart was accepted")
+	require.Len(t, d.Config().API.NoTokenFrom, 1, "the rejected draft overwrote the persisted configuration")
 }
 
 // A credential rotation changes the member ID; the operator's disabled
@@ -321,24 +255,16 @@ func TestRotationCarriesDisabledIntent(t *testing.T) {
 	// Rotate credentials on the same endpoint: the ID changes, disabled stays.
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
 	next, changed := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
-	if !changed {
-		t.Fatal("rotation must change the config")
-	}
+	require.True(t, changed, "rotation must change the config")
 	found := false
 	for _, cn := range next.Connections {
 		if cn.Subscription == "feed" && cn.Link == rotated {
 			found = true
-			if !cn.Disabled {
-				t.Error("disabled intent lost across credential rotation")
-			}
-			if cn.ID == disabledID {
-				t.Error("fixture did not rotate the ID")
-			}
+			assert.True(t, cn.Disabled, "disabled intent lost across credential rotation")
+			assert.NotEqual(t, disabledID, cn.ID, "fixture did not rotate the ID")
 		}
 	}
-	if !found {
-		t.Fatal("rotated member missing")
-	}
+	require.True(t, found, "rotated member missing")
 }
 
 // A manual selection remaps only on a unique endpoint match, and a disabled
@@ -362,12 +288,12 @@ func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
 	next, _ := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
 	s := next.Subscriptions[0]
-	if s.Mode != model.SubscriptionManual || s.Selected == "" || s.Selected == selected {
-		t.Fatalf("manual selection not remapped uniquely: %+v", s)
-	}
+	require.Equal(t, model.SubscriptionManual, s.Mode, "manual selection not remapped uniquely: %+v", s)
+	require.NotEmpty(t, s.Selected, "manual selection not remapped uniquely: %+v", s)
+	require.NotEqual(t, selected, s.Selected, "manual selection not remapped uniquely: %+v", s)
 	for _, cn := range next.Connections {
-		if cn.ID == s.Selected && !cn.Disabled {
-			t.Error("remapped manual selection must stay disabled (blocked)")
+		if cn.ID == s.Selected {
+			assert.True(t, cn.Disabled, "remapped manual selection must stay disabled (blocked)")
 		}
 	}
 }
@@ -392,15 +318,9 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: old.URL, Mode: model.SubscriptionAuto}}
 	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(cfgPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(cfgPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	require.NoError(t, os.Remove(cfgPath))
+	require.NoError(t, os.Mkdir(cfgPath, 0o700))
 	client, inbound := net.Pipe()
 	defer client.Close()
 	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
@@ -409,9 +329,7 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 
 	fetch := func() string {
 		t.Helper()
-		if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.RefreshSubscription(t.Context(), "feed"))
 		st := d.subscriptions.subs["feed"]
 		if st.pending == nil {
 			return ""
@@ -419,39 +337,26 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 		return st.pending.revision
 	}
 	first := fetch()
-	if first == "" || fetch() != first {
-		t.Fatal("identical downloads should keep the still-pending token")
-	}
+	require.NotEmpty(t, first, "identical downloads should keep the still-pending token")
+	require.Equal(t, first, fetch(), "identical downloads should keep the still-pending token")
 	unchanged := linkB
 	body.Store(&unchanged)
-	if fetch() != "" {
-		t.Fatal("provider withdrawal did not clear the staged list")
-	}
+	require.Empty(t, fetch(), "provider withdrawal did not clear the staged list")
 	body.Store(&initial)
 	second := fetch()
-	if second == "" || second == first {
-		t.Fatal("withdrawn and restaged content reused a token")
-	}
+	require.NotEmpty(t, second, "withdrawn and restaged content reused a token")
+	require.NotEqual(t, first, second, "withdrawn and restaged content reused a token")
 	d.subscriptions.subs["feed"].nextRetry = time.Now().Add(time.Hour)
 	next := d.Config()
 	next.Subscriptions[0].URL = replacement.URL
-	if err := d.Apply(t.Context(), next); !errors.Is(err, ErrConfigNotSaved) {
-		t.Fatalf("bad path should leave the new source live but unsaved: %v", err)
-	}
-	if st := d.subscriptions.subs["feed"]; st != nil {
-		t.Fatalf("old source state retained after the live commit: %+v", st)
-	}
-	if members := d.Config().SubscriptionMembers("feed"); len(members) != 0 {
-		t.Fatalf("old members remain live under the new URL: %v", members)
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), next), ErrConfigNotSaved, "bad path should leave the new source live but unsaved")
+	require.Nil(t, d.subscriptions.subs["feed"], "old source state retained after the live commit")
+	require.Empty(t, d.Config().SubscriptionMembers("feed"), "old members remain live under the new URL")
 	d.subscriptionTick(t.Context())
 	pending := d.Status(t.Context()).Subscriptions["feed"].PendingRevision
-	if pending == "" || pending == second {
-		t.Fatalf("replacement source should stage a new token, got %q", pending)
-	}
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, second); !errors.Is(err, ErrStaleRevision) {
-		t.Fatalf("old source token authorized the new source: %v", err)
-	}
+	require.NotEmpty(t, pending, "replacement source should stage a new token")
+	require.NotEqual(t, second, pending, "replacement source should stage a new token")
+	require.ErrorIs(t, d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, second), ErrStaleRevision, "old source token authorized the new source")
 }
 
 func TestForceConfirmationRejectsUnrelatedConfigChange(t *testing.T) {
@@ -461,37 +366,29 @@ func TestForceConfirmationRejectsUnrelatedConfigChange(t *testing.T) {
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
 	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: d.nextRevisionLocked()}
 	confirmed := d.Status(t.Context())
 	pending := confirmed.Subscriptions["feed"].PendingRevision
-	if confirmed.ConfigRevision == "" || pending == "" {
-		t.Fatal("missing confirmation revisions")
-	}
+	require.NotEmpty(t, confirmed.ConfigRevision, "missing confirmation revisions")
+	require.NotEmpty(t, pending, "missing confirmation revisions")
 
 	next := d.Config()
 	next.API.NoTokenFrom = []string{"192.0.2.0/24"}
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
-	if current := d.Status(t.Context()); current.ConfigRevision == confirmed.ConfigRevision || current.Subscriptions["feed"].PendingRevision != pending {
-		t.Fatal("unrelated edit must change only the config token")
-	}
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", confirmed.ConfigRevision, pending); !errors.Is(err, ErrStaleRevision) {
-		t.Fatalf("old config authorized a forced apply: %v", err)
-	}
-	if len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkB || st.pending == nil {
-		t.Fatal("stale confirmation changed the working or pending list")
-	}
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, pending); err != nil {
-		t.Fatalf("fresh confirmation rejected: %v", err)
-	}
-	if len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkA || st.pending != nil || len(d.cfg.API.NoTokenFrom) != 1 {
-		t.Fatal("forced apply did not preserve the unrelated configuration change")
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
+	current := d.Status(t.Context())
+	require.NotEqual(t, confirmed.ConfigRevision, current.ConfigRevision, "unrelated edit must change only the config token")
+	require.Equal(t, pending, current.Subscriptions["feed"].PendingRevision, "unrelated edit must change only the config token")
+	require.ErrorIs(t, d.ApplyPendingSubscription(t.Context(), "feed", confirmed.ConfigRevision, pending), ErrStaleRevision, "old config authorized a forced apply")
+	require.Len(t, d.cfg.Connections, 1, "stale confirmation changed the working or pending list")
+	require.Equal(t, linkB, d.cfg.Connections[0].Link, "stale confirmation changed the working or pending list")
+	require.NotNil(t, st.pending, "stale confirmation changed the working or pending list")
+	require.NoError(t, d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, pending), "fresh confirmation rejected")
+	require.Len(t, d.cfg.Connections, 1, "forced apply did not preserve the unrelated configuration change")
+	require.Equal(t, linkA, d.cfg.Connections[0].Link, "forced apply did not preserve the unrelated configuration change")
+	require.Nil(t, st.pending, "forced apply did not preserve the unrelated configuration change")
+	require.Len(t, d.cfg.API.NoTokenFrom, 1, "forced apply did not preserve the unrelated configuration change")
 }
 
 func TestURLChangeFetchesAfterRestartWithoutAutoUpdate(t *testing.T) {
@@ -507,26 +404,21 @@ func TestURLChangeFetchesAfterRestartWithoutAutoUpdate(t *testing.T) {
 	d := startSubscriptionTestDaemon(t, path)
 	next := d.Config()
 	next.Subscriptions[0].URL = feed.URL
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 	d.shutdown()
 	d = startSubscriptionTestDaemon(t, path)
 	before := d.Config()
-	if sub := before.SubscriptionByID("feed"); sub.URL != feed.URL || sub.AutoUpdate || !sub.SelectionRequired || sub.Selected != "" {
-		t.Fatalf("replacement source settings did not persist: %+v", sub)
-	}
-	if members := before.SubscriptionMembers("feed"); len(members) != 0 {
-		t.Fatalf("restart resurrected members from the old source: %v", members)
-	}
+	sub := before.SubscriptionByID("feed")
+	require.Equal(t, feed.URL, sub.URL, "replacement source settings did not persist: %+v", sub)
+	require.False(t, sub.AutoUpdate, "replacement source settings did not persist: %+v", sub)
+	require.True(t, sub.SelectionRequired, "replacement source settings did not persist: %+v", sub)
+	require.Empty(t, sub.Selected, "replacement source settings did not persist: %+v", sub)
+	require.Empty(t, before.SubscriptionMembers("feed"), "restart resurrected members from the old source")
 	d.subscriptionTick(t.Context())
 	after := d.Config()
-	if len(after.Connections) != 1 || after.Connections[0].Link != linkB {
-		t.Fatalf("replacement source did not fetch without auto-update: %+v", after.Connections)
-	}
-	if got := d.Status(t.Context()).Subscriptions["feed"].Active; got != model.TargetBlock {
-		t.Fatalf("replacing the source silently released the manual pin: %q", got)
-	}
+	require.Len(t, after.Connections, 1, "replacement source did not fetch without auto-update: %+v", after.Connections)
+	require.Equal(t, linkB, after.Connections[0].Link, "replacement source did not fetch without auto-update: %+v", after.Connections)
+	require.Equal(t, model.TargetBlock, d.Status(t.Context()).Subscriptions["feed"].Active, "replacing the source silently released the manual pin")
 }
 
 func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
@@ -554,13 +446,13 @@ func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
 				}
 			}
 			next, changed := members.Refresh(cfg, "feed", parseServers(t, tt.next...))
-			if s := next.SubscriptionByID("feed"); !changed || s.Mode != model.SubscriptionManual || !s.SelectionRequired || s.Selected != "" {
-				t.Fatalf("non-unique or changed profile must not get the old pin: %+v", s)
-			}
+			s := next.SubscriptionByID("feed")
+			require.True(t, changed, "non-unique or changed profile must not get the old pin: %+v", s)
+			require.Equal(t, model.SubscriptionManual, s.Mode, "non-unique or changed profile must not get the old pin: %+v", s)
+			require.True(t, s.SelectionRequired, "non-unique or changed profile must not get the old pin: %+v", s)
+			require.Empty(t, s.Selected, "non-unique or changed profile must not get the old pin: %+v", s)
 			for _, cn := range next.Connections {
-				if cn.Disabled {
-					t.Errorf("ambiguous rotation transferred disabled state to %q", cn.ID)
-				}
+				assert.False(t, cn.Disabled, "ambiguous rotation transferred disabled state to %q", cn.ID)
 			}
 		})
 	}
@@ -579,24 +471,19 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
-	if err := d.RefreshSubscription(t.Context(), "feed"); err == nil {
-		t.Fatal("fixture should fail the activation preflight")
-	}
+	require.Error(t, d.RefreshSubscription(t.Context(), "feed"), "fixture should fail the activation preflight")
 	st := d.subscriptions.subs["feed"]
 	retry, failures := st.nextApplyRetry, st.applyFailures
-	if st.pending == nil || st.pending.revision == "" || failures != 1 || !time.Now().Before(retry) {
-		t.Fatal("transient failure must keep the staged list and set backoff")
-	}
+	require.NotNil(t, st.pending, "transient failure must keep the staged list and set backoff")
+	require.NotEmpty(t, st.pending.revision, "transient failure must keep the staged list and set backoff")
+	require.Equal(t, 1, failures, "transient failure must keep the staged list and set backoff")
+	require.True(t, time.Now().Before(retry), "transient failure must keep the staged list and set backoff")
 	pendingRevision := st.pending.revision
-	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatalf("an identical re-fetch must not retry activation yet: %v", err)
-	}
-	if st.pending == nil || st.pending.revision != pendingRevision {
-		t.Fatal("identical re-fetch invalidated the pending confirmation")
-	}
-	if !st.nextApplyRetry.Equal(retry) || st.applyFailures != failures {
-		t.Fatal("re-fetching identical content consumed an extra apply attempt")
-	}
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed"), "an identical re-fetch must not retry activation yet")
+	require.NotNil(t, st.pending, "identical re-fetch invalidated the pending confirmation")
+	require.Equal(t, pendingRevision, st.pending.revision, "identical re-fetch invalidated the pending confirmation")
+	require.True(t, st.nextApplyRetry.Equal(retry), "re-fetching identical content consumed an extra apply attempt")
+	require.Equal(t, failures, st.applyFailures, "re-fetching identical content consumed an extra apply attempt")
 }
 
 func TestFirstListStagedWithoutAutoUpdateDoesNotRefetch(t *testing.T) {
@@ -611,9 +498,7 @@ func TestFirstListStagedWithoutAutoUpdateDoesNotRefetch(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, Mode: model.SubscriptionAuto}}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	client, inbound := net.Pipe()
 	defer client.Close()
 	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
@@ -622,18 +507,18 @@ func TestFirstListStagedWithoutAutoUpdateDoesNotRefetch(t *testing.T) {
 
 	d.subscriptionTick(t.Context())
 	pending := d.Status(t.Context()).Subscriptions["feed"].PendingRevision
-	if pending == "" || fetches.Load() != 1 {
-		t.Fatal("first fetch must stage the initial list while traffic is active")
-	}
+	require.NotEmpty(t, pending, "first fetch must stage the initial list while traffic is active")
+	require.Equal(t, int32(1), fetches.Load(), "first fetch must stage the initial list while traffic is active")
 	d.subscriptionTick(t.Context())
-	if got := d.Status(t.Context()).Subscriptions["feed"].PendingRevision; got != pending || fetches.Load() != 1 {
-		t.Fatal("the staged first list was fetched again without auto-update")
-	}
+	require.Equal(t, pending, d.Status(t.Context()).Subscriptions["feed"].PendingRevision, "the staged first list was fetched again without auto-update")
+	require.Equal(t, int32(1), fetches.Load(), "the staged first list was fetched again without auto-update")
 	_ = flow.Close()
 	d.subscriptionTick(t.Context())
-	if st := d.Status(t.Context()).Subscriptions["feed"]; st.Pending || st.Error != "" || fetches.Load() != 1 || len(d.cfg.SubscriptionMembers("feed")) != 1 {
-		t.Fatalf("idle retry must apply the first list without refetching: %+v", st)
-	}
+	st := d.Status(t.Context()).Subscriptions["feed"]
+	require.False(t, st.Pending, "idle retry must apply the first list without refetching: %+v", st)
+	require.Empty(t, st.Error, "idle retry must apply the first list without refetching: %+v", st)
+	require.Equal(t, int32(1), fetches.Load(), "idle retry must apply the first list without refetching: %+v", st)
+	require.Len(t, d.cfg.SubscriptionMembers("feed"), 1, "idle retry must apply the first list without refetching: %+v", st)
 }
 
 func TestUnsafeSavedSubscriptionLeavesManagementAvailable(t *testing.T) {
@@ -659,26 +544,21 @@ func TestUnsafeSavedSubscriptionLeavesManagementAvailable(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
-	}
-	if runner.jumps[stale] || d.Status(t.Context()).Firewall {
-		t.Fatal("unsafe saved profile left interception active")
-	}
+	require.NoError(t, err, "expected management-only startup")
+	require.NotNil(t, blocked, "expected management-only startup")
+	require.False(t, runner.jumps[stale], "unsafe saved profile left interception active")
+	require.False(t, d.Status(t.Context()).Firewall, "unsafe saved profile left interception active")
 	draft := d.Config()
-	if draft == nil || draft.Revision == "" || len(draft.Connections) != 1 {
-		t.Fatal("management did not receive the original configuration and revision")
-	}
+	require.NotNil(t, draft, "management did not receive the original configuration and revision")
+	require.NotEmpty(t, draft.Revision, "management did not receive the original configuration and revision")
+	require.Len(t, draft.Connections, 1, "management did not receive the original configuration and revision")
 	draft.Subscriptions[0].Disabled = true
-	if err := d.Apply(t.Context(), draft); err != nil {
-		t.Fatalf("could not recover by disabling the subscription: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), draft), "could not recover by disabling the subscription")
 	select {
 	case <-blocked:
 	default:
-		t.Fatal("successful Apply did not release management-only startup")
+		require.FailNow(t, "successful Apply did not release management-only startup")
 	}
-	if !d.Status(t.Context()).Firewall || !d.Config().Subscriptions[0].Disabled {
-		t.Fatal("recovery did not activate the corrected configuration")
-	}
+	require.True(t, d.Status(t.Context()).Firewall, "recovery did not activate the corrected configuration")
+	require.True(t, d.Config().Subscriptions[0].Disabled, "recovery did not activate the corrected configuration")
 }

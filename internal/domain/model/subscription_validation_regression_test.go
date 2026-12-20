@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestSubscriptionDiagnosticsOrderAndMultiplicity(t *testing.T) {
 	c := &Config{}
@@ -64,9 +68,7 @@ func TestSubscriptionDiagnosticsOrderAndMultiplicity(t *testing.T) {
   connections[1] "orphan": fallback cannot target subscription member "member"; target the subscription instead
   connections[1] "orphan": fallback cannot target subscription member "member"; target the subscription instead
   subscriptions[4] "feed": selected "outsider" must be a member connection`
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Fatalf("Validate() =\n%v\nwant:\n%s", err, want)
-	}
+	require.EqualError(t, c.Validate(), want)
 }
 
 func TestSubscriptionRefreshMinimum(t *testing.T) {
@@ -82,9 +84,7 @@ func TestSubscriptionRefreshMinimum(t *testing.T) {
 			c := subscriptionConfig()
 			c.Subscriptions[0].AutoUpdate = tt.autoUpdate
 			c.Subscriptions[0].RefreshInterval = tt.interval
-			if err := c.Validate(); err != nil {
-				t.Fatalf("Validate() rejected refresh interval %d: %v", tt.interval, err)
-			}
+			require.NoError(t, c.Validate(), "Validate() rejected refresh interval %d", tt.interval)
 		})
 	}
 }

@@ -4,12 +4,12 @@ import (
 	"context"
 	"net/http"
 	"runtime/debug"
-	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 // These tests observe process-wide state and must not run in parallel.
@@ -28,26 +28,16 @@ func TestDemoMemoryLimitPreservedWithoutRuntimeChange(t *testing.T) {
 	d := demo.New(cfg)
 	next := d.Config()
 	next.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
-	if err := d.Apply(context.Background(), next); err != nil {
-		t.Fatal(err)
-	}
-	if got := d.Config().System.MemoryLimitMiB; got == nil || *got != 400 {
-		t.Fatalf("demo dropped the memory limit: %v", got)
-	}
-	if debug.SetMemoryLimit(-1) != before {
-		t.Fatal("demo changed the process memory limit")
-	}
+	require.NoError(t, d.Apply(context.Background(), next))
+	got := d.Config().System.MemoryLimitMiB
+	require.NotNil(t, got, "demo dropped the memory limit")
+	require.Equal(t, model.MemoryLimitMiB(400), *got, "demo dropped the memory limit")
+	require.Equal(t, before, debug.SetMemoryLimit(-1), "demo changed the process memory limit")
 	cleared := d.Config()
 	cleared.System.MemoryLimitMiB = nil
-	if err := d.Apply(context.Background(), cleared); err != nil {
-		t.Fatal(err)
-	}
-	if d.Config().System.MemoryLimitMiB != nil {
-		t.Fatal("demo kept a cleared memory limit")
-	}
-	if debug.SetMemoryLimit(-1) != before {
-		t.Fatal("demo changed the process memory limit")
-	}
+	require.NoError(t, d.Apply(context.Background(), cleared))
+	require.Nil(t, d.Config().System.MemoryLimitMiB, "demo kept a cleared memory limit")
+	require.Equal(t, before, debug.SetMemoryLimit(-1), "demo changed the process memory limit")
 }
 
 // PUT /api/config is the only memory-limit route and still requires authentication.
@@ -61,30 +51,20 @@ func TestConfigRoutePreservesMemoryLimit(t *testing.T) {
 	h := s.Handler()
 
 	body := `{"system":{"memory_limit_mib":400}}`
-	if w := do(t, h, "PUT", "/api/config", body, "", lan); w.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated put: %d", w.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, do(t, h, "PUT", "/api/config", body, "", lan).Code, "unauthenticated put")
 	w := do(t, h, "PUT", "/api/config", body, "secret", lan)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"memory_limit_mib":400`) {
-		t.Fatalf("put: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "put: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"memory_limit_mib":400`)
 	w = do(t, h, "GET", "/api/config", "", "secret", lan)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"memory_limit_mib":400`) {
-		t.Fatalf("get: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "get: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"memory_limit_mib":400`)
 	w = do(t, h, "PUT", "/api/config", `{"system":{"memory_limit_mib":0}}`, "secret", lan)
-	if w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("zero accepted: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, "zero accepted: %s", w.Body)
 	w = do(t, h, "GET", "/api/config", "", "secret", lan)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"memory_limit_mib":400`) {
-		t.Fatalf("rejected put changed the stored limit: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "rejected put changed the stored limit: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"memory_limit_mib":400`)
 	w = do(t, h, "PUT", "/api/config", `{"system":{"memory_limit_mib":null}}`, "secret", lan)
-	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "memory_limit_mib") {
-		t.Fatalf("clear: %d %s", w.Code, w.Body)
-	}
-	if debug.SetMemoryLimit(-1) != before {
-		t.Fatal("config route changed the process memory limit")
-	}
+	require.Equal(t, http.StatusOK, w.Code, "clear: %s", w.Body)
+	require.NotContains(t, w.Body.String(), "memory_limit_mib")
+	require.Equal(t, before, debug.SetMemoryLimit(-1), "config route changed the process memory limit")
 }

@@ -6,8 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTCheckRejectsConflictingPolicyRoute(t *testing.T) {
@@ -17,16 +19,13 @@ func TestNFTCheckRejectsConflictingPolicyRoute(t *testing.T) {
 	run := func(name string, args ...string) string {
 		t.Helper()
 		out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %v: %v: %s", name, args, err, out)
-		}
+		require.NoError(t, err, "%s %v: %s", name, args, out)
 		return string(out)
 	}
 	run("ip", "-4", "route", "add", "blackhole", "default", "table", "121")
 	t.Cleanup(func() {
-		if out, err := exec.Command("ip", "-4", "route", "del", "blackhole", "default", "table", "121").CombinedOutput(); err != nil {
-			t.Errorf("remove test route: %v: %s", err, out)
-		}
+		out, err := exec.Command("ip", "-4", "route", "del", "blackhole", "default", "table", "121").CombinedOutput()
+		assert.NoError(t, err, "remove test route: %s", out)
 	})
 	// The conflicting default occupies the same kernel slot as the desired
 	// local /0, even though no matching policy rule exists yet.
@@ -41,22 +40,18 @@ case "$*" in
   *) exit 99 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "nft"), []byte(nft), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nft"), []byte(nft), 0o700))
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	path, rules := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "rules")
 	raw := "firewall: {backend: nftables}\nintercept: {mode: tproxy, fwmark: 16384, route_table: 121}\n"
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
 	stdout, stderr, code := runKeenproxy(t, "-check-nft", "-config", path, "-rule-sets", rules)
-	if code != 1 || stdout != "" || !strings.Contains(stderr, "TPROXY policy routing") || !strings.Contains(stderr, "table 121") {
-		t.Errorf("check-nft exit=%d, stdout=%q, stderr=%q; want route conflict", code, stdout, stderr)
-	}
-	if run("ip", "-4", "route", "show", "table", "121") != beforeRoute || run("ip", "-4", "rule", "show") != beforeRules {
-		t.Error("check-nft changed routing state")
-	}
+	assert.Equal(t, 1, code, "check-nft stdout=%q stderr=%q; want route conflict", stdout, stderr)
+	assert.Empty(t, stdout, "check-nft stderr=%q; want route conflict", stderr)
+	assert.Contains(t, stderr, "TPROXY policy routing", "check-nft want route conflict")
+	assert.Contains(t, stderr, "table 121", "check-nft want route conflict")
+	assert.Equal(t, beforeRoute, run("ip", "-4", "route", "show", "table", "121"), "check-nft changed routing state")
+	assert.Equal(t, beforeRules, run("ip", "-4", "rule", "show"), "check-nft changed routing state")
 	assertUntouched(t, path, raw)
 	assertAbsent(t, rules)
 }

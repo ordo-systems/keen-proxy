@@ -7,6 +7,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
@@ -34,23 +36,30 @@ func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
 	}, "", now)
 
 	_, status := d.failoverInfoLocked()
-	if _, ok := status["unprobed"]; ok || len(status) != 3 {
-		t.Errorf("unprobed connection gained status: %+v", status)
-	}
-	if got := status["previous"]; !got.OK || !got.Unknown || got.Since != since || got.Checked != lastCheck ||
-		got.Latency != 12 || got.Error != "" || got.ProbeError != "inconclusive" || got.ProbeChecked != now {
-		t.Errorf("inconclusive cycle overwrote confirmed health or lost its diagnostic: %+v", got)
-	}
-	if got := status["new"]; !got.OK || got.Unknown || got.Since != now || got.Checked != now || got.Latency != 8 {
-		t.Errorf("new confirmed health was not published: %+v", got)
-	}
-	if d.failover.healthLocked("previous") != old || d.failover.healthLocked("disabled") != disabled || disabled.checked != lastCheck ||
-		len(d.failover.health) != 3 || d.failover.healthLocked("removed") != nil || d.failover.healthLocked("unprobed") != nil {
-		t.Errorf("cycle replaced existing health or admitted an ineligible connection")
-	}
-	if d.failover.dnsRecovery != (dnsRecovery{}) {
-		t.Errorf("normal cycle with no eligible DNS recovery chain retained a stale timer: %+v", d.failover.dnsRecovery)
-	}
+	assert.NotContains(t, status, "unprobed", "unprobed connection gained status: %+v", status)
+	assert.Len(t, status, 3, "status: %+v", status)
+	prev := status["previous"]
+	assert.True(t, prev.OK, "inconclusive cycle overwrote confirmed health: %+v", prev)
+	assert.True(t, prev.Unknown, "inconclusive cycle lost unknown flag: %+v", prev)
+	assert.Equal(t, since, prev.Since, "inconclusive cycle overwrote since: %+v", prev)
+	assert.Equal(t, lastCheck, prev.Checked, "inconclusive cycle overwrote checked: %+v", prev)
+	assert.Equal(t, int64(12), prev.Latency, "inconclusive cycle overwrote latency: %+v", prev)
+	assert.Empty(t, prev.Error, "inconclusive cycle overwrote error: %+v", prev)
+	assert.Equal(t, "inconclusive", prev.ProbeError, "inconclusive cycle lost diagnostic: %+v", prev)
+	assert.Equal(t, now, prev.ProbeChecked, "inconclusive cycle lost probe timestamp: %+v", prev)
+	added := status["new"]
+	assert.True(t, added.OK, "new confirmed health was not published: %+v", added)
+	assert.False(t, added.Unknown, "new confirmed health was not published: %+v", added)
+	assert.Equal(t, now, added.Since, "new confirmed health was not published: %+v", added)
+	assert.Equal(t, now, added.Checked, "new confirmed health was not published: %+v", added)
+	assert.Equal(t, int64(8), added.Latency, "new confirmed health was not published: %+v", added)
+	assert.Same(t, old, d.failover.healthLocked("previous"), "cycle replaced existing health")
+	assert.Same(t, disabled, d.failover.healthLocked("disabled"), "cycle replaced disabled health")
+	assert.Equal(t, lastCheck, disabled.checked, "cycle updated disabled health")
+	assert.Len(t, d.failover.health, 3, "cycle admitted an ineligible connection")
+	assert.Nil(t, d.failover.healthLocked("removed"), "cycle admitted removed connection")
+	assert.Nil(t, d.failover.healthLocked("unprobed"), "cycle admitted unprobed connection")
+	assert.Equal(t, dnsRecovery{}, d.failover.dnsRecovery, "normal cycle with no eligible DNS recovery chain retained a stale timer")
 }
 
 func commitRecoveryFixture(revision string, stale time.Time) *Daemon {
@@ -98,30 +107,26 @@ func TestFailoverCycleCommitRecoveryEvidence(t *testing.T) {
 			d := commitRecoveryFixture(tt.current, stale)
 			if tt.validMembers {
 				members := probeMembers(d.cfg)
-				if len(members) != len(tt.results) {
-					t.Fatalf("control results = %v, probeMembers = %v", tt.results, members)
-				}
+				require.Len(t, tt.results, len(members), "control results = %v, probeMembers = %v", tt.results, members)
 				for _, id := range members {
-					if _, ok := tt.results[id]; !ok {
-						t.Fatalf("control result missing probe member %q", id)
-					}
+					require.Contains(t, tt.results, id, "control result missing probe member %q", id)
 				}
 			}
 			d.mu.Lock()
 			d.commitProbeResultsLocked(tt.results, tt.probe, now)
 			d.mu.Unlock()
 
-			if d.failover.dnsRecovery != (dnsRecovery{active: "a", since: now}) {
-				t.Errorf("timer = %+v, want normal active failure", d.failover.dnsRecovery)
+			assert.Equal(t, dnsRecovery{active: "a", since: now}, d.failover.dnsRecovery, "want normal active failure")
+			assert.Len(t, d.failover.health, tt.wantHealth, "health = %+v", d.failover.health)
+			if h := d.failover.healthLocked("a"); assert.NotNil(t, h, "health = %+v", d.failover.health) {
+				assert.True(t, h.known)
+				assert.False(t, h.ok)
+				assert.Equal(t, now, h.checked)
 			}
-			if h := d.failover.healthLocked("a"); len(d.failover.health) != tt.wantHealth || h == nil || !h.known || h.ok || h.checked != now {
-				t.Errorf("health = %+v, want %d with confirmed active failure", d.failover.health, tt.wantHealth)
-			}
-			if d.failover.healthLocked("feed-off") != nil || d.failover.healthLocked("removed") != nil {
-				t.Errorf("ineligible recovery evidence published health: %+v", d.failover.health)
-			}
-			if tt.validMembers && d.failover.healthLocked("feed-on") == nil {
-				t.Error("eligible feed control was not published")
+			assert.Nil(t, d.failover.healthLocked("feed-off"), "ineligible recovery evidence published health: %+v", d.failover.health)
+			assert.Nil(t, d.failover.healthLocked("removed"), "ineligible recovery evidence published health: %+v", d.failover.health)
+			if tt.validMembers {
+				assert.NotNil(t, d.failover.healthLocked("feed-on"), "eligible feed control was not published")
 			}
 		})
 	}

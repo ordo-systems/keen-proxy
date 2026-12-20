@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"reflect"
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 )
@@ -31,9 +32,7 @@ func TestGeoDNSAnswerCandidatesRegression(t *testing.T) {
 			want = append(want, netip.MustParseAddr(address))
 		}
 		q := dns.Question{Name: origin, Qtype: kind, Qclass: dns.ClassINET}
-		if got := geosrs.AnswerIPs(q, answer); !reflect.DeepEqual(got, want) {
-			t.Fatalf("answer candidates = %v, want %v", got, want)
-		}
+		require.Equal(t, want, geosrs.AnswerIPs(q, answer), "answer candidates")
 	}
 
 	t.Run("empty", func(t *testing.T) {
@@ -196,15 +195,11 @@ func TestGeoDownloadInputChangesRegression(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(next)
 			}
-			if got := geoDownloadChanged(prev, next); got != tc.want {
-				t.Fatalf("download policy changed = %t, want %t", got, tc.want)
-			}
+			require.Equal(t, tc.want, geoDownloadChanged(prev, next), "download policy changed")
 		})
 	}
 	t.Run("no_previous_policy", func(t *testing.T) {
-		if !geoDownloadChanged(nil, config(model.TargetDirect)) {
-			t.Fatal("first policy was not recognized as a change")
-		}
+		require.True(t, geoDownloadChanged(nil, config(model.TargetDirect)), "first policy was not recognized as a change")
 	})
 	t.Run("subscription_route_changes", func(t *testing.T) {
 		subConfig := func() *model.Config {
@@ -246,9 +241,7 @@ func TestGeoDownloadInputChangesRegression(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				prev, next := subConfig(), subConfig()
 				tc.edit(next)
-				if got := geoDownloadChanged(prev, next); got != tc.want {
-					t.Fatalf("download policy changed = %t, want %t", got, tc.want)
-				}
+				require.Equal(t, tc.want, geoDownloadChanged(prev, next), "download policy changed")
 			})
 		}
 	})

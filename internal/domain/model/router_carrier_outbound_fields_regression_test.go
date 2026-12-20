@@ -2,10 +2,11 @@ package model
 
 import (
 	"fmt"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRouterCarrierOutboundFieldValidation(t *testing.T) {
@@ -20,46 +21,40 @@ func TestRouterCarrierOutboundFieldValidation(t *testing.T) {
 		cfg.Defaults()
 		err := cfg.Validate()
 		want := newOutbound()
-		if got := cfg.Connections[0].Outbound; !reflect.DeepEqual(got, want) || !reflect.DeepEqual(outbound, want) {
-			t.Errorf("validation changed raw outbound: configured %#v, input %#v, want %#v", got, outbound, want)
-		}
+		assert.Equal(t, want, cfg.Connections[0].Outbound, "validation changed configured raw outbound")
+		assert.Equal(t, want, outbound, "validation changed input raw outbound")
 		return err
 	}
 	check := func(t *testing.T, err error, first, fields, last []string) {
 		t.Helper()
-		if err == nil {
-			t.Fatal("expected invalid outbound to be rejected")
-		}
+		require.Error(t, err, "expected invalid outbound to be rejected")
 		lines := strings.Split(err.Error(), "\n  ")
-		if len(lines) != 1+len(first)+len(fields)+len(last) || lines[0] != "invalid configuration:" {
-			t.Fatalf("unexpected diagnostics: %v", err)
-		}
+		require.Len(t, lines, 1+len(first)+len(fields)+len(last), "unexpected diagnostics: %v", err)
+		require.Equal(t, "invalid configuration:", lines[0], "unexpected diagnostics: %v", err)
 		lines = lines[1:]
 		for i, line := range lines {
-			if !strings.HasPrefix(line, prefix) {
-				t.Fatalf("unexpected diagnostic source: %q", line)
-			}
+			require.True(t, strings.HasPrefix(line, prefix), "unexpected diagnostic source: %q", line)
 			lines[i] = strings.TrimPrefix(line, prefix)
 		}
 		// Field diagnostics follow Go map iteration; the surrounding checks do not.
 		middle := lines[len(first) : len(lines)-len(last)]
-		slices.Sort(middle)
-		slices.Sort(fields)
-		if !slices.Equal(lines[:len(first)], first) || !slices.Equal(middle, fields) || !slices.Equal(lines[len(lines)-len(last):], last) {
-			t.Errorf("diagnostics = %q; want %q followed by fields %q then %q", lines, first, fields, last)
+		if len(first) > 0 {
+			assert.Equal(t, first, lines[:len(first)], "leading diagnostics")
+		}
+		assert.ElementsMatch(t, fields, middle, "field diagnostics")
+		if len(last) > 0 {
+			assert.Equal(t, last, lines[len(lines)-len(last):], "trailing diagnostics")
 		}
 	}
 
 	t.Run("canonical_unreserved_keys", func(t *testing.T) {
-		if err := validate(t, func() map[string]any {
+		require.NoError(t, validate(t, func() map[string]any {
 			return map[string]any{
 				"type": "socks", "server": "2001:db8::10", "server_port": 1080,
 				"udp_over_tcp": map[string]any{"enabled": true, "version": 2},
 				"":             nil, "az09_": []any{"unchanged"},
 			}
-		}); err != nil {
-			t.Fatalf("canonical unreserved keys were rejected: %v", err)
-		}
+		}), "canonical unreserved keys were rejected")
 	})
 
 	t.Run("aliases_and_noncanonical_keys", func(t *testing.T) {

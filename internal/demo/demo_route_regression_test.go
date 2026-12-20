@@ -10,6 +10,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoRouteJournalPolicy(t *testing.T) {
@@ -53,9 +54,7 @@ func TestDemoRouteJournalPolicy(t *testing.T) {
 			}
 			d := &Demo{cfg: cfg, journals: journal.NewSet("")}
 			before, err := json.Marshal(d.Config())
-			if err != nil {
-				t.Fatalf("marshal config before generation: %v", err)
-			}
+			require.NoError(t, err, "marshal config before generation")
 
 			// Use a bounded sample of the production randomness without a ticker
 			// or mutable global seed. Every record must match one allowed outcome.
@@ -64,23 +63,20 @@ func TestDemoRouteJournalPolicy(t *testing.T) {
 				d.addDemoRoute(time.Unix(int64(3*i+1), 0))
 			}
 			entries := d.Journal(journal.Routes).Find(journal.Query{Limit: 1000}, nil).Entries
-			if len(entries) != samples {
-				t.Fatalf("got %d routes, want %d", len(entries), samples)
-			}
+			require.Len(t, entries, samples, "route count")
 			seenClients, seenHosts, seenNetworks := map[string]bool{}, map[string]bool{}, map[string]bool{}
 			for i, entry := range entries {
-				if got, want := entry.Time.Unix(), int64(3*(samples-1-i)+1); got != want {
-					t.Fatalf("route %d timestamp = %d, want %d (newest first)", i, got, want)
-				}
+				require.Equal(t, int64(3*(samples-1-i)+1), entry.Time.Unix(), "route %d timestamp (newest first)", i)
 				client := demoRouteClientIP(t, entry.Client, 40000, 65000)
-				if want, ok := names[client]; !ok || entry.ClientName != want {
-					t.Fatalf("route %s client name = %q, want %q (known: %t)", client, entry.ClientName, want, ok)
-				}
+				want, ok := names[client]
+				require.True(t, ok, "route %s unknown client", client)
+				require.Equal(t, want, entry.ClientName, "route %s client name", client)
 				seenClients[client] = true
 				ip, err := netip.ParseAddr(entry.IP)
-				if err != nil || !ip.Is4() || entry.DestinationPort != 443 || entry.Network != "tcp" && entry.Network != "udp" {
-					t.Fatalf("invalid synthetic destination or transport: %+v", entry)
-				}
+				require.NoError(t, err, "invalid synthetic destination: %+v", entry)
+				require.True(t, ip.Is4(), "invalid synthetic destination: %+v", entry)
+				require.Equal(t, uint16(443), entry.DestinationPort, "invalid synthetic destination: %+v", entry)
+				require.Contains(t, []string{"tcp", "udp"}, entry.Network, "invalid synthetic transport: %+v", entry)
 				seenNetworks[entry.Network] = true
 
 				outbound, raw, rule := "direct", "source_ip_cidr=192.168.7.0/24", "network 192.168.7.0/24"
@@ -89,9 +85,7 @@ func TestDemoRouteJournalPolicy(t *testing.T) {
 				}
 				switch entry.Host {
 				case "route.example", "www.route.example":
-					if !configured {
-						t.Fatalf("ineligible explicit host emitted: %+v", entry)
-					}
+					require.True(t, configured, "ineligible explicit host emitted: %+v", entry)
 					seenHosts[entry.Host] = true
 					outbound, raw, rule = "backup", raw+" rule_set=group-6", rule+": group \u00abExplicit group\u00bb"
 				case "ya.ru", "mail.ru", "vk.com", "gosuslugi.ru", "ozon.ru", "dzen.ru":
@@ -107,26 +101,26 @@ func TestDemoRouteJournalPolicy(t *testing.T) {
 						rule += ": group \u00abFirst exception\u00bb (all except RU, TEST)"
 					}
 				default:
-					t.Fatalf("ineligible or unknown demo host emitted: %+v", entry)
+					require.FailNowf(t, "ineligible or unknown demo host emitted", "%+v", entry)
 				}
-				if entry.Outbound != outbound || entry.RuleRaw != raw || entry.Rule != rule {
-					t.Fatalf("route %s (outbound, raw, rule) = (%q, %q, %q), want (%q, %q, %q)",
-						entry.Host, entry.Outbound, entry.RuleRaw, entry.Rule, outbound, raw, rule)
-				}
+				require.Equal(t, outbound, entry.Outbound, "route %s outbound", entry.Host)
+				require.Equal(t, raw, entry.RuleRaw, "route %s raw rule", entry.Host)
+				require.Equal(t, rule, entry.Rule, "route %s rule", entry.Host)
 			}
-			if len(seenClients) != len(names) || len(seenNetworks) != 2 || !seenHosts["domestic"] || !seenHosts["foreign"] ||
-				configured && (!seenHosts["route.example"] || !seenHosts["www.route.example"]) {
-				t.Fatalf("fixture did not exercise expected clients, transports or route classes: %v %v %v", seenClients, seenNetworks, seenHosts)
+			require.Len(t, seenClients, len(names), "fixture did not exercise expected clients: %v", seenClients)
+			require.Len(t, seenNetworks, 2, "fixture did not exercise expected transports: %v", seenNetworks)
+			require.True(t, seenHosts["domestic"], "fixture did not exercise domestic route class: %v", seenHosts)
+			require.True(t, seenHosts["foreign"], "fixture did not exercise foreign route class: %v", seenHosts)
+			if configured {
+				require.True(t, seenHosts["route.example"], "fixture did not exercise route.example: %v", seenHosts)
+				require.True(t, seenHosts["www.route.example"], "fixture did not exercise www.route.example: %v", seenHosts)
 			}
 
 			after, err := json.Marshal(d.Config())
-			if err != nil || string(after) != string(before) {
-				t.Fatalf("demo route generation changed the active configuration: %v", err)
-			}
+			require.NoError(t, err, "demo route generation changed the active configuration")
+			require.Equal(t, string(before), string(after), "demo route generation changed the active configuration")
 			for _, kind := range []journal.Kind{journal.Audit, journal.System} {
-				if entries := d.Journal(kind).Find(journal.Query{}, nil).Entries; len(entries) != 0 {
-					t.Fatalf("generating routes wrote to the %s journal: %+v", kind, entries)
-				}
+				require.Empty(t, d.Journal(kind).Find(journal.Query{}, nil).Entries, "generating routes wrote to the %s journal", kind)
 			}
 		})
 	}
@@ -139,28 +133,31 @@ func TestDemoRouteJournalRepeatedConnection(t *testing.T) {
 	d.addDemoRoute(time.Unix(3, 0))
 	d.addDemoRoute(time.Unix(4, 0))
 	entries := d.Journal(journal.Routes).Find(journal.Query{}, nil).Entries
-	if len(entries) != 3 {
-		t.Fatalf("got %d records for one repeated and one ordinary connection, want 3", len(entries))
-	}
+	require.Len(t, entries, 3, "records for one repeated and one ordinary connection")
 	single, retry, first := entries[0], entries[1], entries[2]
-	if !single.Time.Equal(time.Unix(4, 0)) || !retry.Time.Equal(time.Unix(3, int64(time.Millisecond))) || !first.Time.Equal(time.Unix(3, 0)) ||
-		single.ID <= retry.ID || retry.ID <= first.ID {
-		t.Fatalf("records are not newest first: %+v", entries)
-	}
-	if demoRouteClientIP(t, first.Client, 40000, 65000) != demoRouteClientIP(t, retry.Client, 65000, 65500) ||
-		retry.Host != first.Host || retry.IP != first.IP || retry.DestinationPort != first.DestinationPort ||
-		retry.ClientName != first.ClientName || retry.Network != first.Network || retry.Outbound != first.Outbound ||
-		retry.Rule != first.Rule || retry.RuleRaw != first.RuleRaw {
-		t.Fatalf("repeated connection did not retain the route and client identity: first %+v, repeat %+v", first, retry)
-	}
+	require.True(t, single.Time.Equal(time.Unix(4, 0)), "records are not newest first: %+v", entries)
+	require.True(t, retry.Time.Equal(time.Unix(3, int64(time.Millisecond))), "records are not newest first: %+v", entries)
+	require.True(t, first.Time.Equal(time.Unix(3, 0)), "records are not newest first: %+v", entries)
+	require.Greater(t, single.ID, retry.ID, "records are not newest first: %+v", entries)
+	require.Greater(t, retry.ID, first.ID, "records are not newest first: %+v", entries)
+	require.Equal(t, demoRouteClientIP(t, first.Client, 40000, 65000), demoRouteClientIP(t, retry.Client, 65000, 65500), "repeated connection client IP")
+	require.Equal(t, first.Host, retry.Host, "repeated connection host")
+	require.Equal(t, first.IP, retry.IP, "repeated connection IP")
+	require.Equal(t, first.DestinationPort, retry.DestinationPort, "repeated connection port")
+	require.Equal(t, first.ClientName, retry.ClientName, "repeated connection client name")
+	require.Equal(t, first.Network, retry.Network, "repeated connection network")
+	require.Equal(t, first.Outbound, retry.Outbound, "repeated connection outbound")
+	require.Equal(t, first.Rule, retry.Rule, "repeated connection rule")
+	require.Equal(t, first.RuleRaw, retry.RuleRaw, "repeated connection raw rule")
 }
 
 func demoRouteClientIP(t *testing.T, addr string, low, high int) string {
 	t.Helper()
 	host, port, splitErr := net.SplitHostPort(addr)
+	require.NoError(t, splitErr, "client address %q must have a port in [%d, %d)", addr, low, high)
 	p, portErr := strconv.Atoi(port)
-	if splitErr != nil || portErr != nil || p < low || p >= high {
-		t.Fatalf("client address %q must have a port in [%d, %d)", addr, low, high)
-	}
+	require.NoError(t, portErr, "client address %q must have a port in [%d, %d)", addr, low, high)
+	require.GreaterOrEqual(t, p, low, "client address %q must have a port in [%d, %d)", addr, low, high)
+	require.Less(t, p, high, "client address %q must have a port in [%d, %d)", addr, low, high)
 	return host
 }

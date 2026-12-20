@@ -4,36 +4,25 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"runtime"
-	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestEgressRejectsInvalidInputsAndNonLinuxFailsClosed(t *testing.T) {
-	if _, err := EgressDevice(t.Context(), netip.Addr{}, nil); !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("invalid addr: got %v, want ErrEgressNotAllowed", err)
-	}
-	if _, err := EgressDevice(t.Context(), netip.MustParseAddr("fe80::1%eth0"), nil); !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("zoned addr: got %v, want ErrEgressNotAllowed", err)
-	}
-	if err := BindEgressAddress(t.Context(), "not-an-endpoint", nil, nil); !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("invalid endpoint: got %v, want ErrEgressNotAllowed", err)
-	}
-	if err := BindSocketToDevice(nil, "wan0"); !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("nil raw conn bind: got %v, want ErrEgressNotAllowed", err)
-	}
-	if err := VerifySocketDevice(nil, "wan0"); !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("nil raw conn verify: got %v, want ErrEgressNotAllowed", err)
-	}
+	_, err := EgressDevice(t.Context(), netip.Addr{}, nil)
+	require.ErrorIs(t, err, ErrEgressNotAllowed, "invalid addr")
+	_, err = EgressDevice(t.Context(), netip.MustParseAddr("fe80::1%eth0"), nil)
+	require.ErrorIs(t, err, ErrEgressNotAllowed, "zoned addr")
+	require.ErrorIs(t, BindEgressAddress(t.Context(), "not-an-endpoint", nil, nil), ErrEgressNotAllowed, "invalid endpoint")
+	require.ErrorIs(t, BindSocketToDevice(nil, "wan0"), ErrEgressNotAllowed, "nil raw conn bind")
+	require.ErrorIs(t, VerifySocketDevice(nil, "wan0"), ErrEgressNotAllowed, "nil raw conn verify")
 	if runtime.GOOS != "linux" {
-		if _, err := EgressDevice(t.Context(), netip.MustParseAddr("8.8.8.8"), nil); !errors.Is(err, ErrEgressNotAllowed) {
-			t.Fatalf("non-linux EgressDevice: got %v, want ErrEgressNotAllowed", err)
-		}
-		if err := BindEgress(t.Context(), netip.MustParseAddr("8.8.8.8"), nil, nil); !errors.Is(err, ErrEgressNotAllowed) {
-			t.Fatalf("non-linux BindEgress: got %v, want ErrEgressNotAllowed", err)
-		}
+		_, err = EgressDevice(t.Context(), netip.MustParseAddr("8.8.8.8"), nil)
+		require.ErrorIs(t, err, ErrEgressNotAllowed, "non-linux EgressDevice")
+		require.ErrorIs(t, BindEgress(t.Context(), netip.MustParseAddr("8.8.8.8"), nil, nil), ErrEgressNotAllowed, "non-linux BindEgress")
 	}
 }
 
@@ -45,16 +34,10 @@ func TestEgressErrorRedactsTextAndProvidesDiagnostics(t *testing.T) {
 		RouteType: 0,
 		Cause:     syscall.ENETUNREACH,
 	}
-	if got := err.Error(); got != ErrEgressNotAllowed.Error() {
-		t.Fatalf("Error() = %q, want %q", got, ErrEgressNotAllowed.Error())
-	}
-	if !errors.Is(err, ErrEgressNotAllowed) {
-		t.Fatalf("errors.Is(%v, ErrEgressNotAllowed) = false, want true", err)
-	}
+	require.Equal(t, ErrEgressNotAllowed.Error(), err.Error())
+	require.ErrorIs(t, err, ErrEgressNotAllowed)
 	attrs, ok := DiagnosticAttrs(fmt.Errorf("wrapped: %w", err))
-	if !ok {
-		t.Fatal("DiagnosticAttrs returned ok=false, want true")
-	}
+	require.True(t, ok, "DiagnosticAttrs returned ok=false")
 	want := []any{
 		"stage", "route_type",
 		"family", "ipv4",
@@ -62,9 +45,7 @@ func TestEgressErrorRedactsTextAndProvidesDiagnostics(t *testing.T) {
 		"route_type", 0,
 		"cause", syscall.ENETUNREACH.Error(),
 	}
-	if !reflect.DeepEqual(attrs, want) {
-		t.Fatalf("DiagnosticAttrs = %#v, want %#v", attrs, want)
-	}
+	require.Equal(t, want, attrs)
 
 	unsafeCauseErr := &EgressError{
 		Stage:  "route_get",
@@ -72,40 +53,27 @@ func TestEgressErrorRedactsTextAndProvidesDiagnostics(t *testing.T) {
 		Cause:  errors.New("https://secret.example/sub?token=supersecret 192.0.2.55"),
 	}
 	unsafeAttrs, ok := DiagnosticAttrs(unsafeCauseErr)
-	if !ok {
-		t.Fatal("DiagnosticAttrs(unsafeCauseErr) returned ok=false")
-	}
+	require.True(t, ok, "DiagnosticAttrs(unsafeCauseErr) returned ok=false")
 	wantRedacted := []any{"stage", "route_get", "family", "ipv4", "cause", "other"}
-	if !reflect.DeepEqual(unsafeAttrs, wantRedacted) {
-		t.Fatalf("unsafeCauseErr attrs = %#v, want %#v", unsafeAttrs, wantRedacted)
-	}
-	if rendered := fmt.Sprint(unsafeAttrs); strings.Contains(rendered, "supersecret") || strings.Contains(rendered, "192.0.2.55") {
-		t.Fatalf("DiagnosticAttrs leaked arbitrary cause text: %v", unsafeAttrs)
-	}
+	require.Equal(t, wantRedacted, unsafeAttrs)
+	rendered := fmt.Sprint(unsafeAttrs)
+	require.NotContains(t, rendered, "supersecret", "DiagnosticAttrs leaked arbitrary cause text")
+	require.NotContains(t, rendered, "192.0.2.55", "DiagnosticAttrs leaked arbitrary cause text")
 
 	routeCountAttrs, ok := DiagnosticAttrs(&EgressError{Stage: "route_count", Family: "ipv4", Routes: 0})
-	if !ok {
-		t.Fatal("DiagnosticAttrs(route_count) returned ok=false")
-	}
+	require.True(t, ok, "DiagnosticAttrs(route_count) returned ok=false")
 	wantCount := []any{"stage", "route_count", "family", "ipv4", "routes", 0}
-	if !reflect.DeepEqual(routeCountAttrs, wantCount) {
-		t.Fatalf("route_count attrs = %#v, want %#v", routeCountAttrs, wantCount)
-	}
+	require.Equal(t, wantCount, routeCountAttrs)
 
-	if _, ok := DiagnosticAttrs(nil); ok {
-		t.Fatal("DiagnosticAttrs(nil) = true, want false")
-	}
-	if _, ok := DiagnosticAttrs(errors.New("plain")); ok {
-		t.Fatal("DiagnosticAttrs(plain) = true, want false")
-	}
+	_, ok = DiagnosticAttrs(nil)
+	require.False(t, ok, "DiagnosticAttrs(nil)")
+	_, ok = DiagnosticAttrs(errors.New("plain"))
+	require.False(t, ok, "DiagnosticAttrs(plain)")
 
 	badErr := BindEgressAddress(t.Context(), "192.0.2.99:badport", nil, nil)
 	badAttrs, ok := DiagnosticAttrs(badErr)
-	if !ok {
-		t.Fatalf("BindEgressAddress diagnostic missing: %v", badErr)
-	}
+	require.True(t, ok, "BindEgressAddress diagnostic missing: %v", badErr)
 	joined := fmt.Sprint(badAttrs)
-	if strings.Contains(joined, "192.0.2.99") || strings.Contains(joined, "badport") {
-		t.Fatalf("diagnostic attrs leaked endpoint: %v", badAttrs)
-	}
+	require.NotContains(t, joined, "192.0.2.99", "diagnostic attrs leaked endpoint")
+	require.NotContains(t, joined, "badport", "diagnostic attrs leaked endpoint")
 }

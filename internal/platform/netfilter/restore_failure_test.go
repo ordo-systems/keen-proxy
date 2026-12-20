@@ -1,12 +1,12 @@
 package netfilter
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyReportsLegacyRestoreFailureLocation(t *testing.T) {
@@ -28,16 +28,18 @@ case "$*" in
   *) exit 99 ;;
 esac
 `
-			if err := os.WriteFile(restore, []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(restore, []byte(script), 0700))
 			f := &Firewall{Run: ExecRunner{}, Restore: restore}
 			err := f.Apply(t.Context(), testPlan(model.InterceptTProxy))
 			var failure *RestoreFailure
-			if !errors.As(err, &failure) || failure.Wait || failure.ExitCode != 1 || failure.Line <= 0 ||
-				failure.Table != "mangle" || failure.Operation != tc.operation || failure.Chain != tc.chain || failure.Target != tc.target {
-				t.Fatalf("restore failure = %+v, error = %v", failure, err)
-			}
+			require.ErrorAs(t, err, &failure)
+			require.False(t, failure.Wait)
+			require.Equal(t, 1, failure.ExitCode)
+			require.Positive(t, failure.Line)
+			require.Equal(t, "mangle", failure.Table)
+			require.Equal(t, tc.operation, failure.Operation)
+			require.Equal(t, tc.chain, failure.Chain)
+			require.Equal(t, tc.target, failure.Target)
 		})
 	}
 }

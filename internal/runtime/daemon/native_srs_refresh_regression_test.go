@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"net"
 	"os"
 	"testing"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSRSRefreshAdmissionOrder(t *testing.T) {
@@ -25,20 +26,14 @@ func TestNativeSRSRefreshAdmissionOrder(t *testing.T) {
 	d.nativeSRSWork.Lock()
 	err := d.RefreshNativeSRS(ctx, "missing")
 	d.nativeSRSWork.Unlock()
-	if !errors.Is(err, ErrNativeSRSBusy) {
-		t.Fatalf("busy refresh returned %v, want busy before lookup", err)
-	}
+	require.ErrorIs(t, err, ErrNativeSRSBusy, "busy refresh should fail before lookup")
 	for _, id := range []string{"missing", "upload"} {
-		if err := d.RefreshNativeSRS(ctx, id); !errors.Is(err, ErrNativeSRSUnknown) {
-			t.Errorf("%s returned %v, want unknown before recovery or cancellation", id, err)
-		}
+		assert.ErrorIs(t, d.RefreshNativeSRS(ctx, id), ErrNativeSRSUnknown, "%s should fail unknown before recovery or cancellation", id)
 	}
-	if err := d.RefreshNativeSRS(ctx, "feed"); !errors.Is(err, ErrNativeSRSActivationBlocked) {
-		t.Fatalf("blocked refresh returned %v, want recovery before cancellation", err)
-	}
-	if got := d.NativeSRSStatuses()[1]; got.CheckedAt != 0 || got.Error != "" {
-		t.Fatalf("blocked refresh changed download status: %+v", got)
-	}
+	require.ErrorIs(t, d.RefreshNativeSRS(ctx, "feed"), ErrNativeSRSActivationBlocked, "blocked refresh should fail recovery before cancellation")
+	got := d.NativeSRSStatuses()[1]
+	require.Zero(t, got.CheckedAt, "blocked refresh changed download status: %+v", got)
+	require.Empty(t, got.Error, "blocked refresh changed download status: %+v", got)
 }
 
 func TestNativeSRSRefreshCanceledFeed(t *testing.T) {
@@ -46,78 +41,65 @@ func TestNativeSRSRefreshCanceledFeed(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
 	t.Cleanup(d.shutdown)
 	old, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "old.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	queued, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "queued.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.NativeRuleSets = []model.NativeRuleSet{
 		{ID: "feed", Name: "Feed", URL: "https://127.0.0.1/feed.srs", Digest: old},
 		{ID: "other", Name: "Other", URL: "https://127.0.0.1/other.srs", Digest: old},
 	}
 	cfg.Groups = []model.Group{{Name: "Routes", Target: model.TargetDirect, NativeRuleSets: []string{"feed"}}}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.RefreshNativeSRS(ctx, "other"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("other source check returned %v, want cancellation", err)
-	}
+	require.ErrorIs(t, d.RefreshNativeSRS(ctx, "other"), context.Canceled, "other source check")
 	other := d.NativeSRSStatuses()[1]
-	if other.CheckedAt == 0 || other.Error != context.Canceled.Error() {
-		t.Fatalf("other source did not report its failed check: %+v", other)
-	}
+	require.NotZero(t, other.CheckedAt, "other source did not report its failed check: %+v", other)
+	require.Equal(t, context.Canceled.Error(), other.Error, "other source did not report its failed check: %+v", other)
 
 	d.mu.Lock()
 	state := d.nativeSRSState["feed"]
 	state.PendingDigest = queued
 	d.nativeSRSState["feed"] = state
 	d.mu.Unlock()
-	if err := d.RefreshNativeSRS(ctx, "feed"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("forced fetch with pending bytes returned %v, want cancellation", err)
-	}
+	require.ErrorIs(t, d.RefreshNativeSRS(ctx, "feed"), context.Canceled, "forced fetch with pending bytes")
 	statuses := d.NativeSRSStatuses()
-	if got := statuses[1]; got.ID != "other" || got.CheckedAt != other.CheckedAt || got.Error != other.Error || got.ActiveDigest != old {
-		t.Fatalf("refreshing feed changed the other source's published status: %+v, before %+v", got, other)
-	}
+	gotOther := statuses[1]
+	require.Equal(t, "other", gotOther.ID, "refreshing feed changed the other source's published status: %+v, before %+v", gotOther, other)
+	require.Equal(t, other.CheckedAt, gotOther.CheckedAt, "refreshing feed changed the other source's published status: %+v, before %+v", gotOther, other)
+	require.Equal(t, other.Error, gotOther.Error, "refreshing feed changed the other source's published status: %+v, before %+v", gotOther, other)
+	require.Equal(t, old, gotOther.ActiveDigest, "refreshing feed changed the other source's published status: %+v, before %+v", gotOther, other)
 	checked := statuses[0]
-	if checked.ActiveDigest != old || checked.PendingDigest != queued || checked.Error != context.Canceled.Error() || checked.CheckedAt == 0 {
-		t.Fatalf("canceled fetch changed the staged or active version: %+v", checked)
-	}
+	require.Equal(t, old, checked.ActiveDigest, "canceled fetch changed the active version: %+v", checked)
+	require.Equal(t, queued, checked.PendingDigest, "canceled fetch changed the staged version: %+v", checked)
+	require.Equal(t, context.Canceled.Error(), checked.Error, "canceled fetch error: %+v", checked)
+	require.NotZero(t, checked.CheckedAt, "canceled fetch timestamp: %+v", checked)
 
 	flow := holdNativeSRSRefreshTraffic(t, d)
-	if err := d.refreshNativeSRS(t.Context(), "feed", false); err != nil {
-		t.Fatalf("retry with active traffic returned %v", err)
-	}
-	if got := d.NativeSRSStatuses()[0]; got.PendingDigest != queued || got.ActiveDigest != old ||
-		got.CheckedAt != checked.CheckedAt || got.Error != "" {
-		t.Fatalf("traffic did not defer the staged feed without a new check: %+v", got)
-	}
-	if err := flow.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.refreshNativeSRS(t.Context(), "feed", false), "retry with active traffic")
+	got := d.NativeSRSStatuses()[0]
+	require.Equal(t, queued, got.PendingDigest, "traffic did not defer the staged feed: %+v", got)
+	require.Equal(t, old, got.ActiveDigest, "traffic did not defer the staged feed: %+v", got)
+	require.Equal(t, checked.CheckedAt, got.CheckedAt, "traffic rechecked the staged feed: %+v", got)
+	require.Empty(t, got.Error, "traffic left stale error on deferred feed: %+v", got)
+	require.NoError(t, flow.Close())
 
 	var diagnostic NativeSRSDiagnostic
-	if err := d.refreshNativeSRS(ctx, "feed", false); !errors.As(err, &diagnostic) || errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled pending activation returned %v, want safe activation diagnostic", err)
-	}
-	got := d.NativeSRSStatuses()[0]
-	if got.ActiveDigest != old || got.PendingDigest != "" || got.Error != diagnostic.Error() || got.CheckedAt != checked.CheckedAt {
-		t.Fatalf("failed activation did not clear the candidate without rechecking: %+v", got)
-	}
-	if rev := d.Config().Revision; rev != cfg.Revision {
-		t.Fatalf("canceled refresh committed a new revision: %s", rev)
-	}
+	err = d.refreshNativeSRS(ctx, "feed", false)
+	require.ErrorAs(t, err, &diagnostic, "canceled pending activation want safe activation diagnostic")
+	require.NotErrorIs(t, err, context.Canceled, "canceled pending activation want safe activation diagnostic")
+	got = d.NativeSRSStatuses()[0]
+	require.Equal(t, old, got.ActiveDigest, "failed activation changed active digest: %+v", got)
+	require.Empty(t, got.PendingDigest, "failed activation did not clear the candidate: %+v", got)
+	require.Equal(t, diagnostic.Error(), got.Error, "failed activation error: %+v", got)
+	require.Equal(t, checked.CheckedAt, got.CheckedAt, "failed activation rechecked: %+v", got)
+	require.Equal(t, cfg.Revision, d.Config().Revision, "canceled refresh committed a new revision")
 	// Deferring already downloaded raw bytes must not erase the earlier
 	// failure. The failed activation makes this the second retry interval.
 	state = nativeSRSRefreshStateForSchedule(d, "feed")
 	at := time.Unix(got.CheckedAt, 0)
-	if nativeSRSRefreshDue(at.Add(30*time.Second), state) || !nativeSRSRefreshDue(at.Add(time.Minute), state) {
-		t.Fatal("deferral discarded the raw source's preceding failure: expected a one-minute backoff")
-	}
+	require.False(t, nativeSRSRefreshDue(at.Add(30*time.Second), state), "deferral discarded the raw source's preceding failure: expected a one-minute backoff")
+	require.True(t, nativeSRSRefreshDue(at.Add(time.Minute), state), "deferral discarded the raw source's preceding failure: expected a one-minute backoff")
 }
 
 func TestNativeSRSRefreshGeoSiteReturnsToDailySchedule(t *testing.T) {
@@ -137,66 +119,50 @@ func TestNativeSRSRefreshGeoSiteReturnsToDailySchedule(t *testing.T) {
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
 			t.Cleanup(d.shutdown)
 			t.Cleanup(d.closeGeoSite)
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
 			installNativeSRSRefreshCatalog(t, d, url, "old.example")
 			old, err := d.StageGeoSite(ctx, url, []string{"github"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			cfg.NativeRuleSets = []model.NativeRuleSet{{ID: "feed", Name: "Feed", URL: url, Digest: old, GeoSiteTags: "github"}}
 			cfg.Groups = []model.Group{{Name: "Routes", Target: model.TargetDirect, NativeRuleSets: []string{"feed"}}}
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
 			stopped, cancel := context.WithCancel(ctx)
 			cancel()
-			if err := d.RefreshNativeSRS(stopped, "feed"); !errors.Is(err, context.Canceled) {
-				t.Fatalf("initial check returned %v, want cancellation", err)
-			}
+			require.ErrorIs(t, d.RefreshNativeSRS(stopped, "feed"), context.Canceled, "initial check")
 
 			installNativeSRSRefreshCatalog(t, d, url, tc.domain)
 			want, err := d.StageGeoSite(ctx, url, []string{"github"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var flow net.Conn
 			if tc.deferForFlow {
 				flow = holdNativeSRSRefreshTraffic(t, d)
 			}
-			if err := d.refreshNativeSRS(ctx, "feed", false); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.refreshNativeSRS(ctx, "feed", false))
 			if flow != nil {
 				pending := d.NativeSRSStatuses()[0]
-				if pending.PendingDigest != want || pending.ActiveDigest != old || pending.CheckedAt == 0 || pending.Error != "" {
-					t.Fatalf("traffic did not defer the newly verified catalog: %+v", pending)
-				}
-				if !nativeSRSRefreshDue(time.Unix(pending.CheckedAt, 0), nativeSRSRefreshStateForSchedule(d, "feed")) {
-					t.Fatal("verified catalog remained in fetch backoff while activation was deferred")
-				}
-				if err := flow.Close(); err != nil {
-					t.Fatal(err)
-				}
+				require.Equal(t, want, pending.PendingDigest, "traffic did not defer the newly verified catalog: %+v", pending)
+				require.Equal(t, old, pending.ActiveDigest, "traffic did not defer the newly verified catalog: %+v", pending)
+				require.NotZero(t, pending.CheckedAt, "traffic did not defer the newly verified catalog: %+v", pending)
+				require.Empty(t, pending.Error, "traffic did not defer the newly verified catalog: %+v", pending)
+				require.True(t, nativeSRSRefreshDue(time.Unix(pending.CheckedAt, 0), nativeSRSRefreshStateForSchedule(d, "feed")),
+					"verified catalog remained in fetch backoff while activation was deferred")
+				require.NoError(t, flow.Close())
 				// With the DAT gone, only the previously verified SRS can be
 				// activated without another download.
 				d.nativeSRSWork.Lock()
 				d.closeGeoSite()
 				d.nativeSRSWork.Unlock()
-				if err := d.refreshNativeSRS(ctx, "feed", false); err != nil {
-					t.Fatalf("retry without cached DAT failed: %v", err)
-				}
+				require.NoError(t, d.refreshNativeSRS(ctx, "feed", false), "retry without cached DAT failed")
 			}
 			got := d.NativeSRSStatuses()[0]
-			if got.ActiveDigest != want || got.PendingDigest != "" || got.Error != "" || got.CheckedAt == 0 {
-				t.Fatalf("successful catalog check did not leave the verified digest active: %+v", got)
-			}
+			require.Equal(t, want, got.ActiveDigest, "successful catalog check did not leave the verified digest active: %+v", got)
+			require.Empty(t, got.PendingDigest, "successful catalog check left pending digest: %+v", got)
+			require.Empty(t, got.Error, "successful catalog check left error: %+v", got)
+			require.NotZero(t, got.CheckedAt, "successful catalog check missing timestamp: %+v", got)
 			at := time.Unix(got.CheckedAt, 0)
 			state := nativeSRSRefreshStateForSchedule(d, "feed")
-			if nativeSRSRefreshDue(at.Add(time.Hour), state) || !nativeSRSRefreshDue(at.Add(24*time.Hour), state) {
-				t.Fatal("successful catalog check did not resume the daily schedule")
-			}
+			require.False(t, nativeSRSRefreshDue(at.Add(time.Hour), state), "successful catalog check did not resume the daily schedule")
+			require.True(t, nativeSRSRefreshDue(at.Add(24*time.Hour), state), "successful catalog check did not resume the daily schedule")
 		})
 	}
 }
@@ -246,23 +212,15 @@ func TestNativeSRSRefreshCatalogOutcomeOrder(t *testing.T) {
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
 			t.Cleanup(d.shutdown)
 			t.Cleanup(d.closeGeoSite)
-			if err := d.Apply(t.Context(), cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(t.Context(), cfg))
 			installNativeSRSRefreshCatalog(t, d, url, "old.example")
 			old, err := d.StageGeoSite(t.Context(), url, []string{"github"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			queued, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "queued.example"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			cfg.NativeRuleSets = []model.NativeRuleSet{{ID: "feed", Name: "Feed", URL: url, Digest: old, GeoSiteTags: "github"}}
 			cfg.Groups = []model.Group{{Name: "Original", Target: model.TargetDirect, NativeRuleSets: []string{"feed"}}}
-			if err := d.Apply(t.Context(), cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(t.Context(), cfg))
 			d.mu.Lock()
 			state := d.nativeSRSState["feed"]
 			state.PendingDigest, state.pendingGeoSiteVersion = queued, d.geoSite.generation
@@ -274,15 +232,12 @@ func TestNativeSRSRefreshCatalogOutcomeOrder(t *testing.T) {
 			defer cancel()
 			wantRevision := cfg.Revision
 			reader.onRead = func() {
-				if _, err := d.PreviewGeoSite(ctx, url); !errors.Is(err, ErrNativeSRSBusy) {
-					t.Errorf("catalog was not owned exclusively during refresh: %v", err)
-				}
+				_, err := d.PreviewGeoSite(ctx, url)
+				assert.ErrorIs(t, err, ErrNativeSRSBusy, "catalog was not owned exclusively during refresh")
 				if tc.supersede {
 					next := d.Config()
 					next.Groups[0].Name = "Edited"
-					if err := d.Apply(t.Context(), next); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, d.Apply(t.Context(), next))
 					wantRevision = next.Revision
 				}
 				if tc.cancelRead {
@@ -297,15 +252,16 @@ func TestNativeSRSRefreshCatalogOutcomeOrder(t *testing.T) {
 			recoveryStarted := d.apply.rollbackPending != nil
 			d.apply.rollbackPending = nil
 			d.mu.Unlock()
-			if !recoveryStarted || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("refresh with interleaved recovery returned %v, want %v (catalog was read: %v)", err, tc.wantErr, recoveryStarted)
+			require.True(t, recoveryStarted, "catalog was not read")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr, "refresh with interleaved recovery")
+			} else {
+				require.NoError(t, err, "refresh with interleaved recovery")
 			}
 			want := before
 			got := d.NativeSRSStatuses()[0]
 			if !tc.supersede {
-				if got.CheckedAt == 0 {
-					t.Fatal("catalog check did not publish its timestamp")
-				}
+				require.NotZero(t, got.CheckedAt, "catalog check did not publish its timestamp")
 				want.CheckedAt = got.CheckedAt
 				if tc.cancelRead {
 					want.Error = context.Canceled.Error()
@@ -314,29 +270,21 @@ func TestNativeSRSRefreshCatalogOutcomeOrder(t *testing.T) {
 			if !tc.wantPending {
 				want.PendingDigest = ""
 			}
-			if got.ActiveDigest != want.ActiveDigest || got.PendingDigest != want.PendingDigest ||
-				got.CheckedAt != want.CheckedAt || got.Error != want.Error {
-				t.Fatalf("unexpected refresh status: %+v; want active %q, pending %q, checked %d, error %q",
-					got, want.ActiveDigest, want.PendingDigest, want.CheckedAt, want.Error)
-			}
-			if got := d.Config(); got.Revision != wantRevision || got.NativeRuleSets[0].Digest != old {
-				t.Fatalf("refresh replaced the committed configuration: %+v", got.NativeRuleSets)
-			}
+			require.Equal(t, want.ActiveDigest, got.ActiveDigest, "unexpected refresh status: %+v", got)
+			require.Equal(t, want.PendingDigest, got.PendingDigest, "unexpected refresh status: %+v", got)
+			require.Equal(t, want.CheckedAt, got.CheckedAt, "unexpected refresh status: %+v", got)
+			require.Equal(t, want.Error, got.Error, "unexpected refresh status: %+v", got)
+			committed := d.Config()
+			require.Equal(t, wantRevision, committed.Revision, "refresh replaced the committed configuration: %+v", committed.NativeRuleSets)
+			require.Equal(t, old, committed.NativeRuleSets[0].Digest, "refresh replaced the committed configuration: %+v", committed.NativeRuleSets)
 			if tc.wantErr == nil {
 				cached := d.geoSite.file
-				if cached == nil {
-					t.Fatal("scheduled refresh evicted the cached catalog")
-				}
+				require.NotNil(t, cached, "scheduled refresh evicted the cached catalog")
 				cancel() // Force cache eviction without making a network request.
-				if err := d.RefreshNativeSRS(ctx, "feed"); !errors.Is(err, context.Canceled) {
-					t.Fatalf("forced catalog refresh returned %v, want cancellation", err)
-				}
-				if d.geoSite.file != nil {
-					t.Fatal("forced refresh kept the cached catalog")
-				}
-				if _, err := cached.Stat(); !errors.Is(err, os.ErrClosed) {
-					t.Fatalf("evicted catalog file was not closed: %v", err)
-				}
+				require.ErrorIs(t, d.RefreshNativeSRS(ctx, "feed"), context.Canceled, "forced catalog refresh")
+				require.Nil(t, d.geoSite.file, "forced refresh kept the cached catalog")
+				_, err := cached.Stat()
+				require.ErrorIs(t, err, os.ErrClosed, "evicted catalog file was not closed")
 			}
 		})
 	}

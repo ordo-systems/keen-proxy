@@ -5,10 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +15,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -43,21 +42,18 @@ func resourceResponse[T any](t *testing.T, h http.Handler, r *http.Request, stat
 
 func decodeResourceResponse[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
 	t.Helper()
-	if w.Code != status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
-		t.Fatalf("response: %d %v %s", w.Code, w.Header(), w.Body)
-	}
+	require.Equal(t, status, w.Code, "response: %d %v %s", w.Code, w.Header(), w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "response: %d %v %s", w.Code, w.Header(), w.Body)
+	require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"), "response: %d %v %s", w.Code, w.Header(), w.Body)
 	var result T
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 	return result
 }
 
 func resourceError(t *testing.T, h http.Handler, r *http.Request, status int) {
 	t.Helper()
-	if got := resourceResponse[map[string]string](t, h, r, status); got["error"] == "" {
-		t.Fatalf("missing JSON error: %+v", got)
-	}
+	got := resourceResponse[map[string]string](t, h, r, status)
+	require.NotEmpty(t, got["error"], "missing JSON error: %+v", got)
 }
 
 type resourceUnreadBody struct{ read bool }
@@ -77,16 +73,13 @@ func TestResourceExchangeAuth(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			body := &resourceUnreadBody{}
 			resourceError(t, h, resourceRequest(tc.path+"?format=txt", tc.media, body, ""), http.StatusUnauthorized)
-			if body.read {
-				t.Fatal("unauthorized body was read")
-			}
+			require.False(t, body.read, "unauthorized body was read")
 		})
 	}
 	r := resourceRequest(routerOrigin+resourcePreviewPath+"?format=txt", "application/octet-stream", strings.NewReader("example.org"), "")
 	r.AddCookie(loginPanelSession(t, h, routerOrigin))
-	if got := resourceResponse[resourceexchange.Preview](t, h, r, http.StatusOK); !got.Valid {
-		t.Fatalf("cookie-authenticated preview invalid: %+v", got)
-	}
+	got := resourceResponse[resourceexchange.Preview](t, h, r, http.StatusOK)
+	require.True(t, got.Valid, "cookie-authenticated preview invalid: %+v", got)
 }
 
 func TestResourceExchangeTransport(t *testing.T) {
@@ -131,9 +124,8 @@ func TestResourceExchangeTransport(t *testing.T) {
 		Data []byte `json:"data"`
 	}](t, h, req, http.StatusOK)
 	preview := resourceexchange.Decode(resourceexchange.JSON, got.Data)
-	if !preview.Valid || len(preview.List.Entries) != 0 {
-		t.Fatalf("empty list export: %+v", preview)
-	}
+	require.True(t, preview.Valid, "empty list export: %+v", preview)
+	require.Empty(t, preview.List.Entries, "empty list export: %+v", preview)
 }
 
 func TestResourceExchangeBodyLimit(t *testing.T) {
@@ -146,15 +138,12 @@ func TestResourceExchangeBodyLimit(t *testing.T) {
 		req := resourceRequest(path, octets, body, s.Token)
 		req.ContentLength = resourceexchange.MaxFileBytes + 1
 		resourceError(t, h, req, http.StatusRequestEntityTooLarge)
-		if body.read {
-			t.Fatal("declared oversized body was read")
-		}
+		require.False(t, body.read, "declared oversized body was read")
 	})
 
 	exact := "#" + strings.Repeat(" ", resourceexchange.MaxFileBytes-1)
-	if got := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(path, octets, strings.NewReader(exact), s.Token), http.StatusOK); !got.Valid {
-		t.Fatalf("preview at size limit failed: %+v", got)
-	}
+	got := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(path, octets, strings.NewReader(exact), s.Token), http.StatusOK)
+	require.True(t, got.Valid, "preview at size limit failed: %+v", got)
 
 	// An unknown Content-Length exercises the actual MaxBytesReader limits.
 	preview := io.MultiReader(strings.NewReader(exact), strings.NewReader(" "))
@@ -176,20 +165,19 @@ func TestResourceExchangePreviewAndExportDoNotApply(t *testing.T) {
 	d.cfg.LocalPresets = []model.LocalPreset{{ID: "saved", Name: "Saved preset", Entries: []string{"saved.example"}}}
 	h := s.Handler()
 	before := do(t, h, http.MethodGet, "/api/config", "", s.Token, lan)
-	if before.Code != http.StatusOK {
-		t.Fatalf("initial configuration: %d %s", before.Code, before.Body)
-	}
+	require.Equal(t, http.StatusOK, before.Code, "initial configuration: %s", before.Body)
 
 	previewPath := resourcePreviewPath + "?format=txt"
 	valid := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(previewPath, "application/octet-stream", strings.NewReader("*.Example.ORG.\n192.0.2.12\nexample.org\n"), s.Token), http.StatusOK)
 	wantEntries := []resourceexchange.Entry{{Type: resourceexchange.DomainSuffix, Value: "example.org"}, {Type: resourceexchange.IPCIDR, Value: "192.0.2.12/32"}}
-	if !valid.Valid || len(valid.Issues) != 0 || valid.Duplicates != 1 || !slices.Equal(valid.List.Entries, wantEntries) {
-		t.Fatalf("valid preview: %+v", valid)
-	}
+	require.True(t, valid.Valid, "valid preview: %+v", valid)
+	require.Empty(t, valid.Issues, "valid preview: %+v", valid)
+	require.Equal(t, 1, valid.Duplicates, "valid preview: %+v", valid)
+	require.Equal(t, wantEntries, valid.List.Entries, "valid preview: %+v", valid)
 	invalid := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(previewPath, "application/octet-stream", strings.NewReader("example.org\ninvalid..example\n"), s.Token), http.StatusOK)
-	if invalid.Valid || len(invalid.Issues) != 1 || invalid.Issues[0].Location != "line 2" {
-		t.Fatalf("invalid preview: %+v", invalid)
-	}
+	require.False(t, invalid.Valid, "invalid preview: %+v", invalid)
+	require.Len(t, invalid.Issues, 1, "invalid preview: %+v", invalid)
+	require.Equal(t, "line 2", invalid.Issues[0].Location, "invalid preview: %+v", invalid)
 
 	body := `{"name":"Example","entries":[{"type":"domain_suffix","value":"EXAMPLE.ORG"},{"type":"ip_cidr","value":"192.0.2.12"},{"type":"domain_suffix","value":"omitted.example","disabled":true}]}`
 	got := resourceResponse[struct {
@@ -197,14 +185,13 @@ func TestResourceExchangePreviewAndExportDoNotApply(t *testing.T) {
 		Losses []string `json:"losses"`
 	}](t, h, resourceRequest(resourceExportPath+"?format=txt", "application/json; charset=utf-8", strings.NewReader(body), s.Token), http.StatusOK)
 	wantLosses := []string{"The list name is not represented in this format.", "Disabled entries are omitted in this format."}
-	if got.Data != base64.StdEncoding.EncodeToString([]byte("example.org\n192.0.2.12/32\n")) || !slices.Equal(got.Losses, wantLosses) {
-		t.Fatalf("unexpected export: %+v", got)
-	}
+	require.Equal(t, base64.StdEncoding.EncodeToString([]byte("example.org\n192.0.2.12/32\n")), got.Data, "unexpected export: %+v", got)
+	require.Equal(t, wantLosses, got.Losses, "unexpected export: %+v", got)
 
 	after := do(t, h, http.MethodGet, "/api/config", "", s.Token, lan)
-	if d.applied != nil || after.Code != http.StatusOK || !bytes.Equal(before.Body.Bytes(), after.Body.Bytes()) {
-		t.Fatalf("exchange changed configuration: applied=%t; configuration status=%d", d.applied != nil, after.Code)
-	}
+	require.Nil(t, d.applied, "exchange changed configuration")
+	require.Equal(t, http.StatusOK, after.Code, "configuration status")
+	require.Equal(t, before.Body.Bytes(), after.Body.Bytes(), "exchange changed configuration")
 }
 
 func TestResourceExchangeDemoSRSRoundTrip(t *testing.T) {
@@ -213,20 +200,17 @@ func TestResourceExchangeDemoSRSRoundTrip(t *testing.T) {
 	h := s.Handler()
 	input := `{"version":2,"rules":[{"domain_suffix":["example.org"],"ip_cidr":["192.0.2.0/25","192.0.2.128/25","2001:db8::/32"]}]}`
 	source := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(resourcePreviewPath+"?format=sing-box-json", "application/octet-stream", strings.NewReader(input), s.Token), http.StatusOK)
-	if !source.Valid || len(source.List.Entries) != 4 {
-		t.Fatalf("source preview: %+v", source)
-	}
+	require.True(t, source.Valid, "source preview: %+v", source)
+	require.Len(t, source.List.Entries, 4, "source preview: %+v", source)
 	list, err := json.Marshal(source.List)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	exported := resourceResponse[struct {
 		Data   []byte   `json:"data"`
 		Losses []string `json:"losses"`
 	}](t, h, resourceRequest(resourceExportPath+"?format=srs", "application/json", bytes.NewReader(list), s.Token), http.StatusOK)
-	if !bytes.HasPrefix(exported.Data, []byte("SRS")) || exported.Losses == nil || len(exported.Losses) != 0 {
-		t.Fatalf("expected SRS bytes and empty losses array, got %d bytes and %#v", len(exported.Data), exported.Losses)
-	}
+	require.True(t, bytes.HasPrefix(exported.Data, []byte("SRS")), "expected SRS bytes, got %d bytes", len(exported.Data))
+	require.NotNil(t, exported.Losses, "expected empty losses array, got %#v", exported.Losses)
+	require.Empty(t, exported.Losses, "expected empty losses array, got %#v", exported.Losses)
 	recovered := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(resourcePreviewPath+"?format=srs", "application/octet-stream", bytes.NewReader(exported.Data), s.Token), http.StatusOK)
 	entrySet := func(entries []resourceexchange.Entry) map[resourceexchange.Entry]int {
 		set := make(map[resourceexchange.Entry]int, len(entries))
@@ -235,9 +219,8 @@ func TestResourceExchangeDemoSRSRoundTrip(t *testing.T) {
 		}
 		return set
 	}
-	if !recovered.Valid || !maps.Equal(entrySet(source.List.Entries), entrySet(recovered.List.Entries)) {
-		t.Fatalf("SRS did not preserve suffix and CIDR entries: %+v", recovered)
-	}
+	require.True(t, recovered.Valid, "SRS did not preserve suffix and CIDR entries: %+v", recovered)
+	require.Equal(t, entrySet(source.List.Entries), entrySet(recovered.List.Entries), "SRS did not preserve suffix and CIDR entries: %+v", recovered)
 }
 
 type resourcePausedReader struct {
@@ -283,9 +266,9 @@ func TestResourceExchangeSerializesBeforeReading(t *testing.T) {
 			select {
 			case <-started:
 			case w := <-done:
-				t.Fatalf("active exchange returned before reading: %d %s", w.Code, w.Body)
+				require.Failf(t, "active exchange returned before reading", "%d %s", w.Code, w.Body)
 			case <-time.After(5 * time.Second):
-				t.Fatal("active exchange did not begin reading")
+				require.Fail(t, "active exchange did not begin reading")
 			}
 
 			other := requests[1-i]
@@ -294,18 +277,18 @@ func TestResourceExchangeSerializesBeforeReading(t *testing.T) {
 			select {
 			case w := <-competing:
 				got := decodeResourceResponse[map[string]string](t, w, http.StatusServiceUnavailable)
-				if unread.read || got["error"] == "" || w.Header().Get("Connection") != "close" {
-					t.Fatalf("busy exchange did not reject the competing body: read=%t; response=%v %s", unread.read, w.Header(), w.Body)
-				}
+				require.False(t, unread.read, "busy exchange did not reject the competing body: response=%v %s", w.Header(), w.Body)
+				require.NotEmpty(t, got["error"], "busy exchange did not reject the competing body: response=%v %s", w.Header(), w.Body)
+				require.Equal(t, "close", w.Header().Get("Connection"), "busy exchange did not reject the competing body: response=%v %s", w.Header(), w.Body)
 			case <-time.After(5 * time.Second):
-				t.Fatal("competing exchange waited for the gate instead of being rejected")
+				require.Fail(t, "competing exchange waited for the gate instead of being rejected")
 			}
 			unblock()
 			select {
 			case w := <-done:
 				decodeResourceResponse[json.RawMessage](t, w, http.StatusOK)
 			case <-time.After(5 * time.Second):
-				t.Fatal("active exchange did not finish")
+				require.Fail(t, "active exchange did not finish")
 			}
 			resourceResponse[json.RawMessage](t, h, resourceRequest(other.path, other.media, strings.NewReader(other.body), s.Token), http.StatusOK)
 		})

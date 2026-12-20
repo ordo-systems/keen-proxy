@@ -7,6 +7,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDevicesMarksMultiLANBindingAmbiguity(t *testing.T) {
@@ -31,49 +32,34 @@ func TestDevicesMarksMultiLANBindingAmbiguity(t *testing.T) {
 	for _, device := range d.Devices() {
 		got[device.MAC] = device
 	}
-	if count := d.Status(t.Context()).OnlineDevices; count != 4 {
-		t.Fatalf("online device count = %d, want 4 distinct MACs", count)
-	}
-	if !got["02:00:00:00:00:01"].AddressConflict || !got["02:00:00:00:00:02"].AddressConflict {
-		t.Fatalf("colliding MACs are not marked: %+v", got)
-	}
-	if got["02:00:00:00:00:03"].AddressConflict || got["02:00:00:00:00:03"].BindingUnresolved {
-		t.Fatalf("one MAC on two ingress interfaces is not ambiguous: %+v", got["02:00:00:00:00:03"])
-	}
+	require.Equal(t, 4, d.Status(t.Context()).OnlineDevices, "online device count")
+	require.True(t, got["02:00:00:00:00:01"].AddressConflict, "colliding MACs are not marked: %+v", got)
+	require.True(t, got["02:00:00:00:00:02"].AddressConflict, "colliding MACs are not marked: %+v", got)
+	require.False(t, got["02:00:00:00:00:03"].AddressConflict, "one MAC on two ingress interfaces is not ambiguous: %+v", got["02:00:00:00:00:03"])
+	require.False(t, got["02:00:00:00:00:03"].BindingUnresolved, "one MAC on two ingress interfaces is not ambiguous: %+v", got["02:00:00:00:00:03"])
 	roaming, ok := got["02:00:00:00:00:04"]
-	if !ok {
-		t.Fatalf("MAC with several learned IPv4 addresses is missing: %+v", got)
-	}
-	if !roaming.BindingUnresolved || roaming.AddressConflict || roaming.IP != "" {
-		t.Fatalf("several bindings must stay unresolved without a chosen address: %+v", roaming)
-	}
-	if roaming.Client != "Roaming laptop" || roaming.Mode != model.ModeFull {
-		t.Fatalf("configured identity lost on unresolved MAC: %+v", roaming)
-	}
+	require.True(t, ok, "MAC with several learned IPv4 addresses is missing: %+v", got)
+	require.True(t, roaming.BindingUnresolved, "several bindings must stay unresolved without a chosen address: %+v", roaming)
+	require.False(t, roaming.AddressConflict, "several bindings must stay unresolved without a chosen address: %+v", roaming)
+	require.Empty(t, roaming.IP, "several bindings must stay unresolved without a chosen address: %+v", roaming)
+	require.Equal(t, "Roaming laptop", roaming.Client, "configured identity lost on unresolved MAC: %+v", roaming)
+	require.Equal(t, model.ModeFull, roaming.Mode, "configured identity lost on unresolved MAC: %+v", roaming)
 	raw, err := json.Marshal(roaming)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"binding_unresolved":true`) || !strings.Contains(string(raw), `"ip":""`) {
-		t.Fatalf("API device does not expose an unresolved binding without an address: %s", raw)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"binding_unresolved":true`, "API device does not expose an unresolved binding without an address: %s", raw)
+	require.Contains(t, string(raw), `"ip":""`, "API device does not expose an unresolved binding without an address: %s", raw)
 
 	// The same snapshot in single-LAN mode must not report a conflict or an
 	// unresolved MAC binding.
 	single := cfg.Clone()
 	single.LAN.AdditionalInterfaces = nil
 	d.cfg = single
-	if count := d.Status(t.Context()).OnlineDevices; count != 3 {
-		t.Fatalf("single-LAN online device count = %d, want 3 resolved MACs", count)
-	}
+	require.Equal(t, 3, d.Status(t.Context()).OnlineDevices, "single-LAN online device count")
 	singleDevices := map[string]Device{}
 	for _, device := range d.Devices() {
-		if device.AddressConflict || device.BindingUnresolved {
-			t.Fatalf("single-LAN device reported an ambiguous binding: %+v", device)
-		}
+		require.False(t, device.AddressConflict, "single-LAN device reported an ambiguous binding: %+v", device)
+		require.False(t, device.BindingUnresolved, "single-LAN device reported an ambiguous binding: %+v", device)
 		singleDevices[device.MAC] = device
 	}
-	if _, ok := singleDevices["02:00:00:00:00:04"]; ok {
-		t.Fatalf("multiple bindings leaked into single-LAN devices: %+v", singleDevices)
-	}
+	require.NotContains(t, singleDevices, "02:00:00:00:00:04", "multiple bindings leaked into single-LAN devices: %+v", singleDevices)
 }

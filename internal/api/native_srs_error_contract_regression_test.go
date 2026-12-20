@@ -11,6 +11,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSRSErrorContractRegression(t *testing.T) {
@@ -46,14 +47,10 @@ func TestNativeSRSErrorContractRegression(t *testing.T) {
 				// GeoSiteList with one category (field 1) named "listed" (field 1).
 				wire := strings.NewReader("\x0a\x08\x0a\x06listed")
 				catalog, err := resourceexchange.ReadGeoSite(wire, wire.Size())
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				_, err = catalog.Compile([]string{"absent"})
 				var unavailable *resourceexchange.GeoSiteTagUnavailableError
-				if !errors.As(err, &unavailable) {
-					t.Fatalf("synthetic catalog did not produce the missing-category error: %v", err)
-				}
+				require.ErrorAs(t, err, &unavailable, "synthetic catalog did not produce the missing-category error")
 				backendErr = errors.Join(err, backendErr)
 			}
 

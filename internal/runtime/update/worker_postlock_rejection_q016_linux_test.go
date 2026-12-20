@@ -1,11 +1,12 @@
 package update
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,44 +31,34 @@ func TestQ016StartWorkerPostLockRejections(t *testing.T) {
 			}
 			// A directory blocks the later log open even if either earlier rejection is lost.
 			log := filepath.Join(dir, "installer.log")
-			if err := os.Mkdir(log, 0700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Mkdir(log, 0700))
 
 			// No shell, installer bytes, or eligible package release.
 			m := &Manager{dir: dir, prefix: dir, metadata: filepath.Join(dir, "installed")}
 			current := installState{Current: "v0.4.0", Variant: "full"}
 			if tt.migrate {
 				writeTreeFile(t, m.metadata, "current v0.4.0\nvariant full\n", 0600)
-				if got := m.installed(); got != current {
-					t.Fatalf("installed fixture = %+v, want %+v", got, current)
-				}
+				require.Equal(t, current, m.installed(), "installed fixture")
 			}
 			target := releaseIdentity{tag: "v0.5.0", variant: "full"}
 			err := m.startWorker(current, target, nil, tt.migrate)
-			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("startWorker = %v, want %v", err, tt.wantErr)
-			}
+			assert.ErrorIs(t, err, tt.wantErr, "startWorker")
 			if tt.wantErr == unix.EISDIR {
 				var pathErr *os.PathError
-				if !errors.As(err, &pathErr) || pathErr.Op != "open" || pathErr.Path != log {
-					t.Errorf("startWorker = %v, want an open error for the fixture log", err)
+				if assert.ErrorAs(t, err, &pathErr, "startWorker want an open error for the fixture log") {
+					assert.Equal(t, "open", pathErr.Op, "startWorker want an open error for the fixture log")
+					assert.Equal(t, log, pathErr.Path, "startWorker want an open error for the fixture log")
 				}
 			}
-			if raw, err := os.ReadFile(job); err != nil || string(raw) != prior {
-				t.Errorf("job = %q, %v; want unchanged %q", raw, err, prior)
+			raw, err := os.ReadFile(job)
+			if assert.NoError(t, err, "job") {
+				assert.Equal(t, prior, string(raw), "job want unchanged")
 			}
 			f, err := os.OpenFile(filepath.Join(dir, "job.lock"), os.O_RDWR, 0)
-			if err != nil {
-				t.Fatalf("open existing job.lock after rejection: %v", err)
-			}
+			require.NoError(t, err, "open existing job.lock after rejection")
 			lockErr := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-			if err := f.Close(); err != nil {
-				t.Errorf("close independent lock probe: %v", err)
-			}
-			if lockErr != nil {
-				t.Errorf("exclusive lock after rejection: %v", lockErr)
-			}
+			assert.NoError(t, f.Close(), "close independent lock probe")
+			assert.NoError(t, lockErr, "exclusive lock after rejection")
 		})
 	}
 }

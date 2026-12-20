@@ -10,6 +10,8 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Verify the pinned lx core's real sockets. An unavailable source must fail
@@ -37,13 +39,11 @@ func TestLXDirectSourceSockets(t *testing.T) {
 				if tc.family == "6" && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
 					t.Skipf("IPv6 loopback unavailable: %v", err)
 				}
-				t.Fatal(err)
+				require.NoError(t, err)
 			}
 			defer listener.Close()
 			receiver, err := net.ListenUDP("udp"+tc.family, &net.UDPAddr{IP: net.ParseIP(tc.host)})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer receiver.Close()
 			options := map[string]any{"type": "direct"}
 			if tc.ipv4 != "" {
@@ -53,14 +53,11 @@ func TestLXDirectSourceSockets(t *testing.T) {
 				options["inet6_bind_address"] = tc.ipv6
 			}
 			e := &Engine{}
-			if _, err := e.Apply(outboundConfig(t, options)); err != nil {
-				t.Fatal(err)
-			}
+			_, err = e.Apply(outboundConfig(t, options))
+			require.NoError(t, err)
 			defer e.Close()
 			o, engCtx, ok := e.Outbound("node")
-			if !ok {
-				t.Fatal("configured Direct outbound did not start")
-			}
+			require.True(t, ok, "configured Direct outbound did not start")
 			ctx, cancel := context.WithTimeout(engCtx, 3*time.Second)
 			defer cancel()
 			tcpDst := M.ParseSocksaddr(listener.Addr().String())
@@ -74,33 +71,24 @@ func TestLXDirectSourceSockets(t *testing.T) {
 				defer udp.Close()
 			}
 			if tc.wantSource == "" {
-				if !errors.Is(tcpErr, syscall.EADDRNOTAVAIL) || !errors.Is(udpErr, syscall.EADDRNOTAVAIL) {
-					t.Fatalf("missing source should fail at bind for both protocols: TCP %v, UDP %v", tcpErr, udpErr)
-				}
+				require.ErrorIs(t, tcpErr, syscall.EADDRNOTAVAIL, "missing source should fail at bind for TCP")
+				require.ErrorIs(t, udpErr, syscall.EADDRNOTAVAIL, "missing source should fail at bind for UDP")
 				return
 			}
-			if tcpErr != nil || udpErr != nil {
-				t.Fatalf("valid source should work for both protocols: TCP %v, UDP %v", tcpErr, udpErr)
-			}
+			require.NoError(t, tcpErr, "valid source should work for TCP")
+			require.NoError(t, udpErr, "valid source should work for UDP")
 			deadline, _ := ctx.Deadline()
 			_ = listener.SetDeadline(deadline)
 			peer, err := listener.AcceptTCP()
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer peer.Close()
-			if got := peer.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap(); got != netip.MustParseAddr(tc.wantSource) {
-				t.Errorf("TCP peer = %s, want %s", got, tc.wantSource)
-			}
-			if _, err := udp.WriteTo([]byte{1}, udpDst.UDPAddr()); err != nil {
-				t.Fatal(err)
-			}
+			assert.Equal(t, netip.MustParseAddr(tc.wantSource), peer.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap(), "TCP peer")
+			_, err = udp.WriteTo([]byte{1}, udpDst.UDPAddr())
+			require.NoError(t, err)
 			_ = receiver.SetReadDeadline(deadline)
-			if _, from, err := receiver.ReadFromUDPAddrPort(make([]byte, 1)); err != nil {
-				t.Fatal(err)
-			} else if got := from.Addr().Unmap(); got != netip.MustParseAddr(tc.wantSource) {
-				t.Errorf("UDP peer = %s, want %s", got, tc.wantSource)
-			}
+			_, from, err := receiver.ReadFromUDPAddrPort(make([]byte, 1))
+			require.NoError(t, err)
+			assert.Equal(t, netip.MustParseAddr(tc.wantSource), from.Addr().Unmap(), "UDP peer")
 		})
 	}
 }

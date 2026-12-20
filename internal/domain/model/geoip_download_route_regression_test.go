@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
 
 func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 	const route = "download"
@@ -114,11 +118,9 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			cfg := Config{GeoIP: GeoIP{DownloadVia: tt.id}, Connections: tt.connections, Subscriptions: tt.feeds}
 			got, err := cfg.GeoIPDownloadRoute()
 			if tt.wantErr == "" {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-			} else if err == nil || err.Error() != tt.wantErr {
-				t.Errorf("error = %v, want %q", err, tt.wantErr)
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.wantErr)
 			}
 			var wantConn *Connection
 			if tt.connPos > 0 {
@@ -128,11 +130,15 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			if tt.feedPos > 0 {
 				wantSub = &cfg.Subscriptions[tt.feedPos-1]
 			}
-			if got.Connection != wantConn {
-				t.Errorf("connection = %p, want original config element %p", got.Connection, wantConn)
+			if wantConn == nil {
+				assert.Nil(t, got.Connection)
+			} else {
+				assert.Same(t, wantConn, got.Connection, "want original config element")
 			}
-			if got.Subscription != wantSub {
-				t.Errorf("subscription = %p, want original config element %p", got.Subscription, wantSub)
+			if wantSub == nil {
+				assert.Nil(t, got.Subscription)
+			} else {
+				assert.Same(t, wantSub, got.Subscription, "want original config element")
 			}
 		})
 	}

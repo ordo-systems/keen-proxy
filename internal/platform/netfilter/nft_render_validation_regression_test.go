@@ -2,10 +2,10 @@ package netfilter
 
 import (
 	"net/netip"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTBatchValidationErrors(t *testing.T) {
@@ -102,9 +102,7 @@ func TestNFTBatchValidationBoundaries(t *testing.T) {
 	t.Run("empty redirect needs no ports", func(t *testing.T) {
 		p := Plan{Mode: model.InterceptRedirect}
 		batch, err := p.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		const want = `create table ip keenproxy { comment "keenproxy-managed-v1"; }
 add chain ip keenproxy dns { type nat hook prerouting priority -99; policy accept; }
 add rule ip keenproxy dns ct direction reply return
@@ -112,42 +110,31 @@ add rule ip keenproxy dns ct status dnat return
 add chain ip keenproxy tcp_redirect { type nat hook prerouting priority -98; policy accept; }
 add chain ip keenproxy quic_guard { type filter hook forward priority -5; policy accept; }
 `
-		if batch != want {
-			t.Fatalf("batch:\n%s\nwant:\n%s", batch, want)
-		}
+		require.Equal(t, want, batch)
 	})
 	t.Run("DNS-only redirect needs no application ports", func(t *testing.T) {
 		p := Plan{Mode: model.InterceptRedirect, Interfaces: []string{"l"}, DNSPort: 1}
 		batch, err := p.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		dns := nftTestChain(t, batch, "dns")
-		if !strings.Contains(dns, `iifname "l" meta l4proto { tcp, udp } th dport 53 redirect to :1`+"\n") {
-			t.Fatalf("missing DNS redirect on one-byte interface:\n%s", dns)
-		}
+		require.Contains(t, dns, `iifname "l" meta l4proto { tcp, udp } th dport 53 redirect to :1`+"\n", "missing DNS redirect on one-byte interface")
 	})
 	t.Run("ingress-only redirect needs no LAN DNS port", func(t *testing.T) {
 		p := Plan{Mode: model.InterceptRedirect, TCPPort: 65535, SourcesIngress: []IngressSource{
 			{IP: netip.MustParseAddr("192.0.2.10"), Interface: "abcdefghijklmno"},
 		}}
 		batch, err := p.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		tcp := nftTestChain(t, batch, "tcp_redirect")
-		if !strings.Contains(tcp, `iifname "abcdefghijklmno" ip saddr 192.0.2.10 meta l4proto tcp redirect to :65535`+"\n") ||
-			strings.Contains(batch, "th dport 53 redirect") || strings.Contains(batch, "udp_tproxy") {
-			t.Fatalf("want only TCP interception, no LAN DNS redirect or TPROXY:\n%s", batch)
-		}
+		require.Contains(t, tcp, `iifname "abcdefghijklmno" ip saddr 192.0.2.10 meta l4proto tcp redirect to :65535`+"\n", "want TCP interception")
+		require.NotContains(t, batch, "th dport 53 redirect", "want no LAN DNS redirect")
+		require.NotContains(t, batch, "udp_tproxy", "want no TPROXY")
 	})
 	t.Run("scoped and unscoped bypass precede interception", func(t *testing.T) {
 		p := nftValidationFixture()
 		p.Interfaces = []string{"!", "~", "br-guest.30"}
 		batch, err := p.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		nftRequireOrder(t, nftTestChain(t, batch, "dns"), `iifname "!"`, `iifname "~"`, `iifname "br-guest.30"`)
 		nftRequireOrder(t, nftTestChain(t, batch, "tcp_redirect"),
 			"ip saddr 192.0.2.0/24 ip daddr 203.0.113.0/24 return\n",
@@ -169,7 +156,6 @@ func nftValidationFixture() Plan {
 func requireNFTBatchError(t *testing.T, p Plan, want string) {
 	t.Helper()
 	batch, err := p.NFTBatch()
-	if err == nil || err.Error() != want || batch != "" {
-		t.Fatalf("NFTBatch() = (%q, %v), want empty batch and error %q", batch, err, want)
-	}
+	require.Empty(t, batch)
+	require.EqualError(t, err, want)
 }

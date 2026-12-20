@@ -1,9 +1,11 @@
 package model
 
 import (
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLANConfigContract(t *testing.T) {
@@ -18,9 +20,7 @@ lan:
   additional_wans: [wan9, wan1]
   strict_ingress: true
 `))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		want := LAN{
 			Interface:            "br0",
 			WAN:                  " eth+ ",
@@ -29,20 +29,12 @@ lan:
 			ConfirmedLANs:        map[string]string{"007": digest},
 			StrictIngress:        true,
 		}
-		if !reflect.DeepEqual(cfg.LAN, want) {
-			t.Fatalf("parsed LAN = %+v, want %+v", cfg.LAN, want)
-		}
+		require.Equal(t, want, cfg.LAN, "parsed LAN")
 		saved, err := cfg.Marshal()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		reloaded, err := Parse(saved)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(reloaded.LAN, want) {
-			t.Errorf("reloaded LAN = %+v, want %+v", reloaded.LAN, want)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, want, reloaded.LAN, "reloaded LAN")
 	})
 
 	t.Run("numeric alias in a list is rejected before validation", func(t *testing.T) {
@@ -53,9 +45,7 @@ lan:
   additional_wans: [wan9, *legacy]
 `))
 		const want = "parse configuration: lan.additional_wans[1]: expected an interface name string"
-		if err == nil || err.Error() != want {
-			t.Errorf("Parse() = %v, want %q", err, want)
-		}
+		assert.EqualError(t, err, want)
 	})
 
 	t.Run("default ingress participates in ordered validation", func(t *testing.T) {

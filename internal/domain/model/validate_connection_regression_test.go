@@ -2,8 +2,10 @@ package model
 
 import (
 	"fmt"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateConnectionDefinitionCount(t *testing.T) {
@@ -108,13 +110,15 @@ func assertConnectionDiagnostics(t *testing.T, cn Connection, target, router boo
 	validateConnection(&cn, target, router, nil, func(format string, args ...any) {
 		got = append(got, fmt.Sprintf(format, args...))
 	})
+	if len(want) == 0 {
+		require.Empty(t, got)
+		return
+	}
 	expected := make([]string, len(want))
 	for i, diagnostic := range want {
 		expected[i] = `connection "edge": ` + diagnostic
 	}
-	if !slices.Equal(got, expected) {
-		t.Fatalf("diagnostics = %q; want %q", got, expected)
-	}
+	require.Equal(t, expected, got)
 }
 
 func TestValidateConnectionRejectedLinkCallback(t *testing.T) {
@@ -156,9 +160,7 @@ func TestValidateConnectionRejectedLinkCallback(t *testing.T) {
 			var policy func(*Connection) bool
 			if tc.policy != nil {
 				policy = func(candidate *Connection) bool {
-					if candidate != &cn {
-						t.Error("policy did not receive the connection being validated")
-					}
+					assert.Same(t, &cn, candidate, "policy did not receive the connection being validated")
 					got = append(got, callback)
 					return *tc.policy
 				}
@@ -166,9 +168,7 @@ func TestValidateConnectionRejectedLinkCallback(t *testing.T) {
 			validateConnection(&cn, false, false, policy, func(format string, args ...any) {
 				got = append(got, fmt.Sprintf(format, args...))
 			})
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("events = %q; want %q", got, tc.want)
-			}
+			require.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -178,21 +178,15 @@ func TestValidateConnectionRejectedLinkEntryPoints(t *testing.T) {
 	const want = "invalid configuration:\n  " + `connection "edge": link: security="none" is not supported: TLS is required`
 	cfg := &Config{Connections: []Connection{{ID: "edge", Type: ConnLink, Link: link, Disabled: true}}}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("saved configuration must be loadable for repair: %v", err)
-	}
-	if err := cfg.ValidateImport(); err == nil || err.Error() != want {
-		t.Fatalf("import error = %v; want %q", err, want)
-	}
+	require.NoError(t, cfg.Validate(), "saved configuration must be loadable for repair")
+	require.EqualError(t, cfg.ValidateImport(), want)
 	saved := cfg.Clone()
 	reads := 0
 	current := func() *Config { reads++; return saved }
-	if err := cfg.ValidateDraftAgainst(current); err != nil || reads != 1 {
-		t.Fatalf("unchanged inactive draft: error = %v, snapshot reads = %d; want nil, 1", err, reads)
-	}
+	require.NoError(t, cfg.ValidateDraftAgainst(current), "unchanged inactive draft")
+	require.Equal(t, 1, reads, "unchanged inactive draft snapshot reads")
 	cfg.Connections[0].Disabled = false
 	reads = 0
-	if err := cfg.ValidateDraftAgainst(current); err == nil || err.Error() != want || reads != 0 {
-		t.Fatalf("enabled draft: error = %v, snapshot reads = %d; want %q, 0", err, reads, want)
-	}
+	require.EqualError(t, cfg.ValidateDraftAgainst(current), want, "enabled draft")
+	require.Equal(t, 0, reads, "enabled draft snapshot reads")
 }

@@ -2,33 +2,26 @@ package catalog
 
 import (
 	"encoding/json"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPresetJSONUsesDomainsWithoutExportMetadata(t *testing.T) {
 	raw, err := data.ReadFile("presets.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, input := range [][]byte{raw, mustCatalogJSON(t)} {
 		var presets []map[string]json.RawMessage
-		if err := json.Unmarshal(input, &presets); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(input, &presets))
 		for _, p := range presets {
 			for _, key := range []string{"version", "source", "entries"} {
-				if _, ok := p[key]; ok {
-					t.Fatalf("preset %s exposes %s", p["id"], key)
-				}
+				require.NotContains(t, p, key, "preset %s exposes %s", p["id"], key)
 			}
 			var domains []string
-			if err := json.Unmarshal(p["domains"], &domains); err != nil || len(domains) == 0 {
-				t.Fatalf("missing domains for %s: %v", p["id"], err)
-			}
+			require.NoError(t, json.Unmarshal(p["domains"], &domains), "missing domains for %s", p["id"])
+			require.NotEmpty(t, domains, "missing domains for %s", p["id"])
 		}
 	}
 }
@@ -36,9 +29,7 @@ func TestPresetJSONUsesDomainsWithoutExportMetadata(t *testing.T) {
 func mustCatalogJSON(t *testing.T) []byte {
 	t.Helper()
 	raw, err := json.Marshal(Presets)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return raw
 }
 
@@ -55,17 +46,15 @@ func TestAutoUpdateDetectsContentChangesWithoutExportVersion(t *testing.T) {
 	c := model.Config{Groups: []model.Group{g, {Preset: &model.Preset{ID: "missing", AutoUpdate: true}}, {Preset: &model.Preset{ID: "test"}}}}
 	AutoUpdate(&c)
 	got := c.Groups[0]
-	if !slices.Equal(got.Entries, []string{"keep.test", "mine.test", "new.test"}) || got.Preset.Version == previous || !got.Preset.AutoUpdate {
-		t.Fatalf("content update lost: %+v", got)
-	}
+	require.Equal(t, []string{"keep.test", "mine.test", "new.test"}, got.Entries, "content update lost: %+v", got)
+	require.NotEqual(t, previous, got.Preset.Version, "content update lost: %+v", got)
+	require.True(t, got.Preset.AutoUpdate, "content update lost: %+v", got)
 	revision := got.Preset.Version
 	AutoUpdate(&c)
-	if c.Groups[0].Preset.Version != revision || !slices.Equal(c.Groups[0].Entries, got.Entries) {
-		t.Fatal("update is not idempotent")
-	}
-	if c.Groups[1].Preset.ID != "missing" || c.Groups[2].Preset.Version != "" {
-		t.Fatal("updated unknown or opted-out preset")
-	}
+	require.Equal(t, revision, c.Groups[0].Preset.Version, "update is not idempotent")
+	require.Equal(t, got.Entries, c.Groups[0].Entries, "update is not idempotent")
+	require.Equal(t, "missing", c.Groups[1].Preset.ID, "updated unknown or opted-out preset")
+	require.Empty(t, c.Groups[2].Preset.Version, "updated unknown or opted-out preset")
 }
 
 func TestPresetRevisionTracksRoutingContentOnly(t *testing.T) {
@@ -76,14 +65,10 @@ func TestPresetRevisionTracksRoutingContentOnly(t *testing.T) {
 	p.Description = "Updated description"
 	p.Category = "Development"
 	unchanged, _ := Update(installed, p)
-	if unchanged.Preset.Version != initial {
-		t.Fatal("display metadata changed routing revision")
-	}
+	require.Equal(t, initial, unchanged.Preset.Version, "display metadata changed routing revision")
 	p.Prefixes = []string{"192.0.2.0/24"}
 	changed, _ := Update(unchanged, p)
-	if changed.Preset.Version == initial {
-		t.Fatal("prefix change did not change revision")
-	}
+	require.NotEqual(t, initial, changed.Preset.Version, "prefix change did not change revision")
 }
 
 func TestAutoUpdateRotatesPresetPrefixes(t *testing.T) {
@@ -112,17 +97,14 @@ func TestAutoUpdateRotatesPresetPrefixes(t *testing.T) {
 	c := model.Config{Groups: []model.Group{optedIn, saved}}
 	Presets = []Preset{p}
 	AutoUpdate(&c)
-	if got := c.Groups[0]; got.Preset.Version != p.revision() || !slices.Equal(got.Entries, saved.Entries) {
-		t.Fatalf("legacy revision recovery: %+v", got)
-	}
+	require.Equal(t, p.revision(), c.Groups[0].Preset.Version, "legacy revision recovery: %+v", c.Groups[0])
+	require.Equal(t, saved.Entries, c.Groups[0].Entries, "legacy revision recovery: %+v", c.Groups[0])
 
 	// Rotate managed hosts without changing the domain list. An IP that the
 	// user already added must stay manual even when the catalog also lists it.
 	Presets[0].Prefixes = []string{newIP, manual}
 	AutoUpdate(&c)
-	if got := c.Groups[0]; !slices.Equal(got.Entries, []string{newIP, manual, "local.example", domain}) {
-		t.Fatalf("rotated entries: %v", got.Entries)
-	}
+	require.Equal(t, []string{newIP, manual, "local.example", domain}, c.Groups[0].Entries, "rotated entries")
 
 	// Both kinds of exclusion survive a round trip, and a newly bundled
 	// broader prefix cannot reopen either excluded address.
@@ -131,20 +113,19 @@ func TestAutoUpdateRotatesPresetPrefixes(t *testing.T) {
 	got := c.Groups[0]
 	want := []string{off, newIP, manual, "local.example", domain}
 	active := []string{newIP, manual, "local.example", domain}
-	if !slices.Equal(got.Entries, want) || !slices.Equal(slices.Collect(got.ActiveEntries()), active) ||
-		!slices.Equal(got.DisabledEntries, saved.DisabledEntries) || !got.Preset.AutoUpdate {
-		t.Fatalf("updated group: %+v (active %v)", got, slices.Collect(got.ActiveEntries()))
-	}
+	require.Equal(t, want, got.Entries, "updated group: %+v", got)
+	require.Equal(t, active, slices.Collect(got.ActiveEntries()), "updated group active entries: %+v", got)
+	require.Equal(t, saved.DisabledEntries, got.DisabledEntries, "updated group: %+v", got)
+	require.True(t, got.Preset.AutoUpdate, "updated group: %+v", got)
 	AutoUpdate(&c)
 	repeated, diff := Update(got, Presets[0])
-	if !reflect.DeepEqual(c.Groups[0], got) || !reflect.DeepEqual(repeated, got) || len(diff.Added) != 0 || len(diff.Removed) != 0 {
-		t.Fatalf("repeated merge changed group: %+v (%+v)", repeated, diff)
-	}
-	if !reflect.DeepEqual(c.Groups[1], saved) {
-		t.Fatal("automatic update changed the opted-out group")
-	}
+	require.Equal(t, got, c.Groups[0], "repeated merge changed group")
+	require.Equal(t, got, repeated, "repeated merge changed group: %+v (%+v)", repeated, diff)
+	require.Empty(t, diff.Added, "repeated merge changed group: %+v (%+v)", repeated, diff)
+	require.Empty(t, diff.Removed, "repeated merge changed group: %+v (%+v)", repeated, diff)
+	require.Equal(t, saved, c.Groups[1], "automatic update changed the opted-out group")
 	preview, _ := Update(c.Groups[1], Presets[0])
-	if !slices.Equal(preview.Entries, want) || preview.Preset.AutoUpdate || preview.Preset.Version != got.Preset.Version {
-		t.Fatalf("explicit preview disagrees with automatic merge: %+v", preview)
-	}
+	require.Equal(t, want, preview.Entries, "explicit preview disagrees with automatic merge: %+v", preview)
+	require.False(t, preview.Preset.AutoUpdate, "explicit preview disagrees with automatic merge: %+v", preview)
+	require.Equal(t, got.Preset.Version, preview.Preset.Version, "explicit preview disagrees with automatic merge: %+v", preview)
 }

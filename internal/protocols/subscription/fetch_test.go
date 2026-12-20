@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/publicip"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Provider tokens live in the feed URL; a redirect must not hand them to
@@ -39,21 +41,12 @@ func TestFetchRedirectStripsReferer(t *testing.T) {
 	defer feed.Close()
 
 	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret", "test-device", AllowLocalLiteral)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(body) == 0 {
-		t.Fatal("redirected feed body lost")
-	}
-	if hops != 1 {
-		t.Fatalf("redirect not followed once: %d", hops)
-	}
-	if initialHWID == "" || sawHWID != initialHWID {
-		t.Error("same-origin redirect did not retain the original installation ID")
-	}
-	if sawReferer != "" {
-		t.Errorf("Referer leaked the feed URL to the redirect target: %q", sawReferer)
-	}
+	require.NoError(t, err)
+	require.NotEmpty(t, body, "redirected feed body lost")
+	require.Equal(t, 1, hops, "redirect not followed once")
+	assert.NotEmpty(t, initialHWID, "same-origin redirect did not retain the original installation ID")
+	assert.Equal(t, initialHWID, sawHWID, "same-origin redirect did not retain the original installation ID")
+	assert.Empty(t, sawReferer, "Referer leaked the feed URL to the redirect target")
 }
 
 func TestFeedRedirectDoesNotReachAnotherLocalService(t *testing.T) {
@@ -65,9 +58,8 @@ func TestFeedRedirectDoesNotReachAnotherLocalService(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer feed.Close()
-	if _, _, err := Fetch(t.Context(), feed.URL, "", AllowLocalLiteral); !errors.Is(err, errFeedDestination) {
-		t.Fatalf("redirect to a different local service was not denied: %v", err)
-	}
+	_, _, err := Fetch(t.Context(), feed.URL, "", AllowLocalLiteral)
+	require.ErrorIs(t, err, errFeedDestination, "redirect to a different local service was not denied")
 }
 
 func TestFeedRedirectDoesNotDowngradeHTTPS(t *testing.T) {
@@ -84,11 +76,9 @@ func TestFeedRedirectDoesNotDowngradeHTTPS(t *testing.T) {
 	resp, err := client.Get(feed.URL)
 	if err == nil {
 		resp.Body.Close()
-		t.Fatal("HTTPS feed followed a cleartext redirect")
+		require.FailNow(t, "HTTPS feed followed a cleartext redirect")
 	}
-	if got := fetchError(err).Error(); got != "subscription redirect failed" {
-		t.Fatalf("downgrade error category: %s", got)
-	}
+	assert.EqualError(t, fetchError(err), "subscription redirect failed")
 }
 
 func TestFeedRedirectNeverRestoresOriginalCredentialsAtAnotherOrigin(t *testing.T) {
@@ -98,12 +88,11 @@ func TestFeedRedirectNeverRestoresOriginalCredentialsAtAnotherOrigin(t *testing.
 	secondHop.Header.Set("Authorization", "Bearer test-token")
 	secondHop.Header.Set("Cookie", "session=test-token")
 	secondHop.Header.Set("X-Hwid", "test-device")
-	if err := checkFeedRedirect(secondHop, []*http.Request{original, firstHop}); err != nil {
-		t.Fatal(err)
-	}
-	if secondHop.Header.Get("Authorization") != "" || secondHop.Header.Get("Cookie") != "" || secondHop.Header.Get("X-Hwid") != "" || secondHop.URL.User != nil {
-		t.Fatal("redirect away from the feed origin retained credentials")
-	}
+	require.NoError(t, checkFeedRedirect(secondHop, []*http.Request{original, firstHop}))
+	assert.Empty(t, secondHop.Header.Get("Authorization"), "redirect away from the feed origin retained credentials")
+	assert.Empty(t, secondHop.Header.Get("Cookie"), "redirect away from the feed origin retained credentials")
+	assert.Empty(t, secondHop.Header.Get("X-Hwid"), "redirect away from the feed origin retained credentials")
+	assert.Nil(t, secondHop.URL.User, "redirect away from the feed origin retained credentials")
 }
 
 func TestFeedRedirectHWIDOrigin(t *testing.T) {
@@ -120,12 +109,8 @@ func TestFeedRedirectHWIDOrigin(t *testing.T) {
 		original := httptest.NewRequest(http.MethodGet, tc.source, nil)
 		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
 		req.Header.Set("X-Hwid", "test-device")
-		if err := checkFeedRedirect(req, []*http.Request{original}); err != nil {
-			t.Fatal(err)
-		}
-		if got := req.Header.Get("X-Hwid"); got != tc.want {
-			t.Errorf("redirect to %s: HWID = %q, want %q", tc.target, got, tc.want)
-		}
+		require.NoError(t, checkFeedRedirect(req, []*http.Request{original}))
+		assert.Equal(t, tc.want, req.Header.Get("X-Hwid"), "redirect to %s", tc.target)
 	}
 }
 
@@ -135,32 +120,24 @@ func TestFeedHWIDUsesOnlyCanonicalOriginAndSecret(t *testing.T) {
 	hwid := feedHWID(secret, first)
 	t.Run("same origin", func(t *testing.T) {
 		rotated := httptest.NewRequest(http.MethodGet, "https://FEED.example:0443/other?token=second", nil).URL
-		if feedHWID(secret, rotated) != hwid {
-			t.Fatal("URL changes on the same origin changed HWID")
-		}
+		assert.Equal(t, hwid, feedHWID(secret, rotated), "URL changes on the same origin changed HWID")
 	})
 	t.Run("internationalized host", func(t *testing.T) {
 		unicode := httptest.NewRequest(http.MethodGet, "https://b\u00fccher.example/sub", nil).URL
 		punycode := httptest.NewRequest(http.MethodGet, "https://xn--bcher-kva.example/sub", nil).URL
-		if feedHWID(secret, unicode) != feedHWID(secret, punycode) {
-			t.Fatal("IDNA spelling changed HWID")
-		}
+		assert.Equal(t, feedHWID(secret, unicode), feedHWID(secret, punycode), "IDNA spelling changed HWID")
 	})
 	for _, origin := range []string{"http://feed.example", "https://feed.example:8443", "https://other.example"} {
 		dest := httptest.NewRequest(http.MethodGet, origin, nil).URL
-		if feedHWID(secret, dest) == hwid {
-			t.Errorf("different origin %s has the same HWID", origin)
-		}
+		assert.NotEqual(t, hwid, feedHWID(secret, dest), "different origin %s has the same HWID", origin)
 	}
-	if feedHWID("other installation", first) == hwid {
-		t.Fatal("different installation has the same HWID")
-	}
+	assert.NotEqual(t, hwid, feedHWID("other installation", first), "different installation has the same HWID")
 }
 
 func TestParseDoesNotAcceptPartialLinkListOnLongLine(t *testing.T) {
-	if servers, err := Parse([]byte(vlessLink + "\n" + strings.Repeat("x", 1<<20))); err == nil || len(servers) != 0 {
-		t.Fatalf("overlong line must reject the partial list: got %d servers, err=%v", len(servers), err)
-	}
+	servers, err := Parse([]byte(vlessLink + "\n" + strings.Repeat("x", 1<<20)))
+	require.Error(t, err, "overlong line must reject the partial list")
+	assert.Empty(t, servers, "overlong line must reject the partial list")
 }
 
 func TestFetchRedirectLimit(t *testing.T) {
@@ -170,12 +147,8 @@ func TestFetchRedirectLimit(t *testing.T) {
 	}))
 	defer server.Close()
 	_, _, err := Fetch(context.Background(), server.URL+"/sub", "", AllowLocalLiteral)
-	if err == nil {
-		t.Fatal("endless redirect chain accepted")
-	}
-	if strings.Contains(err.Error(), server.URL) {
-		t.Errorf("error echoes the feed URL: %v", err)
-	}
+	require.Error(t, err, "endless redirect chain accepted")
+	assert.NotContains(t, err.Error(), server.URL, "error echoes the feed URL")
 }
 
 // A malformed provider Location must not reach the status API or the journal:
@@ -187,16 +160,9 @@ func TestFetchMalformedRedirectErrorIsSafe(t *testing.T) {
 	}))
 	defer feed.Close()
 	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "", AllowLocalLiteral)
-	if err == nil {
-		t.Fatal("malformed redirect accepted")
-	}
-	if got := err.Error(); got != "subscription redirect was invalid" {
-		t.Fatalf("unexpected redirect error category: %s", got)
-	}
+	require.EqualError(t, err, "subscription redirect was invalid")
 	for _, leak := range []string{"supersecret", "other.example", "token="} {
-		if strings.Contains(err.Error(), leak) {
-			t.Errorf("error leaks %q: %v", leak, err)
-		}
+		assert.NotContains(t, err.Error(), leak, "error leaks %q", leak)
 	}
 }
 
@@ -206,15 +172,9 @@ func TestFetchHTTPErrorIsSafe(t *testing.T) {
 	}))
 	defer feed.Close()
 	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "", AllowLocalLiteral)
-	if err == nil {
-		t.Fatal("HTTP 403 accepted")
-	}
-	if strings.Contains(err.Error(), "supersecret") {
-		t.Errorf("error leaks the token: %v", err)
-	}
-	if !strings.Contains(err.Error(), "403") {
-		t.Errorf("status lost: %v", err)
-	}
+	require.Error(t, err, "HTTP 403 accepted")
+	assert.NotContains(t, err.Error(), "supersecret", "error leaks the token")
+	assert.ErrorContains(t, err, "403", "status lost")
 }
 
 func TestFetchResponseSizeLimit(t *testing.T) {
@@ -233,11 +193,11 @@ func TestFetchResponseSizeLimit(t *testing.T) {
 			defer feed.Close()
 			body, _, err := Fetch(t.Context(), feed.URL, "", AllowLocalLiteral)
 			if size <= MaxBodyBytes {
-				if err != nil || len(body) != size {
-					t.Fatalf("got %d bytes, error %v; want %d bytes", len(body), err, size)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), "response exceeds") || len(body) != 0 {
-				t.Fatalf("oversized feed returned %d bytes and error %v", len(body), err)
+				require.NoError(t, err)
+				assert.Len(t, body, size)
+			} else {
+				require.ErrorContains(t, err, "response exceeds")
+				assert.Empty(t, body)
 			}
 		})
 	}
@@ -272,9 +232,7 @@ func TestPublicFeedIP(t *testing.T) {
 		{"fe80::1%eth0", false},
 	} {
 		t.Run(tc.ip, func(t *testing.T) {
-			if got := publicip.Allowed(netip.MustParseAddr(tc.ip)); got != tc.public {
-				t.Fatalf("public = %v, want %v", got, tc.public)
-			}
+			assert.Equal(t, tc.public, publicip.Allowed(netip.MustParseAddr(tc.ip)))
 		})
 	}
 }
@@ -310,23 +268,22 @@ func TestDialFeedResolvesOnceAndDialsOnlyCheckedIPs(t *testing.T) {
 			lookups := 0
 			lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
 				lookups++
-				if network != "ip" || host != tc.host {
-					t.Fatalf("lookup(%q, %q), want ip, %s", network, host, tc.host)
-				}
+				require.Equal(t, "ip", network)
+				require.Equal(t, tc.host, host)
 				return tc.resolved, nil
 			}
 			dials := 0
 			dial := func(_ context.Context, network, address string) (net.Conn, error) {
-				if network != "tcp" || dials >= len(tc.wantDials) || address != tc.wantDials[dials] {
-					t.Fatalf("unexpected dial #%d: %s %s", dials, network, address)
-				}
+				require.Equal(t, "tcp", network)
+				require.Less(t, dials, len(tc.wantDials), "unexpected dial #%d: %s %s", dials, network, address)
+				require.Equal(t, tc.wantDials[dials], address, "unexpected dial #%d", dials)
 				dials++
 				return nil, refused
 			}
 			_, err := dialFeed(t.Context(), "tcp", net.JoinHostPort(tc.host, "443"), tc.origin, lookup, dial)
-			if !errors.Is(err, tc.wantErr) || lookups != 1 || dials != len(tc.wantDials) {
-				t.Fatalf("error = %v, lookups = %d, dials = %d; want %v, 1, %d", err, lookups, dials, tc.wantErr, len(tc.wantDials))
-			}
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, 1, lookups)
+			assert.Equal(t, len(tc.wantDials), dials)
 		})
 	}
 }
@@ -351,25 +308,24 @@ func TestDialFeedTriesNextAddressAfterAttemptDeadline(t *testing.T) {
 			gotDeadline, ok := ctx.Deadline()
 			switch addr {
 			case "8.8.8.8:443":
-				if !ok || !gotDeadline.Equal(firstDeadline) {
-					t.Fatalf("first dial deadline = %v, want %v", gotDeadline, firstDeadline)
-				}
+				require.True(t, ok, "first dial missing deadline")
+				require.True(t, gotDeadline.Equal(firstDeadline), "first dial deadline = %v, want %v", gotDeadline, firstDeadline)
 				<-ctx.Done()
 				return nil, ctx.Err()
 			case "[2606:4700::1111]:443":
-				if !ok || !gotDeadline.Equal(deadline) || ctx.Err() != nil || time.Until(gotDeadline) != 20*time.Millisecond {
-					t.Fatalf("fallback deadline = %v, err = %v, remaining = %v", gotDeadline, ctx.Err(), time.Until(gotDeadline))
-				}
+				require.True(t, ok, "fallback missing deadline")
+				require.True(t, gotDeadline.Equal(deadline), "fallback deadline = %v, want %v", gotDeadline, deadline)
+				require.NoError(t, ctx.Err())
+				require.Equal(t, 20*time.Millisecond, time.Until(gotDeadline))
 				return wantConn, nil
 			default:
-				t.Fatalf("unexpected dial address: %s", addr)
+				require.FailNowf(t, "unexpected dial address", "unexpected dial address: %s", addr)
 				return nil, nil
 			}
 		}
 		conn, err := dialFeed(ctx, "tcp", "feed.example:443", netip.AddrPort{}, lookup, dial)
-		if err != nil || conn != wantConn {
-			t.Fatalf("fallback failed: conn = %v, err = %v", conn, err)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, wantConn, conn)
 	})
 }
 
@@ -393,20 +349,21 @@ func TestDialFeedLiteralLocalException(t *testing.T) {
 		t.Run(tc.origin+"/"+net.JoinHostPort(tc.target, tc.port), func(t *testing.T) {
 			target := net.JoinHostPort(tc.target, tc.port)
 			lookup := func(context.Context, string, string) ([]netip.Addr, error) {
-				t.Fatal("resolved a literal IP")
+				require.FailNow(t, "resolved a literal IP")
 				return nil, nil
 			}
 			dialed := false
 			dial := func(_ context.Context, _, address string) (net.Conn, error) {
-				if address != target {
-					t.Fatalf("dial address = %s, want %s", address, target)
-				}
+				require.Equal(t, target, address)
 				dialed = true
 				return nil, nil
 			}
 			_, err := dialFeed(t.Context(), "tcp", target, netip.MustParseAddrPort(net.JoinHostPort(tc.origin, "443")), lookup, dial)
-			if dialed != tc.allowed || (tc.allowed && err != nil) || (!tc.allowed && !errors.Is(err, errFeedDestination)) {
-				t.Fatalf("dialed = %v, error = %v, want allowed = %v", dialed, err, tc.allowed)
+			assert.Equal(t, tc.allowed, dialed)
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errFeedDestination)
 			}
 		})
 	}
@@ -416,25 +373,18 @@ func TestFeedTransportIsIsolatedAndDoesNotProxy(t *testing.T) {
 	origin := &url.URL{Scheme: "http", Host: "127.0.0.1"}
 	local := newFeedClient(origin, AllowLocalLiteral).Transport.(*localFeedTransport)
 	public := newFeedClient(origin, PublicOnly).Transport.(*http.Transport)
-	if local.local == local.public || local.public == public {
-		t.Fatal("different feed policies share a connection pool")
-	}
+	require.NotSame(t, local.local, local.public, "different feed policies share a connection pool")
+	require.NotSame(t, local.public, public, "different feed policies share a connection pool")
 	for _, transport := range []*http.Transport{local.local, local.public, public} {
-		if transport.Proxy != nil {
-			t.Fatal("a proxy could bypass checked dialing")
-		}
+		assert.Nil(t, transport.Proxy, "a proxy could bypass checked dialing")
 	}
 }
 
 func TestFetchDestinationErrorIsSafe(t *testing.T) {
 	err := &url.Error{Op: "Get", URL: "http://feed.example/sub?token=secret", Err: errFeedDestination}
-	if got := fetchError(err).Error(); got != "subscription destination is not allowed" {
-		t.Fatalf("unexpected destination failure category: %s", got)
-	}
+	require.EqualError(t, fetchError(err), "subscription destination is not allowed")
 	egressErr := &url.Error{Op: "Get", URL: "http://feed.example/sub?token=secret", Err: publicip.ErrEgressNotAllowed}
-	if got := fetchError(egressErr).Error(); got != "subscription destination is not allowed" {
-		t.Fatalf("unexpected egress failure category: %s", got)
-	}
+	require.EqualError(t, fetchError(egressErr), "subscription destination is not allowed")
 
 	detailed := &url.Error{
 		Op:  "Get",
@@ -442,59 +392,43 @@ func TestFetchDestinationErrorIsSafe(t *testing.T) {
 		Err: &publicip.EgressError{Stage: "outside_peers", Family: "ipv4", Device: "ppp0"},
 	}
 	safe := fetchError(detailed)
-	if got := safe.Error(); got != "subscription destination is not allowed" {
-		t.Fatalf("fetchError(detailed) = %q, want redacted destination error", got)
-	}
-	if !errors.Is(safe, errFeedDestination) {
-		t.Fatalf("errors.Is(safe, errFeedDestination) = false")
-	}
-	if !errors.Is(safe, publicip.ErrEgressNotAllowed) {
-		t.Fatalf("errors.Is(safe, publicip.ErrEgressNotAllowed) = false")
-	}
+	require.EqualError(t, safe, "subscription destination is not allowed")
+	assert.ErrorIs(t, safe, errFeedDestination)
+	assert.ErrorIs(t, safe, publicip.ErrEgressNotAllowed)
 	attrs, ok := DestinationDiagnostic(safe)
-	if !ok {
-		t.Fatal("DestinationDiagnostic(safe) = false, want true")
-	}
+	require.True(t, ok, "DestinationDiagnostic(safe) = false, want true")
 	rendered := fmt.Sprint(attrs)
 	for _, want := range []string{"stage", "outside_peers", "family", "ipv4", "device", "ppp0"} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("DestinationDiagnostic = %v, missing %q", attrs, want)
-		}
+		assert.Contains(t, rendered, want)
 	}
-	if strings.Contains(rendered, "supersecret") || strings.Contains(rendered, "feed.example") {
-		t.Fatalf("DestinationDiagnostic leaked URL details: %v", attrs)
-	}
+	assert.NotContains(t, rendered, "supersecret", "DestinationDiagnostic leaked URL details")
+	assert.NotContains(t, rendered, "feed.example", "DestinationDiagnostic leaked URL details")
 
 	srsSafe := downloadError(detailed, "native SRS")
-	if got := srsSafe.Error(); got != "native SRS destination is not allowed" {
-		t.Fatalf("downloadError(native SRS) = %q", got)
-	}
-	if srsAttrs, ok := DestinationDiagnostic(srsSafe); !ok || !strings.Contains(fmt.Sprint(srsAttrs), "outside_peers") {
-		t.Fatalf("native SRS diagnostic lost: ok=%v attrs=%v", ok, srsAttrs)
-	}
+	require.EqualError(t, srsSafe, "native SRS destination is not allowed")
+	srsAttrs, ok := DestinationDiagnostic(srsSafe)
+	require.True(t, ok, "native SRS diagnostic lost")
+	assert.Contains(t, fmt.Sprint(srsAttrs), "outside_peers", "native SRS diagnostic lost")
 
 	_, dnsFilteredErr := dialFeed(t.Context(), "tcp", "feed.example:443", netip.AddrPort{},
 		func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("192.168.1.1")}, nil
 		},
 		func(context.Context, string, string) (net.Conn, error) {
-			t.Fatal("dial should not run when all resolved IPs are filtered")
+			require.FailNow(t, "dial should not run when all resolved IPs are filtered")
 			return nil, nil
 		},
 	)
-	if !errors.Is(dnsFilteredErr, errFeedDestination) {
-		t.Fatalf("dnsFilteredErr = %v, want errFeedDestination", dnsFilteredErr)
-	}
-	if dnsAttrs, ok := DestinationDiagnostic(dnsFilteredErr); !ok ||
-		!strings.Contains(fmt.Sprint(dnsAttrs), "dns_filtered") ||
-		!strings.Contains(fmt.Sprint(dnsAttrs), "resolved 2") {
-		t.Fatalf("dnsFilteredErr diagnostic = %v (ok=%v)", dnsAttrs, ok)
-	}
+	require.ErrorIs(t, dnsFilteredErr, errFeedDestination)
+	dnsAttrs, ok := DestinationDiagnostic(dnsFilteredErr)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(dnsAttrs), "dns_filtered")
+	assert.Contains(t, fmt.Sprint(dnsAttrs), "resolved 2")
 
 	_, literalErr := dialFeed(t.Context(), "tcp", "127.0.0.1:8080", netip.AddrPort{}, nil, nil)
-	if litAttrs, ok := DestinationDiagnostic(literalErr); !ok || !strings.Contains(fmt.Sprint(litAttrs), "local_literal_denied") {
-		t.Fatalf("literalErr diagnostic = %v (ok=%v)", litAttrs, ok)
-	}
+	litAttrs, ok := DestinationDiagnostic(literalErr)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(litAttrs), "local_literal_denied")
 }
 
 func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
@@ -504,9 +438,7 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 	lanIPv6 := netip.MustParseAddr("2606:4700:1::10")
 	legitWAN := netip.MustParseAddr("8.8.8.8")
 	for _, ip := range []netip.Addr{routerWAN, lanIPv6, legitWAN} {
-		if !publicip.Allowed(ip) {
-			t.Fatalf("test fixture %s must pass publicip.Allowed", ip)
-		}
+		require.True(t, publicip.Allowed(ip), "test fixture %s must pass publicip.Allowed", ip)
 	}
 
 	var checked []string
@@ -538,21 +470,14 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 			checked = nil
 			rawURL := "http://" + net.JoinHostPort(tc.host, "8080") + "/sub?token=supersecret"
 			u, err := url.Parse(rawURL)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			client := newFeedClientWithDialer(u, AllowLocalLiteral, guardedDialer)
 			defer client.CloseIdleConnections()
 			_, _, err = fetchWithClient(t.Context(), rawURL, u, "", "", client)
-			if !errors.Is(err, errFeedDestination) {
-				t.Fatalf("got %v, want errFeedDestination", err)
-			}
-			if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), tc.host) {
-				t.Fatalf("error leaked sensitive details: %v", err)
-			}
-			if len(checked) != 1 || checked[0] != net.JoinHostPort(tc.host, "8080") {
-				t.Fatalf("egress guard checked %v, want [%s]", checked, net.JoinHostPort(tc.host, "8080"))
-			}
+			require.ErrorIs(t, err, errFeedDestination)
+			assert.NotContains(t, err.Error(), "supersecret", "error leaked sensitive details")
+			assert.NotContains(t, err.Error(), tc.host, "error leaked sensitive details")
+			assert.Equal(t, []string{net.JoinHostPort(tc.host, "8080")}, checked)
 		})
 	}
 
@@ -584,27 +509,19 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 			clientOK := newFeedClientWithDialer(uOK, AllowLocalLiteral, guardedDialer)
 			defer clientOK.CloseIdleConnections()
 			body, _, err := fetchWithClient(t.Context(), okURL, uOK, "", "", clientOK)
-			if err != nil || len(body) == 0 {
-				t.Fatalf("local literal origin failed: body=%d err=%v", len(body), err)
-			}
-			if len(checked) != 0 {
-				t.Fatalf("local literal origin unexpectedly ran public egress guard: %v", checked)
-			}
+			require.NoError(t, err, "local literal origin failed")
+			require.NotEmpty(t, body, "local literal origin failed")
+			require.Empty(t, checked, "local literal origin unexpectedly ran public egress guard")
 
 			redirURL := feed.URL + "/sub?token=supersecret"
 			uRedir, _ := url.Parse(redirURL)
 			clientRedir := newFeedClientWithDialer(uRedir, AllowLocalLiteral, guardedDialer)
 			defer clientRedir.CloseIdleConnections()
 			_, _, err = fetchWithClient(t.Context(), redirURL, uRedir, "", "", clientRedir)
-			if !errors.Is(err, errFeedDestination) {
-				t.Fatalf("redirect got %v, want errFeedDestination", err)
-			}
-			if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), tc.wantHit) {
-				t.Fatalf("redirect error leaked sensitive details: %v", err)
-			}
-			if len(checked) != 1 || checked[0] != tc.wantHit {
-				t.Fatalf("redirect egress guard checked %v, want [%s]", checked, tc.wantHit)
-			}
+			require.ErrorIs(t, err, errFeedDestination)
+			assert.NotContains(t, err.Error(), "supersecret", "redirect error leaked sensitive details")
+			assert.NotContains(t, err.Error(), tc.wantHit, "redirect error leaked sensitive details")
+			assert.Equal(t, []string{tc.wantHit}, checked)
 		})
 	}
 
@@ -618,7 +535,7 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 		// synthetic dialer that invokes guardedDialer.ControlContext.
 		_, err := dialFeed(t.Context(), "tcp", net.JoinHostPort(legitWAN.String(), "443"), netip.AddrPort{},
 			func(context.Context, string, string) ([]netip.Addr, error) {
-				t.Fatal("unexpected DNS lookup for literal IP")
+				require.FailNow(t, "unexpected DNS lookup for literal IP")
 				return nil, nil
 			},
 			func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -631,12 +548,9 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 				return c1, nil
 			},
 		)
-		if err != nil {
-			t.Fatalf("approved WAN dial failed: %v", err)
-		}
-		if dialed != net.JoinHostPort(legitWAN.String(), "443") || len(checked) != 1 {
-			t.Fatalf("dialed=%q checked=%v", dialed, checked)
-		}
+		require.NoError(t, err, "approved WAN dial failed")
+		assert.Equal(t, net.JoinHostPort(legitWAN.String(), "443"), dialed)
+		assert.Len(t, checked, 1)
 		_ = transport
 	})
 }

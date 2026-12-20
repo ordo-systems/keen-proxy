@@ -2,12 +2,10 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"runtime"
 	"slices"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +15,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/publicip"
 )
@@ -28,30 +28,22 @@ func TestSubscriptionEgressRegistryRejectsLocalDestination(t *testing.T) {
 		"log":{"disabled":true},
 		"outbounds":[{"type":"subscription-egress","tag":"guard"}]
 	}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, ctx, ok := e.Outbound("guard")
-	if !ok {
-		t.Fatal("missing subscription egress")
-	}
+	require.True(t, ok, "missing subscription egress")
 	dst := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 443)
 	for _, network := range []string{"tcp", "udp"} {
 		conn, err := out.DialContext(ctx, network, dst)
 		if conn != nil {
 			conn.Close()
 		}
-		if !errors.Is(err, errSubscriptionDestination) {
-			t.Errorf("%s loopback: got %v, want the destination policy error", network, err)
-		}
+		assert.ErrorIs(t, err, errSubscriptionDestination, "%s loopback: want the destination policy error", network)
 	}
 	packets, err := out.ListenPacket(ctx, dst)
 	if packets != nil {
 		packets.Close()
 	}
-	if !errors.Is(err, errSubscriptionDestination) {
-		t.Errorf("packet listener loopback: got %v, want the destination policy error", err)
-	}
+	assert.ErrorIs(t, err, errSubscriptionDestination, "packet listener loopback: want the destination policy error")
 }
 
 func TestSubscriptionEgressChecksEveryResolvedDial(t *testing.T) {
@@ -68,32 +60,22 @@ func TestSubscriptionEgressChecksEveryResolvedDial(t *testing.T) {
 	resolver := dialer.NewResolveDialer(ctx, guard, false, "", adapter.DNSQueryOptions{}, 0)
 	host := M.Socksaddr{Fqdn: "member.example", Port: public.Port}
 
-	if _, err := resolver.DialContext(ctx, "tcp", host); err != nil {
-		t.Fatal(err)
-	}
+	_, err := resolver.DialContext(ctx, "tcp", host)
+	require.NoError(t, err)
 	dns.ips = []netip.Addr{privateIP}
-	if _, err := resolver.DialContext(ctx, "tcp", host); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("changed DNS result: got %v", err)
-	}
-	if _, err := resolver.DialContext(ctx, "udp", M.SocksaddrFrom(privateIP, 443)); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("private UDP: got %v", err)
-	}
+	_, err = resolver.DialContext(ctx, "tcp", host)
+	require.ErrorIs(t, err, errSubscriptionDestination, "changed DNS result")
+	_, err = resolver.DialContext(ctx, "udp", M.SocksaddrFrom(privateIP, 443))
+	require.ErrorIs(t, err, errSubscriptionDestination, "private UDP")
 	conn, err := resolver.DialContext(ctx, "udp", public)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := conn.(syscall.Conn); ok {
-		t.Fatal("connected UDP exposes its raw socket")
-	}
-	if _, ok := conn.(net.PacketConn); ok {
-		t.Fatal("connected UDP exposes per-packet destinations")
-	}
-	if _, ok := conn.(interface{ Upstream() any }); ok {
-		t.Fatal("connected UDP exposes its unguarded upstream")
-	}
-	if !slices.Equal(base.dials, []M.Socksaddr{public, public}) {
-		t.Fatalf("socket dial destinations: %v", base.dials)
-	}
+	require.NoError(t, err)
+	_, ok := conn.(syscall.Conn)
+	require.False(t, ok, "connected UDP exposes its raw socket")
+	_, ok = conn.(net.PacketConn)
+	require.False(t, ok, "connected UDP exposes per-packet destinations")
+	_, ok = conn.(interface{ Upstream() any })
+	require.False(t, ok, "connected UDP exposes its unguarded upstream")
+	require.Equal(t, []M.Socksaddr{public, public}, base.dials, "socket dial destinations")
 }
 
 func TestSubscriptionEgressPinsPacketDestinationAndGuardsWrites(t *testing.T) {
@@ -110,32 +92,23 @@ func TestSubscriptionEgressPinsPacketDestinationAndGuardsWrites(t *testing.T) {
 	resolver := dialer.NewResolveDialer(ctx, guard, false, "", adapter.DNSQueryOptions{}, 0)
 	host := M.Socksaddr{Fqdn: "member.example", Port: public.Port}
 	conn, err := resolver.ListenPacket(ctx, host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(base.listens, []M.Socksaddr{public}) {
-		t.Fatalf("socket listen destinations: %v", base.listens)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []M.Socksaddr{public}, base.listens, "socket listen destinations")
 	dns.ips = []netip.Addr{privateIP}
-	if _, err := conn.WriteTo([]byte{1}, host); err != nil {
-		t.Fatal(err)
-	}
+	_, err = conn.WriteTo([]byte{1}, host)
+	require.NoError(t, err)
 	for _, dst := range []net.Addr{
 		M.SocksaddrFrom(privateIP, 443),
 		M.Socksaddr{Fqdn: "other.example", Port: 443},
 		&net.UDPAddr{},
 	} {
-		if _, err := conn.WriteTo([]byte{1}, dst); !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("WriteTo(%v): got %v", dst, err)
-		}
+		_, err := conn.WriteTo([]byte{1}, dst)
+		require.ErrorIs(t, err, errSubscriptionDestination, "WriteTo(%v)", dst)
 	}
 	mappedPrivate := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr("::ffff:192.168.1.2"), 443))
-	if _, err := (&publicPacketConn{PacketConn: &base.packet}).WriteTo([]byte{1}, mappedPrivate); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("mapped address WriteTo: got %v", err)
-	}
-	if !slices.Equal(base.packet.writes, []netip.AddrPort{public.AddrPort()}) {
-		t.Fatalf("socket writes: %v", base.packet.writes)
-	}
+	_, err = (&publicPacketConn{PacketConn: &base.packet}).WriteTo([]byte{1}, mappedPrivate)
+	require.ErrorIs(t, err, errSubscriptionDestination, "mapped address WriteTo")
+	require.Equal(t, []netip.AddrPort{public.AddrPort()}, base.packet.writes, "socket writes")
 }
 
 type subscriptionDNS struct {
@@ -188,9 +161,7 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 	otherWAN := netip.MustParseAddr("9.9.9.9")
 	legitWAN := netip.MustParseAddr("8.8.8.8")
 	for _, ip := range []netip.Addr{routerWAN, lanIPv6, otherWAN, legitWAN} {
-		if !publicip.Allowed(ip) {
-			t.Fatalf("fixture %s must pass publicip.Allowed", ip)
-		}
+		require.True(t, publicip.Allowed(ip), "fixture %s must pass publicip.Allowed", ip)
 	}
 
 	var boundDevices []string
@@ -234,48 +205,33 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 			if conn != nil {
 				conn.Close()
 			}
-			if !errors.Is(err, errSubscriptionDestination) {
-				t.Fatalf("%s %s: got %v, want errSubscriptionDestination", network, tc.name, err)
-			}
-			if strings.Contains(err.Error(), tc.ip.String()) {
-				t.Fatalf("%s %s error leaked IP: %v", network, tc.name, err)
-			}
+			require.ErrorIs(t, err, errSubscriptionDestination, "%s %s", network, tc.name)
+			require.NotContains(t, err.Error(), tc.ip.String(), "%s %s error leaked IP", network, tc.name)
 		}
 		pkt, err := guard.ListenPacket(t.Context(), dst)
 		if pkt != nil {
 			pkt.Close()
 		}
-		if !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("ListenPacket %s: got %v, want errSubscriptionDestination", tc.name, err)
-		}
+		require.ErrorIs(t, err, errSubscriptionDestination, "ListenPacket %s", tc.name)
 	}
 
 	// Legitimate WAN destination succeeds on TCP, UDP, and ListenPacket, and
 	// binds + verifies the approved device.
 	legitDst := M.SocksaddrFrom(legitWAN, 443)
-	if _, err := guard.DialContext(t.Context(), "tcp", legitDst); err != nil {
-		t.Fatalf("TCP legit WAN: %v", err)
-	}
-	if _, err := guard.DialContext(t.Context(), "udp", legitDst); err != nil {
-		t.Fatalf("UDP legit WAN: %v", err)
-	}
+	_, err := guard.DialContext(t.Context(), "tcp", legitDst)
+	require.NoError(t, err, "TCP legit WAN")
+	_, err = guard.DialContext(t.Context(), "udp", legitDst)
+	require.NoError(t, err, "UDP legit WAN")
 	pkt, err := guard.ListenPacket(t.Context(), legitDst)
-	if err != nil {
-		t.Fatalf("ListenPacket legit WAN: %v", err)
-	}
-	if !slices.Equal(boundDevices, []string{"wan0", "wan0", "wan0"}) {
-		t.Fatalf("bound devices = %v, want [wan0 wan0 wan0]", boundDevices)
-	}
-	if !slices.Equal(verifiedDevices, []string{"wan0", "wan0", "wan0"}) {
-		t.Fatalf("verified devices = %v, want [wan0 wan0 wan0]", verifiedDevices)
-	}
+	require.NoError(t, err, "ListenPacket legit WAN")
+	require.Equal(t, []string{"wan0", "wan0", "wan0"}, boundDevices, "bound devices")
+	require.Equal(t, []string{"wan0", "wan0", "wan0"}, verifiedDevices, "verified devices")
 
 	// Unconnected UDP WriteTo must enforce the same egress policy on every
 	// destination, rejecting router-owned WAN, LAN IPv6, and destinations that
 	// route out a different interface than the bound socket.
-	if _, err := pkt.WriteTo([]byte("ok"), M.SocksaddrFrom(legitWAN, 443)); err != nil {
-		t.Fatalf("WriteTo legit WAN: %v", err)
-	}
+	_, err = pkt.WriteTo([]byte("ok"), M.SocksaddrFrom(legitWAN, 443))
+	require.NoError(t, err, "WriteTo legit WAN")
 	for _, dst := range []net.Addr{
 		net.UDPAddrFromAddrPort(netip.AddrPortFrom(routerWAN, 443)),
 		M.SocksaddrFrom(routerWAN, 443),
@@ -284,13 +240,10 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 		net.UDPAddrFromAddrPort(netip.AddrPortFrom(otherWAN, 443)),
 		M.SocksaddrFrom(otherWAN, 443),
 	} {
-		if _, err := pkt.WriteTo([]byte("nope"), dst); !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("WriteTo(%v): got %v, want errSubscriptionDestination", dst, err)
-		}
+		_, err := pkt.WriteTo([]byte("nope"), dst)
+		require.ErrorIs(t, err, errSubscriptionDestination, "WriteTo(%v)", dst)
 	}
-	if !slices.Equal(base.packet.writes, []netip.AddrPort{legitDst.AddrPort()}) {
-		t.Fatalf("unexpected socket writes: %v", base.packet.writes)
-	}
+	require.Equal(t, []netip.AddrPort{legitDst.AddrPort()}, base.packet.writes, "unexpected socket writes")
 
 	// Socket binding verification failure must close the socket and fail closed.
 	t.Run("socket verification failure closes connection", func(t *testing.T) {
@@ -301,24 +254,19 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 			egressDevice: allowWANDevice("wan0", legitWAN),
 			verifySocket: func(any, string) error { return publicip.ErrEgressNotAllowed },
 		}
-		if _, err := failVerify.DialContext(t.Context(), "tcp", legitDst); !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("TCP verify fail: got %v", err)
-		}
-		if _, err := failVerify.ListenPacket(t.Context(), legitDst); !errors.Is(err, errSubscriptionDestination) {
-			t.Fatalf("ListenPacket verify fail: got %v", err)
-		}
-		if closed != 2 {
-			t.Fatalf("closed = %d, want 2", closed)
-		}
+		_, err := failVerify.DialContext(t.Context(), "tcp", legitDst)
+		require.ErrorIs(t, err, errSubscriptionDestination, "TCP verify fail")
+		_, err = failVerify.ListenPacket(t.Context(), legitDst)
+		require.ErrorIs(t, err, errSubscriptionDestination, "ListenPacket verify fail")
+		require.Equal(t, 2, closed, "closed")
 	})
 
 	// Without test hooks on non-Linux, publicSocketDialer fails closed.
 	if runtime.GOOS != "linux" {
 		t.Run("non-linux fails closed without hooks", func(t *testing.T) {
 			defaultGuard := &publicSocketDialer{base: base}
-			if _, err := defaultGuard.DialContext(t.Context(), "tcp", legitDst); !errors.Is(err, errSubscriptionDestination) {
-				t.Fatalf("non-linux default guard: got %v, want errSubscriptionDestination", err)
-			}
+			_, err := defaultGuard.DialContext(t.Context(), "tcp", legitDst)
+			require.ErrorIs(t, err, errSubscriptionDestination, "non-linux default guard")
 		})
 	}
 }
@@ -344,44 +292,30 @@ func TestSubscriptionEgressWriteToCachesWithinTTLAndRechecksAfterExpiry(t *testi
 	}
 
 	pkt, err := guard.ListenPacket(t.Context(), dst)
-	if err != nil {
-		t.Fatalf("ListenPacket: %v", err)
-	}
+	require.NoError(t, err, "ListenPacket")
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	pkt.(*publicPacketConn).now = func() time.Time { return now }
 
 	// ListenPacket performed 1 lookup; first WriteTo caches dstIP for packetEgressVerifyTTL.
 	checks = 0
-	if _, err := pkt.WriteTo([]byte("first"), dst); err != nil {
-		t.Fatalf("first WriteTo: %v", err)
-	}
-	if _, err := pkt.WriteTo([]byte("second-cached"), dst); err != nil {
-		t.Fatalf("second WriteTo within TTL: %v", err)
-	}
-	if checks != 1 {
-		t.Fatalf("egressDevice calls within TTL = %d, want 1", checks)
-	}
+	_, err = pkt.WriteTo([]byte("first"), dst)
+	require.NoError(t, err, "first WriteTo")
+	_, err = pkt.WriteTo([]byte("second-cached"), dst)
+	require.NoError(t, err, "second WriteTo within TTL")
+	require.Equal(t, 1, checks, "egressDevice calls within TTL")
 
 	// A different destination is never served from dstIP's cache.
-	if _, err := pkt.WriteTo([]byte("other"), other); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("WriteTo different denied IP: got %v, want errSubscriptionDestination", err)
-	}
-	if checks != 2 {
-		t.Fatalf("egressDevice calls after different IP = %d, want 2", checks)
-	}
+	_, err = pkt.WriteTo([]byte("other"), other)
+	require.ErrorIs(t, err, errSubscriptionDestination, "WriteTo different denied IP")
+	require.Equal(t, 2, checks, "egressDevice calls after different IP")
 
 	// Once TTL expires, a route change denying dstIP is caught immediately.
 	allowed = false
 	now = now.Add(packetEgressVerifyTTL)
-	if _, err := pkt.WriteTo([]byte("after-ttl"), dst); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("WriteTo after TTL expiry and route denial: got %v, want errSubscriptionDestination", err)
-	}
-	if checks != 3 {
-		t.Fatalf("egressDevice calls after TTL expiry = %d, want 3", checks)
-	}
-	if !slices.Equal(base.packet.writes, []netip.AddrPort{dst.AddrPort(), dst.AddrPort()}) {
-		t.Fatalf("socket writes = %v, want only the two admitted writes", base.packet.writes)
-	}
+	_, err = pkt.WriteTo([]byte("after-ttl"), dst)
+	require.ErrorIs(t, err, errSubscriptionDestination, "WriteTo after TTL expiry and route denial")
+	require.Equal(t, 3, checks, "egressDevice calls after TTL expiry")
+	require.Equal(t, []netip.AddrPort{dst.AddrPort(), dst.AddrPort()}, base.packet.writes, "socket writes: want only the two admitted writes")
 }
 
 type closingPublicSockets struct {

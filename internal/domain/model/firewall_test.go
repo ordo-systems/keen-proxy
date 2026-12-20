@@ -2,8 +2,9 @@ package model
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestFirewallBackendValidation(t *testing.T) {
@@ -22,9 +23,7 @@ groups: [{name: Selected, target: direct, fake_ip: true, entries: [example.org]}
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Parse([]byte(tt.raw))
-			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
-				t.Fatalf("want error containing %q, got %v", tt.wantError, err)
-			}
+			require.ErrorContains(t, err, tt.wantError)
 		})
 	}
 }
@@ -41,12 +40,11 @@ func TestFirewallBackendDNSListenPort(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Parse([]byte(tt.raw))
-			if !tt.wantError && err != nil {
-				t.Fatal(err)
+			if tt.wantError {
+				require.ErrorContains(t, err, "dns.listen:")
+				return
 			}
-			if tt.wantError && (err == nil || !strings.Contains(err.Error(), "dns.listen:")) {
-				t.Fatalf("want DNS listen validation error, got %v", err)
-			}
+			require.NoError(t, err)
 		})
 	}
 }
@@ -62,38 +60,25 @@ func TestFirewallBackendRoundTrip(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg, err := Parse([]byte(tt.raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := cfg.Clone().Firewall.Backend; got != tt.backend {
-				t.Fatalf("backend after YAML clone = %q, want %q", got, tt.backend)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tt.backend, cfg.Clone().Firewall.Backend, "backend after YAML clone")
 			raw, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var wire struct {
 				Firewall *struct {
 					Backend string `json:"backend"`
 				} `json:"firewall"`
 			}
-			if err := json.Unmarshal(raw, &wire); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(raw, &wire))
 			if tt.backend == "" {
-				if wire.Firewall != nil {
-					t.Fatal("default backend should not add a firewall section to JSON")
-				}
-			} else if wire.Firewall == nil || wire.Firewall.Backend != tt.backend {
-				t.Fatalf("JSON missing firewall.backend %q", tt.backend)
+				require.Nil(t, wire.Firewall, "default backend should not add a firewall section to JSON")
+			} else {
+				require.NotNil(t, wire.Firewall, "JSON missing firewall.backend %q", tt.backend)
+				require.Equal(t, tt.backend, wire.Firewall.Backend, "JSON firewall.backend")
 			}
 			var roundTrip Config
-			if err := json.Unmarshal(raw, &roundTrip); err != nil {
-				t.Fatal(err)
-			}
-			if got := roundTrip.Firewall.Backend; got != tt.backend {
-				t.Fatalf("backend after JSON round trip = %q, want %q", got, tt.backend)
-			}
+			require.NoError(t, json.Unmarshal(raw, &roundTrip))
+			require.Equal(t, tt.backend, roundTrip.Firewall.Backend, "backend after JSON round trip")
 		})
 	}
 }

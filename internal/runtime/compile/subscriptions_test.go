@@ -2,10 +2,11 @@ package compile
 
 import (
 	"encoding/json"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func subscriptionCompileConfig() *model.Config {
@@ -24,9 +25,7 @@ func compiledOutbounds(t *testing.T, out Output) []map[string]any {
 	var doc struct {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	return doc.Outbounds
 }
 
@@ -35,29 +34,19 @@ func compiledOutbounds(t *testing.T, out Output) []map[string]any {
 func TestSubscriptionOnlyFullMode(t *testing.T) {
 	c := subscriptionCompileConfig()
 	c.Clients = []model.Client{{Name: "Phone", MAC: "02:00:00:00:00:10", Mode: model.ModeFull, Target: "feed"}}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 	out, err := Compile(Input{Config: c, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := out.RuleSets[FullClientRuleSetFilename("feed")]; !ok {
-		t.Fatal("subscription client class missing")
-	}
+	require.NoError(t, err)
+	require.Contains(t, out.RuleSets, FullClientRuleSetFilename("feed"), "subscription client class missing")
 	for _, id := range c.SubscriptionMembers("feed") {
-		if _, ok := out.RuleSets[FullClientRuleSetFilename(id)]; ok {
-			t.Errorf("member client class must not exist: %s", id)
-		}
+		assert.NotContains(t, out.RuleSets, FullClientRuleSetFilename(id), "member client class must not exist: %s", id)
 	}
 	var doc struct {
 		Route struct {
 			Rules []map[string]any `json:"rules"`
 		} `json:"route"`
 	}
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	found := false
 	for _, rule := range doc.Route.Rules {
 		sets, _ := rule["rule_set"].([]any)
@@ -65,9 +54,7 @@ func TestSubscriptionOnlyFullMode(t *testing.T) {
 			found = true
 		}
 	}
-	if !found {
-		t.Error("full-mode client does not route through the subscription selector")
-	}
+	assert.True(t, found, "full-mode client does not route through the subscription selector")
 }
 
 // Members of a disabled feed compile to block stubs: no transport starts and
@@ -76,16 +63,14 @@ func TestDisabledFeedMembersBlock(t *testing.T) {
 	c := subscriptionCompileConfig()
 	c.Subscriptions[0].Disabled = true
 	out, err := Compile(Input{Config: c, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, o := range compiledOutbounds(t, out) {
-		if o["tag"] == "feed-aaa" && o["type"] != "selector" {
-			t.Errorf("disabled feed member compiled as %v", o["type"])
+		if o["tag"] == "feed-aaa" {
+			assert.Equal(t, "selector", o["type"], "disabled feed member compiled as %v", o["type"])
 		}
 	}
-	if len(out.Subscriptions) != 1 || !slices.Equal(out.Subscriptions[0].Members, []string{model.TargetBlock}) {
-		t.Errorf("disabled feed must block: %+v", out.Subscriptions)
+	if assert.Len(t, out.Subscriptions, 1, "disabled feed must block: %+v", out.Subscriptions) {
+		assert.Equal(t, []string{model.TargetBlock}, out.Subscriptions[0].Members, "disabled feed must block: %+v", out.Subscriptions)
 	}
 }
 
@@ -96,25 +81,15 @@ func TestDisabledManualSelectionBlocks(t *testing.T) {
 	c.Subscriptions[0].Selected = "feed-aaa"
 	c.Connections[0].Disabled = true
 	out, err := Compile(Input{Config: c, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	sc := out.Subscriptions[0]
-	if !slices.Equal(sc.Members, []string{model.TargetBlock}) {
-		t.Fatalf("disabled manual selection must block: %+v", sc)
-	}
-	if sc.DefaultMember() != model.TargetBlock {
-		t.Errorf("default member: %s", sc.DefaultMember())
-	}
+	require.Equal(t, []string{model.TargetBlock}, sc.Members, "disabled manual selection must block: %+v", sc)
+	assert.Equal(t, model.TargetBlock, sc.DefaultMember(), "default member")
 	for _, o := range compiledOutbounds(t, out) {
 		if o["tag"] == "subscription-feed" {
 			obs, _ := o["outbounds"].([]any)
-			if len(obs) != 1 || obs[0] != model.TargetBlock {
-				t.Errorf("selector must offer only block: %v", o)
-			}
-			if o["default"] != model.TargetBlock {
-				t.Errorf("selector default: %v", o["default"])
-			}
+			assert.Equal(t, []any{model.TargetBlock}, obs, "selector must offer only block: %v", o)
+			assert.Equal(t, model.TargetBlock, o["default"], "selector default")
 		}
 	}
 }
@@ -125,19 +100,13 @@ func TestLostManualPinBlocksUntilExplicitSelection(t *testing.T) {
 	sub.Mode, sub.SelectionRequired = model.SubscriptionManual, true
 	dir := t.TempDir()
 	for _, want := range []string{model.TargetBlock, "feed-bbb"} {
-		if err := cfg.Validate(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, cfg.Validate())
 		out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		sc := out.Subscriptions[0]
-		if got := sc.DefaultMember(); got != want {
-			t.Fatalf("runtime default = %q, want %q", got, want)
-		}
-		if want == model.TargetBlock && !slices.Equal(sc.Members, []string{model.TargetBlock}) {
-			t.Fatalf("lost manual pin allows another exit: %v", sc.Members)
+		require.Equal(t, want, sc.DefaultMember(), "runtime default")
+		if want == model.TargetBlock {
+			require.Equal(t, []string{model.TargetBlock}, sc.Members, "lost manual pin allows another exit")
 		}
 		sub.Selected, sub.SelectionRequired = "feed-bbb", false
 	}

@@ -2,10 +2,10 @@ package topology
 
 import (
 	"net"
-	"slices"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -28,21 +28,18 @@ func TestLANConfirmationBindsEligibleRouteIdentity(t *testing.T) {
 	read := func(t *testing.T, route netlink.Route) Topology {
 		t.Helper()
 		got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 
 	unconfirmed := read(t, route)
 	token := unconfirmed.LANConfirmationCandidates[name]
-	if token == "" || len(unconfirmed.Ingress.Interfaces) != 0 {
-		t.Fatalf("want an eligible route pending confirmation, got %+v", unconfirmed)
-	}
+	require.NotEmpty(t, token, "want an eligible route pending confirmation, got %+v", unconfirmed)
+	require.Empty(t, unconfirmed.Ingress.Interfaces, "want an eligible route pending confirmation, got %+v", unconfirmed)
 	lan.ConfirmedLANs = map[string]string{name: token}
-	if got := read(t, route); !slices.Equal(got.Ingress.Interfaces, []string{name}) || got.PrimaryIfIndex != 2 {
-		t.Fatalf("matching confirmation did not admit the unchanged route: %+v", got)
-	}
+	got := read(t, route)
+	require.Equal(t, []string{name}, got.Ingress.Interfaces, "matching confirmation did not admit the unchanged route: %+v", got)
+	require.Equal(t, 2, got.PrimaryIfIndex, "matching confirmation did not admit the unchanged route: %+v", got)
 
 	for _, tt := range []struct {
 		name   string
@@ -57,10 +54,11 @@ func TestLANConfirmationBindsEligibleRouteIdentity(t *testing.T) {
 			tt.change(&changed)
 			got := read(t, changed)
 			candidate := got.LANConfirmationCandidates[name]
-			if candidate == "" || candidate == token || len(got.Ingress.Interfaces) != 0 ||
-				got.PrimaryIfIndex != 0 || !strings.Contains(got.Ingress.Reason(name), "confirmation no longer matches") {
-				t.Fatalf("want a new candidate and the stale route veto, got %+v", got)
-			}
+			assert.NotEmpty(t, candidate, "want a new candidate and the stale route veto, got %+v", got)
+			assert.NotEqual(t, token, candidate, "want a new candidate and the stale route veto, got %+v", got)
+			assert.Empty(t, got.Ingress.Interfaces)
+			assert.Equal(t, 0, got.PrimaryIfIndex)
+			assert.Contains(t, got.Ingress.Reason(name), "confirmation no longer matches")
 		})
 	}
 }

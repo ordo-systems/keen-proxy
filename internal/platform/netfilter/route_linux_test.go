@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -113,9 +115,13 @@ func TestTProxyRouteAcquisitionOnlyReleasesOwnedObjects(t *testing.T) {
 		check := func(want, wantErr bool) {
 			t.Helper()
 			got, err := p.ready(f, &route)
-			if got != want || (err != nil) != wantErr || len(f.calls) != 0 {
-				t.Fatalf("ready = %t, error = %v, changes = %v", got, err, f.calls)
+			require.Equal(t, want, got)
+			if wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
+			require.Empty(t, f.calls)
 		}
 		check(true, false)
 		f.rules = [][]byte{shadow, rule}
@@ -154,17 +160,13 @@ func TestTProxyRouteAcquisitionOnlyReleasesOwnedObjects(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release, err := p.acquire(&tc.fixture, &route)
-			if (err != nil) != tc.fail {
-				t.Fatalf("acquire error = %v, want failure = %t", err, tc.fail)
+			if tc.fail {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, release.Release())
 			}
-			if !tc.fail {
-				if err := release.Release(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if calls := tc.fixture.calls; !slices.Equal(calls, tc.want) {
-				t.Fatalf("routing changes = %v, want %v", calls, tc.want)
-			}
+			require.Equal(t, tc.want, tc.fixture.calls, "routing changes")
 		})
 	}
 }
@@ -179,17 +181,15 @@ func TestTProxyRouteLeaseReleaseRetainsFailedObjects(t *testing.T) {
 		t.Helper()
 		f.calls = nil
 		err := lease.Release()
-		if (err == nil) != (wantDiagnostic == "") || (err != nil && err.Error() != wantDiagnostic) {
-			t.Fatalf("%s: release error = %v, want %q", step, err, wantDiagnostic)
+		if wantDiagnostic == "" {
+			require.NoError(t, err, step)
+		} else {
+			require.EqualError(t, err, wantDiagnostic, step)
 		}
 		for _, cause := range causes {
-			if !errors.Is(err, cause) {
-				t.Errorf("%s: release error %v does not wrap %v", step, err, cause)
-			}
+			assert.ErrorIs(t, err, cause, step)
 		}
-		if !slices.Equal(f.calls, wantCalls) {
-			t.Errorf("%s: release operations = %v, want %v", step, f.calls, wantCalls)
-		}
+		assert.Equal(t, wantCalls, f.calls, "%s: release operations", step)
 	}
 
 	both := []string{"delete rule", "delete route"}
@@ -236,17 +236,12 @@ func TestTProxyRouteAcquireFailureResults(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lease, err := p.acquire(&tt.fixture, &route)
-			if lease != nil || err == nil || err.Error() != tt.diagnostic {
-				t.Fatalf("acquire = lease %v, error %v; want nil lease and %q", lease, err, tt.diagnostic)
-			}
+			require.Nil(t, lease)
+			require.EqualError(t, err, tt.diagnostic)
 			for _, cause := range tt.causes {
-				if !errors.Is(err, cause) {
-					t.Errorf("error %v does not wrap %v", err, cause)
-				}
+				assert.ErrorIs(t, err, cause)
 			}
-			if !slices.Equal(tt.fixture.calls, tt.calls) {
-				t.Errorf("route and rule operations = %v, want %v", tt.fixture.calls, tt.calls)
-			}
+			assert.Equal(t, tt.calls, tt.fixture.calls, "route and rule operations")
 		})
 	}
 }
@@ -314,27 +309,25 @@ func TestTProxyRouteEarlierLookup(t *testing.T) {
 			}
 			t.Run("ready", func(t *testing.T) {
 				got, err := p.ready(f, &route)
-				if got == tc.shadow || (err != nil) != tc.shadow || len(f.calls) != 0 {
-					t.Fatalf("ready = %t, error = %v, changes = %v", got, err, f.calls)
+				require.Equal(t, !tc.shadow, got)
+				if tc.shadow {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
 				}
+				require.Empty(t, f.calls)
 			})
 			t.Run("acquire", func(t *testing.T) {
 				release, err := p.acquire(f, &route)
 				if tc.shadow {
-					if err == nil || release != nil || len(f.calls) != 0 {
-						t.Fatalf("shadowed acquire: error = %v, release = %t, changes = %v", err, release != nil, f.calls)
-					}
+					require.Error(t, err)
+					require.Nil(t, release)
+					require.Empty(t, f.calls)
 					return
 				}
-				if err != nil {
-					t.Fatalf("acquire: %v", err)
-				}
-				if err := release.Release(); err != nil {
-					t.Fatalf("release: %v", err)
-				}
-				if !slices.Equal(f.calls, []string{"add route"}) {
-					t.Fatalf("borrowed objects changed: %v", f.calls)
-				}
+				require.NoError(t, err)
+				require.NoError(t, release.Release())
+				require.Equal(t, []string{"add route"}, f.calls, "borrowed objects changed")
 			})
 		})
 	}
@@ -364,9 +357,12 @@ func TestTProxyRouteCandidatePreflight(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &routingFixture{rules: tc.rules, routes: tc.rts}
 			err := p.preflight(f, &local, nil)
-			if (tc.fail && !errors.Is(err, unix.EEXIST)) || (!tc.fail && err != nil) || len(f.calls) != 0 {
-				t.Fatalf("preflight error=%v, changes=%v, want conflict=%t", err, f.calls, tc.fail)
+			if tc.fail {
+				require.ErrorIs(t, err, unix.EEXIST)
+			} else {
+				require.NoError(t, err)
 			}
+			require.Empty(t, f.calls)
 		})
 	}
 }
@@ -398,22 +394,21 @@ func TestTProxyRouteCandidatePreflightProjectsOnlyOwnedObjects(t *testing.T) {
 				f.rules = [][]byte{oldRule}
 			}
 			retiring, err := old.acquire(f, &local)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			f.routes = []netlink.Route{local}
 			f.rules = [][]byte{oldRule}
 			if tc.duplicates {
 				f.rules = append(f.rules, oldRule)
 			}
 			f.calls = nil
-			if err := next.preflight(f, &local, nil); err == nil {
-				t.Fatal("preflight without a lease ignored the old mark")
-			}
+			require.Error(t, next.preflight(f, &local, nil), "preflight without a lease ignored the old mark")
 			err = next.preflight(f, &local, retiring)
-			if (err != nil) != tc.fail || len(f.calls) != 0 {
-				t.Fatalf("replacement preflight error=%v, changes=%v, want conflict=%t", err, f.calls, tc.fail)
+			if tc.fail {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
+			require.Empty(t, f.calls)
 		})
 	}
 	for _, tc := range []struct {
@@ -432,38 +427,32 @@ func TestTProxyRouteCandidatePreflightProjectsOnlyOwnedObjects(t *testing.T) {
 				f.addRouteErr = unix.EEXIST
 			}
 			retiring, err := old.acquire(f, &local)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			f.calls = nil
 			f.routes = []netlink.Route{foreign, local}
 			f.rules = [][]byte{oldRule, earlier}
 			next, candidate := next, local
 			next.Table, candidate.Table = 122, 122
 			err = next.preflight(f, &candidate, retiring)
-			if (err != nil) == tc.borrowed || len(f.calls) != 0 {
-				t.Fatalf("preflight error=%v, changes=%v; want exposed shadow=%t", err, f.calls, !tc.borrowed)
+			if tc.borrowed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
 			}
+			require.Empty(t, f.calls)
 		})
 	}
 	t.Run("a partially released lease cannot exempt a rule it already removed", func(t *testing.T) {
 		f := &routingFixture{delRouteErr: unix.EPERM}
 		retiring, err := old.acquire(f, &local)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := retiring.Release(); !errors.Is(err, unix.EPERM) {
-			t.Fatalf("release error=%v, want pending route cleanup", err)
-		}
+		require.NoError(t, err)
+		require.ErrorIs(t, retiring.Release(), unix.EPERM, "want pending route cleanup")
 		// The rule was recreated independently after Release removed it.
 		f.rules, f.routes, f.calls = [][]byte{oldRule}, []netlink.Route{local}, nil
-		err = next.preflight(f, &local, retiring)
-		if err == nil || len(f.calls) != 0 {
-			t.Fatalf("preflight error=%v, changes=%v; want foreign rule conflict", err, f.calls)
-		}
+		require.Error(t, next.preflight(f, &local, retiring), "want foreign rule conflict")
+		require.Empty(t, f.calls)
 		f.delRouteErr = nil
-		if err := retiring.Release(); err != nil || !slices.Equal(f.calls, []string{"delete route"}) {
-			t.Fatalf("retry release error=%v, changes=%v; want only route cleanup", err, f.calls)
-		}
+		require.NoError(t, retiring.Release())
+		require.Equal(t, []string{"delete route"}, f.calls, "want only route cleanup")
 	})
 }

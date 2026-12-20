@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +16,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type scopeRefreshRunnerFunc func(context.Context, string, string, ...string) error
@@ -165,8 +166,15 @@ func TestScopeRefreshTransitions(t *testing.T) {
 			var calls []string
 			checkPair := func(listener, resolver *dnsfront.Server) {
 				t.Helper()
-				if d.dnsScoped != listener || d.dnsScopeResolver != resolver {
-					t.Fatalf("scoped DNS/resolver changed at the wrong step (calls: %v)", calls)
+				if listener == nil {
+					require.Nil(t, d.dnsScoped, "scoped DNS changed at the wrong step (calls: %v)", calls)
+				} else {
+					require.Same(t, listener, d.dnsScoped, "scoped DNS changed at the wrong step (calls: %v)", calls)
+				}
+				if resolver == nil {
+					require.Nil(t, d.dnsScopeResolver, "scoped resolver changed at the wrong step (calls: %v)", calls)
+				} else {
+					require.Same(t, resolver, d.dnsScopeResolver, "scoped resolver changed at the wrong step (calls: %v)", calls)
 				}
 			}
 			step := func(name string) error {
@@ -183,19 +191,22 @@ func TestScopeRefreshTransitions(t *testing.T) {
 				return nil
 			}
 			d.opt.Firewall = &netfilter.Firewall{Run: scopeRefreshRunnerFunc(func(c context.Context, input, name string, args ...string) error {
-				if c != ctx || name != "nft" || !slices.Equal(args, []string{"-f", "-"}) ||
-					!strings.Contains(input, "table ip keenproxy_scope {") ||
-					!strings.Contains(input, `iifname "br-work"`) || !strings.Contains(input, "10.77.0.0/24") ||
-					!strings.Contains(input, " drop") || strings.Contains(input, " tproxy ") || strings.Contains(input, " dnat ") {
-					t.Fatalf("expected a drop-only firewall transaction for the installed scope, got %s %v:\n%s", name, args, input)
-				}
+				require.True(t, c == ctx, "firewall transaction used wrong context")
+				require.Equal(t, "nft", name)
+				require.Equal(t, []string{"-f", "-"}, args)
+				require.Contains(t, input, "table ip keenproxy_scope {")
+				require.Contains(t, input, `iifname "br-work"`)
+				require.Contains(t, input, "10.77.0.0/24")
+				require.Contains(t, input, " drop")
+				require.NotContains(t, input, " tproxy ")
+				require.NotContains(t, input, " dnat ")
 				checkPair(oldListener, oldResolver)
 				return step("guard")
 			})}
 			probe := func(c context.Context, s *netfilter.OpenWrtScopePlan, ifIndex int) error {
-				if c != ctx || s != scope || ifIndex != tt.next {
-					t.Fatalf("probe used wrong context, installed scope or target index: %v / %d", s, ifIndex)
-				}
+				require.True(t, c == ctx, "probe used wrong context")
+				require.Same(t, scope, s, "probe used wrong installed scope")
+				require.Equal(t, tt.next, ifIndex, "probe used wrong target index")
 				if tt.guarded {
 					checkPair(oldListener, oldResolver)
 				} else {
@@ -220,28 +231,24 @@ func TestScopeRefreshTransitions(t *testing.T) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			got, err := d.prepareScopeRefreshLocked(ctx, topology, tt.protectedChanged, probe, start)
-			if got != tt.want || !errors.Is(err, tt.wantErr) {
-				t.Errorf("refresh = %+v, err = %v; want %+v, %v", got, err, tt.want, tt.wantErr)
-			}
-			if gotCalls := strings.Join(calls, " "); gotCalls != tt.wantCalls {
-				t.Errorf("refresh effects = %q; want %q", gotCalls, tt.wantCalls)
-			}
-			if d.dns != ordinary || d.scopeBoundIfIndex != tt.bound || d.topology.ScopeIfIndex != previousTopology.ScopeIfIndex ||
-				d.plan.ScopeGuardOnly != previousPlan.ScopeGuardOnly {
-				t.Error("prepare modified ordinary DNS or committed accepted scope state")
-			}
-			if got := d.installedScope.OpenWrtScope; got != installed {
-				t.Error("prepare replaced the installed OpenWrt scope")
-			} else if got != nil && !reflect.DeepEqual(*got, wantScope) {
-				t.Errorf("prepare changed installed OpenWrt scope: got %+v; want %+v", *got, wantScope)
+			assert.Equal(t, tt.want, got)
+			assert.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantCalls, strings.Join(calls, " "), "refresh effects")
+			assert.Same(t, ordinary, d.dns, "prepare modified ordinary DNS")
+			assert.Equal(t, tt.bound, d.scopeBoundIfIndex, "prepare modified bound scope index")
+			assert.Equal(t, previousTopology.ScopeIfIndex, d.topology.ScopeIfIndex, "prepare modified topology scope index")
+			assert.Equal(t, previousPlan.ScopeGuardOnly, d.plan.ScopeGuardOnly, "prepare modified plan guard flag")
+			gotScope := d.installedScope.OpenWrtScope
+			if installed == nil {
+				assert.Nil(t, gotScope, "prepare replaced the installed OpenWrt scope")
+			} else if assert.Same(t, installed, gotScope, "prepare replaced the installed OpenWrt scope") {
+				assert.Equal(t, wantScope, *gotScope, "prepare changed installed OpenWrt scope")
 			}
 			switch tt.wantDNS {
 			case oldDNS:
 				checkPair(oldListener, oldResolver)
 			case newDNS:
-				if replacement == nil {
-					t.Fatal("replacement DNS never started")
-				}
+				require.NotNil(t, replacement, "replacement DNS never started")
 				checkPair(replacement, replacementResolver)
 			case noDNS:
 				checkPair(nil, nil)
@@ -254,22 +261,17 @@ func TestScopeRefreshTransitions(t *testing.T) {
 				var stopped int
 				if shutdowns, ok := err.(interface{ Unwrap() []error }); ok {
 					for _, shutdown := range shutdowns.Unwrap() {
-						if _, ok := shutdown.(*dns.Error); !ok {
-							t.Fatalf("unexpected retired scoped DNS shutdown error: %v", shutdown)
-						}
+						require.IsType(t, (*dns.Error)(nil), shutdown, "unexpected retired scoped DNS shutdown error: %v", shutdown)
 						stopped++
 					}
 				}
-				if stopped != 2 {
-					t.Fatalf("retired scoped DNS still had an active transport: %d of 2 already stopped (repeat close: %v)", stopped, err)
-				}
+				require.Equal(t, 2, stopped, "retired scoped DNS still had an active transport (repeat close: %v)", err)
 			}
 			if tt.wantWarning == "" {
-				if logs.Len() != 0 {
-					t.Errorf("unexpected refresh warning: %s", &logs)
-				}
-			} else if strings.Count(logs.String(), "level=WARN") != 1 || !strings.Contains(logs.String(), tt.wantWarning) {
-				t.Errorf("warnings = %s; want one %q warning", &logs, tt.wantWarning)
+				assert.Empty(t, logs.String(), "unexpected refresh warning")
+			} else {
+				assert.Equal(t, 1, strings.Count(logs.String(), "level=WARN"), "warnings = %s; want one %q warning", &logs, tt.wantWarning)
+				assert.Contains(t, logs.String(), tt.wantWarning, "warnings = %s; want one %q warning", &logs, tt.wantWarning)
 			}
 		})
 	}
@@ -278,9 +280,7 @@ func TestScopeRefreshTransitions(t *testing.T) {
 func newScopeRefreshDNS(t *testing.T) *dnsfront.Server {
 	t.Helper()
 	server := dnsfront.New(dnsfront.Config{Listen: "127.0.0.1:0"})
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, server.Start())
 	t.Cleanup(func() { _ = server.Close() })
 	return server
 }

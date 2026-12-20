@@ -1,8 +1,9 @@
 package netfilter
 
 import (
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTLegacyTargetsKeepsAllMapEdges(t *testing.T) {
@@ -25,9 +26,8 @@ func TestNFTLegacyTargetsKeepsAllMapEdges(t *testing.T) {
 				"data": tt.data,
 			}}
 			got, err := nftLegacyTargets(expr, tt.maps)
-			if want := []string{"branch-z", "branch-a"}; err != nil || !slices.Equal(got, want) {
-				t.Fatalf("legacy targets = %v (%v), want %v", got, err, want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"branch-z", "branch-a"}, got)
 		})
 	}
 }

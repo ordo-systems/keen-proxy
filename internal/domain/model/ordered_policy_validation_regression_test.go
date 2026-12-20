@@ -2,8 +2,9 @@ package model
 
 import (
 	"fmt"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestInterceptionValidationDiagnostics(t *testing.T) {
@@ -163,12 +164,10 @@ func TestConnectionPolicyValidationIndex(t *testing.T) {
 	index := c.validateConnections(nil, func(format string, args ...any) {
 		diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
 	})
-	if !reflect.DeepEqual(diagnostics, []string{`connections[2]: duplicate id "duplicate"`}) {
-		t.Errorf("connection diagnostics = %v, want the duplicate diagnostic", diagnostics)
-	}
-	if len(index) != 2 || index["other"] != &rows[1] || index["duplicate"] != &rows[2] {
-		t.Error("connection index must reference the caller's original elements and keep the last duplicate")
-	}
+	assert.Equal(t, []string{`connections[2]: duplicate id "duplicate"`}, diagnostics, "connection diagnostics")
+	assert.Len(t, index, 2, "connection index must reference the caller's original elements and keep the last duplicate")
+	assert.Same(t, &rows[1], index["other"], "connection index must reference the caller's original elements and keep the last duplicate")
+	assert.Same(t, &rows[2], index["duplicate"], "connection index must reference the caller's original elements and keep the last duplicate")
 }
 
 // assertPolicyValidation constructs an independent input to detect mutations of nested fields.
@@ -179,17 +178,11 @@ func assertPolicyValidation(t *testing.T, setup func(*Config), want string) {
 	original.Defaults()
 	setup(&c)
 	setup(&original)
-	var got string
-	if err := c.Validate(); err != nil {
-		got = err.Error()
+	err := c.Validate()
+	if want == "" {
+		assert.NoError(t, err)
+	} else {
+		assert.EqualError(t, err, "invalid configuration:\n  "+want)
 	}
-	if want != "" {
-		want = "invalid configuration:\n  " + want
-	}
-	if got != want {
-		t.Errorf("Validate() diagnostics = %q, want %q", got, want)
-	}
-	if !reflect.DeepEqual(c, original) {
-		t.Error("Validate() changed the caller's interception or connection input")
-	}
+	assert.Equal(t, original, c, "Validate() changed the caller's interception or connection input")
 }

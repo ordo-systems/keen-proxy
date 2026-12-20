@@ -29,6 +29,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // watchdogRunner models a disappearing TCP jump at the command boundary.
@@ -119,33 +121,24 @@ func TestWatchdogVerifiesAndRecordsRecovery(t *testing.T) {
 			var logs bytes.Buffer
 			d.log = slog.New(slog.NewTextHandler(&logs, nil))
 			d.watch(context.Background())
-			if d.restored != tc.wantCount {
-				t.Fatalf("restorations = %d, want %d", d.restored, tc.wantCount)
-			}
-			if tc.sticky && runner.applyCalls != 2 {
-				t.Fatalf("persistent verification failure should attempt exactly two repairs, got %d", runner.applyCalls)
+			require.Equal(t, tc.wantCount, d.restored, "restorations")
+			if tc.sticky {
+				require.Equal(t, 2, runner.applyCalls, "persistent verification failure should attempt exactly two repairs")
 			}
 			if tc.wantOutcome == "apply_failed" || tc.wantOutcome == "verify_failed" {
-				if !strings.Contains(logs.String(), "rule restoration failed") || !strings.Contains(logs.String(), "trigger=watchdog") {
-					t.Fatalf("missing system error: %s", logs.String())
-				}
-			} else if logs.Len() != 0 {
-				t.Fatalf("routine repair duplicated into system log: %s", logs.String())
+				require.Contains(t, logs.String(), "rule restoration failed", "missing system error")
+				require.Contains(t, logs.String(), "trigger=watchdog", "missing system error")
+			} else {
+				require.Empty(t, logs.String(), "routine repair duplicated into system log")
 			}
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 			if tc.wantOutcome == "" {
-				if len(entries) != 0 {
-					t.Fatalf("healthy firewall produced audit entries: %+v", entries)
-				}
+				require.Empty(t, entries, "healthy firewall produced audit entries")
 				return
 			}
-			if len(entries) != 1 {
-				t.Fatalf("audit entries = %+v", entries)
-			}
+			require.Len(t, entries, 1, "audit entries")
 			raw, err := json.Marshal(entries[0])
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var event struct {
 				Firewall *struct {
 					Outcome    string
@@ -159,37 +152,32 @@ func TestWatchdogVerifiesAndRecordsRecovery(t *testing.T) {
 					ApplyError string `json:"apply_error"`
 				}
 			}
-			if err := json.Unmarshal(raw, &event); err != nil {
-				t.Fatal(err)
-			}
-			if event.Firewall == nil {
-				t.Fatalf("missing firewall evidence: %s", raw)
-			}
+			require.NoError(t, json.Unmarshal(raw, &event))
+			require.NotNil(t, event.Firewall, "missing firewall evidence: %s", raw)
 			f := event.Firewall
-			if f.Trigger != "watchdog" || f.DurationMS == nil || *f.DurationMS < 0 {
-				t.Fatalf("recovery source or duration missing: %s", raw)
-			}
-			if f.Outcome != tc.wantOutcome || f.Before == nil {
-				t.Fatalf("unexpected evidence: %s", raw)
-			}
+			require.Equal(t, "watchdog", f.Trigger, "recovery source or duration missing: %s", raw)
+			require.NotNil(t, f.DurationMS, "recovery source or duration missing: %s", raw)
+			require.GreaterOrEqual(t, *f.DurationMS, int64(0), "recovery source or duration missing: %s", raw)
+			require.Equal(t, tc.wantOutcome, f.Outcome, "unexpected evidence: %s", raw)
+			require.NotNil(t, f.Before, "unexpected evidence: %s", raw)
 			b := f.Before
-			if b.Table != "nat" || b.Chain != "PREROUTING" || b.Target != "KEENPROXY_TCP" || b.ExitCode != -1 || !strings.Contains(b.Error, "synthetic check failure") {
-				t.Fatalf("check failure context lost: %s", raw)
+			require.Equal(t, "nat", b.Table, "check failure context lost: %s", raw)
+			require.Equal(t, "PREROUTING", b.Chain, "check failure context lost: %s", raw)
+			require.Equal(t, "KEENPROXY_TCP", b.Target, "check failure context lost: %s", raw)
+			require.Equal(t, -1, b.ExitCode, "check failure context lost: %s", raw)
+			require.Contains(t, b.Error, "synthetic check failure", "check failure context lost: %s", raw)
+			require.Equal(t, tc.sticky, f.After != nil, "incorrect recovery evidence: %s", raw)
+			require.Equal(t, tc.applyErr != nil, f.ApplyError != "", "incorrect recovery evidence: %s", raw)
+			require.Contains(t, entries[0].Details, "KEENPROXY_TCP", "missing readable details: %+v", entries[0])
+			require.Contains(t, entries[0].Details, "synthetic check failure", "missing readable details: %+v", entries[0])
+			if tc.applyErr != nil {
+				require.Contains(t, entries[0].Details, tc.applyErr.Error(), "Apply failure missing from readable audit details: %+v", entries[0])
 			}
-			if (f.After != nil) != tc.sticky || (f.ApplyError != "") != (tc.applyErr != nil) {
-				t.Fatalf("incorrect recovery evidence: %s", raw)
+			if tc.wantCount == 1 {
+				require.Equal(t, "Interception rules restored", entries[0].Action, "unexpected success action: %+v", entries[0])
 			}
-			if !strings.Contains(entries[0].Details, "KEENPROXY_TCP") || !strings.Contains(entries[0].Details, "synthetic check failure") {
-				t.Fatalf("missing readable details: %+v", entries[0])
-			}
-			if tc.applyErr != nil && !strings.Contains(entries[0].Details, tc.applyErr.Error()) {
-				t.Fatalf("Apply failure missing from readable audit details: %+v", entries[0])
-			}
-			if tc.wantCount == 1 && entries[0].Action != "Interception rules restored" {
-				t.Fatalf("unexpected success action: %+v", entries[0])
-			}
-			if tc.wantCount == 0 && entries[0].Action != "Interception rules not restored" {
-				t.Fatalf("unexpected failure action: %+v", entries[0])
+			if tc.wantCount == 0 {
+				require.Equal(t, "Interception rules not restored", entries[0].Action, "unexpected failure action: %+v", entries[0])
 			}
 		})
 	}
@@ -245,11 +233,12 @@ func TestFirewallRecoveryIgnoresShutdown(t *testing.T) {
 					d.checkFirewallEvent(ctx, trigger)
 				}
 				entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-				if d.restored != 0 || len(entries) != 0 || logs.Len() != 0 {
-					t.Fatalf("shutdown recorded recovery: count=%d entries=%+v logs=%s", d.restored, entries, logs.String())
-				}
-				if runner.restores != wantRestores || (phase == "before check" && runner.calls != 0) {
-					t.Fatalf("commands after shutdown: calls=%d restores=%d, want restores=%d", runner.calls, runner.restores, wantRestores)
+				require.Equal(t, 0, d.restored, "shutdown recorded recovery")
+				require.Empty(t, entries, "shutdown recorded recovery")
+				require.Empty(t, logs.String(), "shutdown recorded recovery")
+				require.Equal(t, wantRestores, runner.restores, "commands after shutdown: calls=%d", runner.calls)
+				if phase == "before check" {
+					require.Equal(t, 0, runner.calls, "commands after shutdown")
 				}
 			})
 		}
@@ -266,9 +255,9 @@ func TestWatchdogLeavesStoppedInterceptionAlone(t *testing.T) {
 				d.neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{"00:11:22:33:44:55": {IP: netip.MustParseAddr("192.0.2.10")}}}
 			}
 			d.watch(context.Background())
-			if d.restored != 0 || !runner.missing || len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
-				t.Fatal("watchdog modified intentionally stopped interception")
-			}
+			require.Equal(t, 0, d.restored, "watchdog modified intentionally stopped interception")
+			require.True(t, runner.missing, "watchdog modified intentionally stopped interception")
+			require.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries, "watchdog modified intentionally stopped interception")
 		})
 	}
 }
@@ -291,9 +280,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 
 			d.planOn = false
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatalf("initial apply: %v", err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg), "initial apply")
 			stopped := false
 			t.Cleanup(func() {
 				if !stopped {
@@ -307,8 +294,9 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 				for _, network := range []string{"udp", "tcp"} {
 					client := &dns.Client{Net: network, Timeout: time.Second}
 					r, _, err := client.Exchange(new(dns.Msg).SetQuestion("use-application-dns.net.", dns.TypeA), listening.Addr())
-					if err != nil || r.Rcode != code || len(r.Answer) != 0 {
-						t.Errorf("%s DNS: wanted %s, got %v (%v)", network, dns.RcodeToString[code], r, err)
+					if assert.NoError(t, err, "%s DNS: wanted %s", network, dns.RcodeToString[code]) {
+						assert.Equal(t, code, r.Rcode, "%s DNS: wanted %s, got %v", network, dns.RcodeToString[code], r)
+						assert.Empty(t, r.Answer, "%s DNS: wanted %s, got %v", network, dns.RcodeToString[code], r)
 					}
 				}
 			}
@@ -323,53 +311,44 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			next.DNS.BypassSources = []string{"192.0.2.54"}
 			runner.applyErr = &exec.ExitError{Stderr: []byte("iptables-restore: line 4 failed\n")}
 			err := d.Apply(ctx, next)
-			if !errors.Is(err, runner.applyErr) {
-				t.Fatalf("failed apply returned %v", err)
-			}
+			require.ErrorIs(t, err, runner.applyErr, "failed apply")
 			var rollbackErr *ApplyRollbackError
-			if !errors.As(err, &rollbackErr) {
-				t.Errorf("Apply did not report the failed rollback: %v", err)
-			}
+			assert.ErrorAs(t, err, &rollbackErr, "Apply did not report the failed rollback")
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 			latest := entries[0]
 			diag := latest.FirewallApply
-			if diag == nil || diag.Restore == nil || diag.RollbackRestore == nil ||
-				diag.Restore.Line != 4 || diag.Restore.Table != "nat" || diag.Restore.Chain != netfilter.ChainDNS ||
-				diag.RollbackRestore.Line != 4 {
-				t.Fatalf("apply and rollback diagnostics were not retained: %+v", latest)
-			}
-			if runner.applyCalls != 3 || d.planOn || d.Config().LAN.Interface != cfg.LAN.Interface {
-				t.Fatalf("expected failed rollback to leave the previous plan pending: calls=%d on=%v", runner.applyCalls, d.planOn)
-			}
-			if d.dns != listening {
-				t.Fatal("changing DNS interception exceptions restarted the DNS listener")
-			}
+			require.NotNil(t, diag, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.NotNil(t, diag.Restore, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.NotNil(t, diag.RollbackRestore, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.Equal(t, 4, diag.Restore.Line, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.Equal(t, "nat", diag.Restore.Table, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.Equal(t, netfilter.ChainDNS, diag.Restore.Chain, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.Equal(t, 4, diag.RollbackRestore.Line, "apply and rollback diagnostics were not retained: %+v", latest)
+			require.Equal(t, 3, runner.applyCalls, "expected failed rollback to leave the previous plan pending")
+			require.False(t, d.planOn, "expected failed rollback to leave the previous plan pending")
+			require.Equal(t, cfg.LAN.Interface, d.Config().LAN.Interface, "expected failed rollback to leave the previous plan pending")
+			require.Same(t, listening, d.dns, "changing DNS interception exceptions restarted the DNS listener")
 			assertDNS(dns.RcodeServerFailure)
 			runner.applyErr = nil
 			if trigger == "watchdog" {
 				// Neighbor discovery must continue even while the previous plan is pending.
 				d.neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{"00:11:22:33:44:55": {IP: netip.MustParseAddr("192.0.2.10")}}}
 				d.watch(ctx)
-				if len(d.neighbors.Unique) != 0 {
-					t.Fatal("watchdog left stale neighbors")
-				}
+				require.Empty(t, d.neighbors.Unique, "watchdog left stale neighbors")
 			} else {
 				// Residual jumps do not prove the pending rules were installed.
 				runner.missing = false
 				d.checkFirewallEvent(ctx, trigger)
 			}
-			if !d.Status(ctx).Firewall || d.restored != 1 || runner.applyCalls != 4 {
-				t.Fatalf("previous plan did not recover: on=%v restorations=%d applies=%d", d.planOn, d.restored, runner.applyCalls)
-			}
-			if !strings.Contains(runner.restoreInput, "-s 192.0.2.53/32") || strings.Contains(runner.restoreInput, "-s 192.0.2.54/32") {
-				t.Fatalf("recovered firewall did not use previous DNS bypass sources:\n%s", runner.restoreInput)
-			}
+			require.True(t, d.Status(ctx).Firewall, "previous plan did not recover")
+			require.Equal(t, 1, d.restored, "previous plan did not recover")
+			require.Equal(t, 4, runner.applyCalls, "previous plan did not recover")
+			require.Contains(t, runner.restoreInput, "-s 192.0.2.53/32", "recovered firewall did not use previous DNS bypass sources")
+			require.NotContains(t, runner.restoreInput, "-s 192.0.2.54/32", "recovered firewall did not use previous DNS bypass sources")
 			assertDNS(dns.RcodeNameError)
 			d.shutdown()
 			stopped = true
-			if !runner.missing {
-				t.Fatal("shutdown left the recovered interception rules installed")
-			}
+			require.True(t, runner.missing, "shutdown left the recovered interception rules installed")
 		})
 	}
 }
@@ -382,9 +361,7 @@ func TestApplyAuditsRestoreFailureWithSuccessfulRollback(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.DNS.BypassSources = []string{"192.0.2.53"}
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatalf("initial apply: %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg), "initial apply")
 
 	next := d.Config()
 	next.DNS.BypassSources = []string{"192.0.2.54"}
@@ -392,21 +369,19 @@ func TestApplyAuditsRestoreFailureWithSuccessfulRollback(t *testing.T) {
 	runner.applyErrAt = runner.applyCalls + 1
 	err := d.Apply(ctx, next)
 	var rollbackErr *ApplyRollbackError
-	if !errors.Is(err, runner.applyErr) || errors.As(err, &rollbackErr) {
-		t.Fatalf("Apply should report only the draft restore failure, got %v", err)
-	}
-	if runner.applyCalls != runner.applyErrAt+1 || !d.Status(ctx).Firewall ||
-		!strings.Contains(runner.restoreInput, "-s 192.0.2.53/32") || strings.Contains(runner.restoreInput, "-s 192.0.2.54/32") {
-		t.Fatalf("previous firewall not restored: applies=%d, rules:\n%s", runner.applyCalls, runner.restoreInput)
-	}
+	require.ErrorIs(t, err, runner.applyErr, "Apply should report only the draft restore failure")
+	require.False(t, errors.As(err, &rollbackErr), "Apply should report only the draft restore failure, got %v", err)
+	require.Equal(t, runner.applyErrAt+1, runner.applyCalls, "previous firewall not restored")
+	require.True(t, d.Status(ctx).Firewall, "previous firewall not restored")
+	require.Contains(t, runner.restoreInput, "-s 192.0.2.53/32", "previous firewall not restored")
+	require.NotContains(t, runner.restoreInput, "-s 192.0.2.54/32", "previous firewall not restored")
 	entries := d.Journal(journal.Audit).Find(journal.Query{Text: "Configuration apply failed"}, nil).Entries
-	if len(entries) != 1 {
-		t.Fatalf("expected one failed apply audit entry, got %+v", entries)
-	}
+	require.Len(t, entries, 1, "expected one failed apply audit entry, got %+v", entries)
 	diag := entries[0].FirewallApply
-	if diag == nil || diag.Restore == nil || diag.Restore.Line != 4 || diag.RollbackRestore != nil {
-		t.Fatalf("audit should retain only the draft restore failure on line 4: %+v", diag)
-	}
+	require.NotNil(t, diag, "audit should retain only the draft restore failure on line 4")
+	require.NotNil(t, diag.Restore, "audit should retain only the draft restore failure on line 4: %+v", diag)
+	require.Equal(t, 4, diag.Restore.Line, "audit should retain only the draft restore failure on line 4: %+v", diag)
+	require.Nil(t, diag.RollbackRestore, "audit should retain only the draft restore failure on line 4: %+v", diag)
 }
 
 func TestApplyFailedRollbackDetachesOnlyLiveRules(t *testing.T) {
@@ -424,9 +399,7 @@ func TestApplyFailedRollbackDetachesOnlyLiveRules(t *testing.T) {
 			runner := &topologyDetachRunner{watchdogRunner: &watchdogRunner{missing: true}}
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 			t.Cleanup(d.shutdown)
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
 			draft := d.Config()
 			var draftFailure error
 			if tc.draftRestoreFails {
@@ -450,15 +423,13 @@ func TestApplyFailedRollbackDetachesOnlyLiveRules(t *testing.T) {
 			err := d.Apply(ctx, draft)
 			runner.denyDetach = false
 			var rollback *ApplyRollbackError
-			if !errors.Is(err, draftFailure) || !errors.As(err, &rollback) {
-				t.Fatalf("Apply returned %v, want the draft failure with a failed rollback", err)
-			}
-			if !runner.missing || rollback.detachFailed {
-				t.Fatalf("expected the TCP jump to be absent without a spurious detach failure: absent=%t, error=%v", runner.missing, err)
-			}
-			if got := d.Config(); got.DNS.Listen != cfg.DNS.Listen || len(got.DNS.BypassSources) != 0 {
-				t.Fatalf("failed rollback retained draft DNS configuration: %+v", got.DNS)
-			}
+			require.ErrorIs(t, err, draftFailure, "want the draft failure with a failed rollback")
+			require.ErrorAs(t, err, &rollback, "want the draft failure with a failed rollback")
+			require.True(t, runner.missing, "expected the TCP jump to be absent without a spurious detach failure")
+			require.False(t, rollback.detachFailed, "expected the TCP jump to be absent without a spurious detach failure")
+			got := d.Config()
+			require.Equal(t, cfg.DNS.Listen, got.DNS.Listen, "failed rollback retained draft DNS configuration: %+v", got.DNS)
+			require.Empty(t, got.DNS.BypassSources, "failed rollback retained draft DNS configuration: %+v", got.DNS)
 		})
 	}
 }
@@ -468,9 +439,7 @@ func occupyApplyDNSPort(t *testing.T) string {
 	t.Helper()
 	udp, tcp := listenDNSPair(t)
 	t.Cleanup(func() { _ = udp.Close() })
-	if err := tcp.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, tcp.Close())
 	return udp.LocalAddr().String()
 }
 
@@ -481,27 +450,25 @@ func TestApplyAuditsRollbackRestoreAfterDraftDNSFailure(t *testing.T) {
 	runner := &watchdogRunner{missing: true}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 
 	draft := d.Config()
 	draft.DNS.Listen = occupyApplyDNSPort(t)
 	runner.applyErrAt = runner.applyCalls + 1
 	runner.applyErr = &exec.ExitError{Stderr: []byte("iptables-restore: line 4 failed\n")}
 	var rollback *ApplyRollbackError
-	if err := d.Apply(ctx, draft); !errors.Is(err, syscall.EADDRINUSE) || !errors.As(err, &rollback) {
-		t.Fatalf("Apply returned %v, want the draft DNS bind failure with a failed rollback", err)
-	}
+	err := d.Apply(ctx, draft)
+	require.ErrorIs(t, err, syscall.EADDRINUSE, "want the draft DNS bind failure with a failed rollback")
+	require.ErrorAs(t, err, &rollback, "want the draft DNS bind failure with a failed rollback")
 	entries := d.Journal(journal.Audit).Find(journal.Query{Text: "Configuration apply failed"}, nil).Entries
-	if len(entries) != 1 {
-		t.Fatalf("expected one failed apply audit entry, got %+v", entries)
-	}
+	require.Len(t, entries, 1, "expected one failed apply audit entry, got %+v", entries)
 	diag := entries[0].FirewallApply
-	if diag == nil || diag.Restore != nil || diag.RollbackRestore == nil ||
-		diag.RollbackRestore.Line != 4 || diag.RollbackRestore.Table != "nat" || diag.RollbackRestore.Chain != netfilter.ChainDNS {
-		t.Fatalf("audit lost rollback-only restore failure: %+v", diag)
-	}
+	require.NotNil(t, diag, "audit lost rollback-only restore failure")
+	require.Nil(t, diag.Restore, "audit lost rollback-only restore failure: %+v", diag)
+	require.NotNil(t, diag.RollbackRestore, "audit lost rollback-only restore failure: %+v", diag)
+	require.Equal(t, 4, diag.RollbackRestore.Line, "audit lost rollback-only restore failure: %+v", diag)
+	require.Equal(t, "nat", diag.RollbackRestore.Table, "audit lost rollback-only restore failure: %+v", diag)
+	require.Equal(t, netfilter.ChainDNS, diag.RollbackRestore.Chain, "audit lost rollback-only restore failure: %+v", diag)
 }
 
 func TestCanceledApplyRestoresPreviousFirewall(t *testing.T) {
@@ -509,9 +476,7 @@ func TestCanceledApplyRestoresPreviousFirewall(t *testing.T) {
 	cfg := quietConfig(t)
 	path := writeSavedConfig(t, cfg)
 	saved, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runner := &watchdogRunner{missing: true}
 	d := newMemoryDaemon(t, path, runner)
 	d.runCtx = t.Context()
@@ -519,9 +484,8 @@ func TestCanceledApplyRestoresPreviousFirewall(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(d.runCtx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup")
 	oldPlan := runner.restoreInput
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -529,30 +493,24 @@ func TestCanceledApplyRestoresPreviousFirewall(t *testing.T) {
 	runner.onRestore = func(ctx context.Context) {
 		switch runner.applyCalls {
 		case 2:
-			if runner.restoreInput == oldPlan {
-				t.Error("draft did not change the firewall plan")
-			}
+			assert.NotEqual(t, oldPlan, runner.restoreInput, "draft did not change the firewall plan")
 			cancel()
 		case 3:
-			if _, ok := ctx.Deadline(); !ok {
-				t.Error("firewall rollback has no deadline")
-			}
+			_, ok := ctx.Deadline()
+			assert.True(t, ok, "firewall rollback has no deadline")
 		}
 	}
 	next := d.Config()
 	next.LAN.Interface = "lan-test"
-	if err := d.Apply(ctx, next); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled apply returned %v", err)
-	}
-	if runner.applyCalls != 3 || runner.restoreInput != oldPlan || d.planPending || !d.Status(d.runCtx).Firewall {
-		t.Fatalf("previous firewall not restored before Apply returned: applies=%d pending=%t missing=%t", runner.applyCalls, d.planPending, runner.missing)
-	}
-	if got := d.Config().LAN.Interface; got != cfg.LAN.Interface {
-		t.Fatalf("active LAN = %q, want %q", got, cfg.LAN.Interface)
-	}
-	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, saved) {
-		t.Fatalf("canceled apply changed saved configuration: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(ctx, next), context.Canceled, "canceled apply")
+	require.Equal(t, 3, runner.applyCalls, "previous firewall not restored before Apply returned")
+	require.Equal(t, oldPlan, runner.restoreInput, "previous firewall not restored before Apply returned")
+	require.False(t, d.planPending, "previous firewall not restored before Apply returned")
+	require.True(t, d.Status(d.runCtx).Firewall, "previous firewall not restored before Apply returned")
+	require.Equal(t, cfg.LAN.Interface, d.Config().LAN.Interface, "active LAN")
+	gotSaved, err := os.ReadFile(path)
+	require.NoError(t, err, "canceled apply changed saved configuration")
+	require.Equal(t, saved, gotSaved, "canceled apply changed saved configuration")
 }
 
 func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
@@ -578,31 +536,23 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 		t.Helper()
 		arp := fmt.Sprintf("IP address HW type Flags HW address Mask Device\n%s 0x1 0x2 %s * %s\n%s 0x1 0x2 %s * %s\n",
 			old, mac, oldLAN, next, mac, newLAN)
-		if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600))
 	}
 	check := func(phase, want string) {
 		t.Helper()
 		binding := d.neighbors.Unique[mac]
-		if got := binding.IP.String(); got != want || len(d.neighbors.Unique) != 1 {
-			t.Fatalf("%s: neighbors = %+v, want %s at %s", phase, d.neighbors, mac, want)
-		}
+		require.Equal(t, want, binding.IP.String(), "%s: neighbors = %+v, want %s at %s", phase, d.neighbors, mac, want)
+		require.Len(t, d.neighbors.Unique, 1, "%s: neighbors = %+v, want %s at %s", phase, d.neighbors, mac, want)
 		rules, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "clients-split.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, ip := range []string{oldIP, staleIP, newIP, movedIP} {
 			inRules := bytes.Contains(rules, []byte(ip+"/32"))
 			inFirewall := strings.Contains(runner.restoreInput, "-s "+ip+"/32")
-			if inRules != (ip == want) || inFirewall != (ip == want) {
-				t.Fatalf("%s: ip %s: in rules=%t, in firewall=%t, want %t", phase, ip, inRules, inFirewall, ip == want)
-			}
+			require.Equal(t, ip == want, inRules, "%s: ip %s: in rules=%t, in firewall=%t, want %t", phase, ip, inRules, inFirewall, ip == want)
+			require.Equal(t, ip == want, inFirewall, "%s: ip %s: in rules=%t, in firewall=%t, want %t", phase, ip, inRules, inFirewall, ip == want)
 			for _, iface := range []string{cfg.LAN.Interface, oldLAN, newLAN} {
 				match := " -i " + iface + " -s " + ip + "/32 "
-				if strings.Contains(runner.restoreInput, match) != (ip == want && iface == binding.Interface) {
-					t.Fatalf("%s: unexpected scope for %s on %s:\n%s", phase, ip, iface, runner.restoreInput)
-				}
+				require.Equal(t, ip == want && iface == binding.Interface, strings.Contains(runner.restoreInput, match), "%s: unexpected scope for %s on %s:\n%s", phase, ip, iface, runner.restoreInput)
 			}
 		}
 	}
@@ -610,9 +560,8 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup")
 	check("startup", oldIP)
 
 	writeARP(staleIP, newIP) // A rollback rescan would pick staleIP instead of the prior snapshot.
@@ -625,12 +574,10 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 			check("draft before failure", newIP)
 		}
 	}
-	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
-		t.Fatalf("failed apply returned %v", err)
-	}
-	if lan := d.Config().LAN; runner.applyCalls != 3 || len(lan.AdditionalInterfaces) != 1 || lan.AdditionalInterfaces[0] != oldLAN {
-		t.Fatalf("old ingress was not rolled back: restore attempts=%d, LAN=%+v", runner.applyCalls, lan)
-	}
+	require.ErrorIs(t, d.Apply(ctx, next), runner.applyErr, "failed apply")
+	lan := d.Config().LAN
+	require.Equal(t, 3, runner.applyCalls, "old ingress was not rolled back: LAN=%+v", lan)
+	require.Equal(t, []string{oldLAN}, []string(lan.AdditionalInterfaces), "old ingress was not rolled back: LAN=%+v", lan)
 	check("rollback", oldIP)
 
 	// Reject another draft after its dependencies were installed, then block
@@ -644,42 +591,33 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 			blockRuleSetDestination(t, blockedWrite)
 		}
 	}
-	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
-		t.Fatalf("apply with incomplete rollback returned %v", err)
-	}
-	if d.planOn || d.planPending || d.apply.rollbackPending == nil || d.Status(ctx).DNS != "" ||
-		d.Config().DNS.FirefoxCanary != cfg.DNS.FirefoxCanary ||
-		d.neighbors.Unique[mac].IP.String() != oldIP {
-		t.Fatal("incomplete rollback did not retain the previous config and snapshot with interception disabled")
-	}
+	require.ErrorIs(t, d.Apply(ctx, next), runner.applyErr, "apply with incomplete rollback")
+	require.False(t, d.planOn, "incomplete rollback did not retain the previous config and snapshot with interception disabled")
+	require.False(t, d.planPending, "incomplete rollback did not retain the previous config and snapshot with interception disabled")
+	require.NotNil(t, d.apply.rollbackPending, "incomplete rollback did not retain the previous config and snapshot with interception disabled")
+	require.Empty(t, d.Status(ctx).DNS, "incomplete rollback did not retain the previous config and snapshot with interception disabled")
+	require.Equal(t, cfg.DNS.FirefoxCanary, d.Config().DNS.FirefoxCanary, "incomplete rollback did not retain the previous config and snapshot with interception disabled")
+	require.Equal(t, oldIP, d.neighbors.Unique[mac].IP.String(), "incomplete rollback did not retain the previous config and snapshot with interception disabled")
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	d.watch(ctx)
-	if runner.applyCalls != 4 || d.planOn {
-		t.Fatalf("attempted to install a plan before restoring dependencies: restores=%d", runner.applyCalls)
-	}
-	if err := os.Remove(blockedWrite); err != nil {
-		t.Fatal(err)
-	}
+	require.Equal(t, 4, runner.applyCalls, "attempted to install a plan before restoring dependencies")
+	require.False(t, d.planOn, "attempted to install a plan before restoring dependencies")
+	require.NoError(t, os.Remove(blockedWrite))
 	d.watch(ctx)
-	if runner.applyCalls != 5 || !d.planOn || d.apply.rollbackPending != nil || d.Status(ctx).DNS == "" {
-		t.Fatalf("watchdog did not restore the previous plan and DNS: restores=%d", runner.applyCalls)
-	}
+	require.Equal(t, 5, runner.applyCalls, "watchdog did not restore the previous plan and DNS")
+	require.True(t, d.planOn, "watchdog did not restore the previous plan and DNS")
+	require.Nil(t, d.apply.rollbackPending, "watchdog did not restore the previous plan and DNS")
+	require.NotEmpty(t, d.Status(ctx).DNS, "watchdog did not restore the previous plan and DNS")
 	check("watchdog rollback", oldIP)
 
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatalf("apply changed ingress: %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, next), "apply changed ingress")
 	check("successful apply", newIP)
-	if details := lastAudit(t, d, "Apply configuration"); !strings.Contains(details, "LAN interfaces changed") {
-		t.Fatalf("ingress change missing from audit: %s", details)
-	}
+	require.Contains(t, lastAudit(t, d, "Apply configuration"), "LAN interfaces changed", "ingress change missing from audit")
 
 	writeARP(staleIP, movedIP)
 	unrelated := d.Config()
 	unrelated.DNS.BypassSources = []string{"203.0.113.53"}
-	if err := d.Apply(ctx, unrelated); err != nil {
-		t.Fatalf("apply unrelated change: %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, unrelated), "apply unrelated change")
 	check("unrelated apply", newIP)
 	d.watch(ctx)
 	check("watchdog", movedIP)
@@ -733,35 +671,34 @@ func TestApplyMACOnlyOffClientNeighbors(t *testing.T) {
 				} else {
 					err = os.WriteFile(d.opt.ARPPath, []byte(contents), 0o600)
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 			}
 			writeARP(tc.beforeARP)
 			d.mu.Lock()
 			blocked, err := d.startLocked(ctx, d.applyLocked)
 			d.mu.Unlock()
-			if err != nil || blocked != nil {
-				t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
-			}
+			require.NoError(t, err, "startup")
+			require.Nil(t, blocked, "startup")
 			checkRules := func(phase, ingress string, excluded bool) {
 				t.Helper()
-				var want []netip.Addr
 				if excluded {
-					want = []netip.Addr{addr}
-				}
-				if !slices.Equal(d.plan.Excluded, want) {
-					t.Errorf("%s exclusions = %v, want %v", phase, d.plan.Excluded, want)
+					assert.Equal(t, []netip.Addr{addr}, d.plan.Excluded, "%s exclusions", phase)
+				} else {
+					assert.Empty(t, d.plan.Excluded, "%s exclusions", phase)
 				}
 				redirect := "-A " + netfilter.ChainTCP + " -i " + ingress + " -s " + subnet + " -p tcp -j REDIRECT"
 				i, j := strings.Index(runner.restoreInput, bypass), strings.Index(runner.restoreInput, redirect)
-				if j < 0 || (i >= 0) != excluded || i > j {
-					t.Errorf("%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
+				assert.GreaterOrEqual(t, j, 0, "%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
+				if excluded {
+					assert.GreaterOrEqual(t, i, 0, "%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
+				} else {
+					assert.Equal(t, -1, i, "%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
 				}
+				assert.LessOrEqual(t, i, j, "%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
 			}
 			checkRules("startup", lan, tc.beforeMode == model.ModeOff)
-			if tc.beforeARP == known && d.clientName(addr) != label {
-				t.Fatal("startup did not publish the observed client name")
+			if tc.beforeARP == known {
+				require.Equal(t, label, d.clientName(addr), "startup did not publish the observed client name")
 			}
 
 			writeARP(tc.afterARP)
@@ -779,51 +716,44 @@ func TestApplyMACOnlyOffClientNeighbors(t *testing.T) {
 				readSaved := func() []byte {
 					t.Helper()
 					raw, err := os.ReadFile(d.opt.ConfigPath)
-					if err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, err)
 					return raw
 				}
 				saved, restores := readSaved(), runner.applyCalls
 				var localLog bytes.Buffer
 				d.log = slog.New(slog.NewTextHandler(&localLog, nil))
 				err := d.Apply(ctx, next)
-				if got := d.Config(); got.Revision != before.Revision || got.LAN.Interface != lan ||
-					!slices.Equal(got.Clients, before.Clients) || runner.applyCalls != restores ||
-					!bytes.Equal(readSaved(), saved) {
-					t.Error("rejected Apply changed the active or saved configuration or installed firewall rules")
+				got := d.Config()
+				assert.Equal(t, before.Revision, got.Revision, "rejected Apply changed the active or saved configuration or installed firewall rules")
+				assert.Equal(t, lan, got.LAN.Interface, "rejected Apply changed the active or saved configuration or installed firewall rules")
+				if len(before.Clients) == 0 {
+					assert.Empty(t, got.Clients, "rejected Apply changed the active or saved configuration or installed firewall rules")
+				} else {
+					assert.Equal(t, before.Clients, got.Clients, "rejected Apply changed the active or saved configuration or installed firewall rules")
 				}
+				assert.Equal(t, restores, runner.applyCalls, "rejected Apply changed the active or saved configuration or installed firewall rules")
+				assert.Equal(t, saved, readSaved(), "rejected Apply changed the active or saved configuration or installed firewall rules")
 				checkRules("rejected Apply", lan, false)
-				if err == nil || !strings.Contains(err.Error(), "ARP") || !strings.Contains(err.Error(), "retry") ||
-					strings.Contains(err.Error(), d.opt.ARPPath) {
-					t.Fatalf("want actionable ARP rejection without path, got %v", err)
-				}
-				if details := lastAudit(t, d, "Configuration rejected"); details != err.Error() {
-					t.Errorf("ARP rejection audit = %q, want %q", details, err)
-				}
-				if log := localLog.String(); !strings.Contains(log, "err=") || strings.Contains(log, d.opt.ARPPath) {
-					t.Errorf("expected a local ARP failure cause without path, got %q", log)
-				}
-				if got := d.clientName(addr); got != "" {
-					t.Errorf("journal retained unverified ownership: %q", got)
-				}
+				require.Error(t, err, "want actionable ARP rejection without path")
+				require.Contains(t, err.Error(), "ARP", "want actionable ARP rejection without path")
+				require.Contains(t, err.Error(), "retry", "want actionable ARP rejection without path")
+				require.NotContains(t, err.Error(), d.opt.ARPPath, "want actionable ARP rejection without path")
+				assert.Equal(t, err.Error(), lastAudit(t, d, "Configuration rejected"), "ARP rejection audit")
+				logStr := localLog.String()
+				assert.Contains(t, logStr, "err=", "expected a local ARP failure cause without path")
+				assert.NotContains(t, logStr, d.opt.ARPPath, "expected a local ARP failure cause without path")
+				assert.Empty(t, d.clientName(addr), "journal retained unverified ownership")
 				writeARP(strings.ReplaceAll(known, "* "+lan+"\n", "* "+next.LAN.Interface+"\n"))
-				if err := d.Apply(ctx, next); err != nil {
-					t.Fatalf("Apply retry with fresh ARP: %v", err)
-				}
-				if got := d.Config(); got.Revision == before.Revision || bytes.Equal(readSaved(), saved) {
-					t.Error("successful retry did not publish and persist the draft")
-				}
+				require.NoError(t, d.Apply(ctx, next), "Apply retry with fresh ARP")
+				got = d.Config()
+				assert.NotEqual(t, before.Revision, got.Revision, "successful retry did not publish and persist the draft")
+				assert.NotEqual(t, saved, readSaved(), "successful retry did not publish and persist the draft")
 				checkRules("retry", next.LAN.Interface, true)
 				return
 			}
-			if err := d.Apply(ctx, next); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, next))
 			checkRules("immediate Apply", lan, tc.wantExcluded)
-			if got := d.clientName(addr); got != tc.wantName {
-				t.Errorf("client journal name = %q, want %q", got, tc.wantName)
-			}
+			assert.Equal(t, tc.wantName, d.clientName(addr), "client journal name")
 		})
 	}
 }
@@ -860,30 +790,27 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	writeARP := func(rows ...string) {
 		t.Helper()
 		const header = "IP address HW type Flags HW address Mask Device\n"
-		if err := os.WriteFile(d.opt.ARPPath, []byte(header+strings.Join(rows, "")+peer), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(header+strings.Join(rows, "")+peer), 0o600))
 	}
 	source := func(ip, device string) netfilter.IngressSource {
 		return netfilter.IngressSource{IP: netip.MustParseAddr(ip), Interface: device}
 	}
 	check := func(phase, global string, scoped ...netfilter.IngressSource) {
 		t.Helper()
-		var wantGlobal []netip.Addr
 		if global != "" {
-			wantGlobal = []netip.Addr{netip.MustParseAddr(global)}
-			if !strings.Contains(runner.restoreInput, "-A "+netfilter.ChainTCP+" -s "+global+"/32 -j RETURN") {
-				t.Fatalf("%s: expected global bypass for %s:\n%s", phase, global, runner.restoreInput)
-			}
+			require.Contains(t, runner.restoreInput, "-A "+netfilter.ChainTCP+" -s "+global+"/32 -j RETURN", "%s: expected global bypass for %s", phase, global)
+			require.Equal(t, []netip.Addr{netip.MustParseAddr(global)}, d.plan.Excluded, "%s: exclusions", phase)
+		} else {
+			require.Empty(t, d.plan.Excluded, "%s: exclusions", phase)
 		}
-		if !slices.Equal(d.plan.Excluded, wantGlobal) || !slices.Equal(d.plan.ExcludedIngress, scoped) {
-			t.Fatalf("%s: exclusions = %v, %v; want %v, %v", phase, d.plan.Excluded, d.plan.ExcludedIngress, wantGlobal, scoped)
+		if len(scoped) == 0 {
+			require.Empty(t, d.plan.ExcludedIngress, "%s: scoped exclusions", phase)
+		} else {
+			require.Equal(t, scoped, d.plan.ExcludedIngress, "%s: scoped exclusions", phase)
 		}
 		for _, e := range scoped {
 			rule := "-A " + netfilter.ChainTCP + " -i " + e.Interface + " -s " + e.IP.String() + "/32 -j RETURN"
-			if !strings.Contains(runner.restoreInput, rule) {
-				t.Fatalf("%s: expected scoped bypass for %v:\n%s", phase, e, runner.restoreInput)
-			}
+			require.Contains(t, runner.restoreInput, rule, "%s: expected scoped bypass for %v", phase, e)
 		}
 	}
 	home, guest := row(homeIP, "lan0"), row(guestIP, "lan1")
@@ -892,34 +819,28 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup")
 	check("startup", homeIP)
 
 	next := d.Config()
 	next.LAN.AdditionalInterfaces = []string{"lan1"}
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, next))
 	check("apply", "", source(homeIP, "lan0"), source(guestIP, "lan1"))
 	devicesByMAC := map[string]Device{}
 	for _, device := range d.Devices() {
 		devicesByMAC[device.MAC] = device
 	}
 	ambiguous, ok := devicesByMAC[mac]
-	if !ok || !ambiguous.BindingUnresolved || ambiguous.IP != "" {
-		t.Fatalf("ambiguous MAC not reported without a chosen address: %+v", devicesByMAC)
-	}
-	if _, ok := devicesByMAC[peerMAC]; !ok {
-		t.Fatalf("resolved peer missing: %+v", devicesByMAC)
-	}
+	require.True(t, ok, "ambiguous MAC not reported without a chosen address: %+v", devicesByMAC)
+	require.True(t, ambiguous.BindingUnresolved, "ambiguous MAC not reported without a chosen address: %+v", devicesByMAC)
+	require.Empty(t, ambiguous.IP, "ambiguous MAC not reported without a chosen address: %+v", devicesByMAC)
+	_, ok = devicesByMAC[peerMAC]
+	require.True(t, ok, "resolved peer missing: %+v", devicesByMAC)
 	applies := runner.applyCalls
 	writeARP(wan, guest, home)
 	d.watch(ctx)
-	if runner.applyCalls != applies {
-		t.Fatal("reordered ARP rows reinstalled unchanged rules")
-	}
+	require.Equal(t, applies, runner.applyCalls, "reordered ARP rows reinstalled unchanged rules")
 	writeARP(wan, row(guestIP, "lan0"), home)
 	d.watch(ctx)
 	check("watchdog interface change", "", source(homeIP, "lan0"), source(guestIP, "lan0"))
@@ -943,19 +864,13 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 			blockRuleSetDestination(t, blockedWrite)
 		}
 	}
-	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
-		t.Fatalf("failed apply returned %v", err)
-	}
-	if d.apply.rollbackPending == nil || d.planOn {
-		t.Fatal("failed rollback did not leave interception disabled pending repair")
-	}
-	if err := os.Remove(blockedWrite); err != nil {
-		t.Fatal(err)
-	}
+	require.ErrorIs(t, d.Apply(ctx, next), runner.applyErr, "failed apply")
+	require.NotNil(t, d.apply.rollbackPending, "failed rollback did not leave interception disabled pending repair")
+	require.False(t, d.planOn, "failed rollback did not leave interception disabled pending repair")
+	require.NoError(t, os.Remove(blockedWrite))
 	d.watch(ctx)
-	if d.apply.rollbackPending != nil || !d.planOn {
-		t.Fatal("watchdog did not complete rollback")
-	}
+	require.Nil(t, d.apply.rollbackPending, "watchdog did not complete rollback")
+	require.True(t, d.planOn, "watchdog did not complete rollback")
 	check("watchdog rollback", "", source(homeIP, "lan0"), source(movedIP, "lan1"))
 
 	// When the second binding expires, the remaining address still belongs
@@ -964,17 +879,11 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	d.watch(ctx)
 	check("watchdog resolved MAC", "", source(homeIP, "lan0"))
 	guestRule := "-A " + netfilter.ChainTCP + " -i lan1 -s " + homeIP + "/32"
-	if !strings.Contains(runner.restoreInput, guestRule+" -p tcp -j REDIRECT") ||
-		strings.Contains(runner.restoreInput, guestRule+" -j RETURN") {
-		t.Fatalf("resolving the MAC disabled interception for another ingress:\n%s", runner.restoreInput)
-	}
+	require.Contains(t, runner.restoreInput, guestRule+" -p tcp -j REDIRECT", "resolving the MAC disabled interception for another ingress")
+	require.NotContains(t, runner.restoreInput, guestRule+" -j RETURN", "resolving the MAC disabled interception for another ingress")
 	offRules, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "clients-off.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(offRules, []byte(homeIP+"/32")) {
-		t.Fatalf("resolving the MAC put another client in the global Off class:\n%s", offRules)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(offRules), homeIP+"/32", "resolving the MAC put another client in the global Off class")
 }
 
 func TestFirewallUsesBoundDNSPort(t *testing.T) {
@@ -989,45 +898,33 @@ func TestFirewallUsesBoundDNSPort(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.Nil(t, blocked, "startup")
 	bound, err := netip.ParseAddrPort(d.Status(ctx).DNS)
-	if err != nil || bound.Port() == 0 {
-		t.Fatalf("invalid DNS listener address: %v (%v)", bound, err)
-	}
+	require.NoError(t, err, "invalid DNS listener address")
+	require.NotZero(t, bound.Port(), "invalid DNS listener address: %v", bound)
 	checkPort := func(phase string, attempts int) {
 		t.Helper()
-		if runner.applyCalls != attempts {
-			t.Fatalf("%s: %d restores, want %d", phase, runner.applyCalls, attempts)
-		}
+		require.Equal(t, attempts, runner.applyCalls, "%s: restores", phase)
 		for _, proto := range []string{"udp", "tcp"} {
 			rule := fmt.Sprintf("-A %s -i %s -p %s -m %s --dport 53 -j REDIRECT --to-ports %d\n",
 				netfilter.ChainDNS, cfg.LAN.Interface, proto, proto, bound.Port())
-			if !strings.Contains(runner.restoreInput, rule) {
-				t.Fatalf("%s: missing DNS redirect %q in:\n%s", phase, rule, runner.restoreInput)
-			}
+			require.Contains(t, runner.restoreInput, rule, "%s: missing DNS redirect", phase)
 		}
 	}
 	checkPort("startup", 1)
 
 	next := d.Config()
 	next.DNS.BypassSources = []string{"192.0.2.53"}
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, next))
 	checkPort("apply", 2)
 
 	const ip = "192.0.2.10"
 	arp := fmt.Sprintf("IP address HW type Flags HW address Mask Device\n%s 0x1 0x2 %s * %s\n", ip, mac, cfg.LAN.Interface)
-	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600))
 	d.watch(ctx)
 	checkPort("watchdog", 3)
-	if !strings.Contains(runner.restoreInput, "-s "+ip+"/32") {
-		t.Fatalf("watchdog did not rebuild the plan with the discovered client:\n%s", runner.restoreInput)
-	}
+	require.Contains(t, runner.restoreInput, "-s "+ip+"/32", "watchdog did not rebuild the plan with the discovered client")
 }
 
 func TestFirewallRecoveryRetriesWhenRulesDisappearDuringVerification(t *testing.T) {
@@ -1038,9 +935,10 @@ func TestFirewallRecoveryRetriesWhenRulesDisappearDuringVerification(t *testing.
 	d.checkFirewallEvent(context.Background(), "netfilter_hook")
 
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if runner.applyCalls != 2 || len(entries) != 1 || entries[0].Action != "Interception rules restored" || logs.Len() != 0 {
-		t.Fatalf("transient rebuild reported failure: applies=%d audit=%+v logs=%s", runner.applyCalls, entries, logs.String())
-	}
+	require.Equal(t, 2, runner.applyCalls, "transient rebuild reported failure")
+	require.Len(t, entries, 1, "transient rebuild reported failure: audit=%+v", entries)
+	require.Equal(t, "Interception rules restored", entries[0].Action, "transient rebuild reported failure")
+	require.Empty(t, logs.String(), "transient rebuild reported failure")
 }
 
 func TestFirewallRecoveryDoesNotRetryUnrelatedInsertFailure(t *testing.T) {
@@ -1049,14 +947,15 @@ func TestFirewallRecoveryDoesNotRetryUnrelatedInsertFailure(t *testing.T) {
 	d.checkFirewallEvent(t.Context(), "netfilter_hook")
 
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Firewall == nil {
-		t.Fatalf("missing recovery evidence: %+v", entries)
-	}
+	require.Len(t, entries, 1, "missing recovery evidence: %+v", entries)
+	require.NotNil(t, entries[0].Firewall, "missing recovery evidence: %+v", entries)
 	event := entries[0].Firewall
-	if runner.applyCalls != 1 || event.Outcome != "apply_failed" || event.Insert == nil ||
-		event.Insert.Reason != "execution_failed" || event.Insert.Target != netfilter.ChainTCP || event.After != nil {
-		t.Fatalf("unrelated jump insertion failure should be reported without reinstalling: restores=%d, event=%+v", runner.applyCalls, event)
-	}
+	require.Equal(t, 1, runner.applyCalls, "unrelated jump insertion failure should be reported without reinstalling")
+	require.Equal(t, "apply_failed", event.Outcome, "unrelated jump insertion failure should be reported without reinstalling: %+v", event)
+	require.NotNil(t, event.Insert, "unrelated jump insertion failure should be reported without reinstalling: %+v", event)
+	require.Equal(t, "execution_failed", event.Insert.Reason, "unrelated jump insertion failure should be reported without reinstalling: %+v", event)
+	require.Equal(t, netfilter.ChainTCP, event.Insert.Target, "unrelated jump insertion failure should be reported without reinstalling: %+v", event)
+	require.Nil(t, event.After, "unrelated jump insertion failure should be reported without reinstalling: %+v", event)
 }
 
 func TestFirewallRetryApplyFailureHasNoStaleVerification(t *testing.T) {
@@ -1067,13 +966,13 @@ func TestFirewallRetryApplyFailureHasNoStaleVerification(t *testing.T) {
 	d.checkFirewallEvent(context.Background(), "netfilter_hook")
 
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Firewall == nil {
-		t.Fatalf("missing recovery evidence: %+v", entries)
-	}
+	require.Len(t, entries, 1, "missing recovery evidence: %+v", entries)
+	require.NotNil(t, entries[0].Firewall, "missing recovery evidence: %+v", entries)
 	event := entries[0].Firewall
-	if event.Outcome != "apply_failed" || event.ApplyError != runner.applyErr.Error() || event.After != nil || d.restored != 0 {
-		t.Fatalf("retry mixed evidence from different attempts: %+v", event)
-	}
+	require.Equal(t, "apply_failed", event.Outcome, "retry mixed evidence from different attempts: %+v", event)
+	require.Equal(t, runner.applyErr.Error(), event.ApplyError, "retry mixed evidence from different attempts: %+v", event)
+	require.Nil(t, event.After, "retry mixed evidence from different attempts: %+v", event)
+	require.Equal(t, 0, d.restored, "retry mixed evidence from different attempts: %+v", event)
 }
 
 func TestWatchdogRetriesFailedNeighborUpdate(t *testing.T) {
@@ -1086,24 +985,22 @@ func TestWatchdogRetriesFailedNeighborUpdate(t *testing.T) {
 	cfg.DNS.Listen = "127.0.0.1:0"
 	cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 	d.planOn = false
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	t.Cleanup(d.shutdown)
 
 	// Address discovery changes the plan, but old entry jumps remain healthy.
 	d.neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{"00:11:22:33:44:55": {IP: netip.MustParseAddr("192.0.2.10")}}}
 	runner.applyErr = errors.New("synthetic update contention")
 	d.watch(ctx)
-	if runner.applyCalls != 2 || runner.missing {
-		t.Fatalf("failed update must leave old entry jumps present: %+v", runner)
-	}
+	require.Equal(t, 2, runner.applyCalls, "failed update must leave old entry jumps present")
+	require.False(t, runner.missing, "failed update must leave old entry jumps present")
 	runner.applyErr = nil
 	d.watch(ctx)
 	entries := d.Journal(journal.Audit).Find(journal.Query{Filters: map[string]string{"target": "firewall"}}, nil).Entries
-	if runner.applyCalls != 3 || len(entries) != 1 || entries[0].Firewall == nil || entries[0].Firewall.Outcome != "restored" {
-		t.Fatalf("unchanged neighbors prevented retry: applies=%d events=%+v", runner.applyCalls, entries)
-	}
+	require.Equal(t, 3, runner.applyCalls, "unchanged neighbors prevented retry")
+	require.Len(t, entries, 1, "unchanged neighbors prevented retry: events=%+v", entries)
+	require.NotNil(t, entries[0].Firewall, "unchanged neighbors prevented retry: events=%+v", entries)
+	require.Equal(t, "restored", entries[0].Firewall.Outcome, "unchanged neighbors prevented retry: events=%+v", entries)
 }
 
 func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
@@ -1114,42 +1011,27 @@ func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 	d.cfg.LAN.Interface = "lan0"
 	d.cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 	d.cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}}
-	if _, err := d.compileLocked(nil); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.compileLocked(nil)
+	require.NoError(t, err)
 	path := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
 	// A directory at the destination prevents the atomic publication.
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Mkdir(path, 0700))
 	const ip = "192.0.2.10"
 	arp := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 02:00:00:00:00:01 * lan0\n"
-	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0600))
 	runner.missing = false
 	d.watch(ctx)
-	if runner.applyCalls != 0 {
-		t.Fatal("installed firewall before writing client rule-set")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+	require.Equal(t, 0, runner.applyCalls, "installed firewall before writing client rule-set")
+	require.NoError(t, os.Remove(path))
 	d.watch(ctx)
 	data, err := os.ReadFile(path)
-	if err != nil || !bytes.Contains(data, []byte(ip+"/32")) {
-		t.Fatalf("client rule-set did not converge after write failure: %s (%v)", data, err)
-	}
-	if runner.applyCalls != 1 || !strings.Contains(runner.restoreInput, ip) {
-		t.Fatalf("firewall did not install the new client address: %+v", runner)
-	}
+	require.NoError(t, err, "client rule-set did not converge after write failure")
+	require.Contains(t, string(data), ip+"/32", "client rule-set did not converge after write failure")
+	require.Equal(t, 1, runner.applyCalls, "firewall did not install the new client address")
+	require.Contains(t, runner.restoreInput, ip, "firewall did not install the new client address")
 	d.watch(ctx)
-	if runner.applyCalls != 1 {
-		t.Fatal("reapplied firewall for unchanged neighbors")
-	}
+	require.Equal(t, 1, runner.applyCalls, "reapplied firewall for unchanged neighbors")
 }
 
 func TestWatchdogDirectSourceConflictConverges(t *testing.T) {
@@ -1175,52 +1057,42 @@ func TestWatchdogDirectSourceConflictConverges(t *testing.T) {
 	setARP := func(ip string) {
 		t.Helper()
 		raw := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 " + mac + " * lan0\n"
-		if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(raw), 0600))
 	}
 	route := func(ip string) string { return watchdogTCPRoute(t, d, ip) }
 	setARP(learned)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	revision := d.Config().Revision
 	bound := route(learned)
-	if !d.apply.activeRouteMetadata.Load().directLeaves[bound] || route(pin) != "direct" {
-		t.Fatalf("precondition: learned client must use bound Direct and pinned client must use system, learned route: %q", bound)
-	}
+	require.True(t, d.apply.activeRouteMetadata.Load().directLeaves[bound], "precondition: learned client must use bound Direct, learned route: %q", bound)
+	require.Equal(t, "direct", route(pin), "precondition: pinned client must use system")
 	refresh := func(ip string) {
 		t.Helper()
 		old := d.eng.Generation()
 		setARP(ip)
 		d.watch(t.Context())
-		if d.eng.Generation() == old || d.neighbors.Unique[mac].IP.String() != ip || d.dependenciesPending ||
-			!d.planOn || runner.missing || !strings.Contains(runner.restoreInput, "-s "+pin+"/32 -p tcp -j REDIRECT") ||
-			d.Config().Revision != revision {
-			t.Fatalf("watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
-		}
+		require.True(t, d.eng.Generation() != old, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.Equal(t, ip, d.neighbors.Unique[mac].IP.String(), "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.False(t, d.dependenciesPending, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.True(t, d.planOn, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.False(t, runner.missing, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.Contains(t, runner.restoreInput, "-s "+pin+"/32 -p tcp -j REDIRECT", "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.Equal(t, revision, d.Config().Revision, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
 	}
 	refresh(pin)
-	if got := route(pin); got != "reject" {
-		t.Errorf("conflicting IPv4 selected %q on the running core, want reject", got)
-	}
+	assert.Equal(t, "reject", route(pin), "conflicting IPv4 on the running core")
 	refresh(learned)
-	if got := route(pin); got != "direct" || route(learned) != bound {
-		t.Fatalf("normal routing did not return after conflict cleared: pinned=%q, learned=%q", got, route(learned))
-	}
+	require.Equal(t, "direct", route(pin), "normal routing did not return after conflict cleared")
+	require.Equal(t, bound, route(learned), "normal routing did not return after conflict cleared")
 }
 
 // watchdogTCPRoute inspects the route the running core selects for a public destination.
 func watchdogTCPRoute(t *testing.T, d *Daemon, ip string) string {
 	t.Helper()
 	_, ctx, ok := d.eng.Outbound("direct")
-	if !ok {
-		t.Fatal("no running core")
-	}
+	require.True(t, ok, "no running core")
 	router := service.FromContext[adapter.Router](ctx)
-	if router == nil {
-		t.Fatal("no router on the running core")
-	}
+	require.NotNil(t, router, "no router on the running core")
 	md := adapter.InboundContext{
 		Inbound:     "tcp-in",
 		Source:      M.Socksaddr{Addr: netip.MustParseAddr(ip)},
@@ -1259,62 +1131,47 @@ func TestWatchdogBoundMembershipReplacesCoreAndRejectsFailedUpdate(t *testing.T)
 	setARP := func(ip string) {
 		t.Helper()
 		raw := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 " + mac + " * lan0\n"
-		if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(raw), 0600))
 	}
 	setARP("198.51.100.33")
 	d.planOn = false
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	watched := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
 	before, err := os.ReadFile(watched)
-	if err != nil || !bytes.Contains(before, []byte("198.51.100.33/32")) {
-		t.Fatalf("ordinary watched class = %s (%v)", before, err)
-	}
+	require.NoError(t, err, "ordinary watched class")
+	require.Contains(t, string(before), "198.51.100.33/32", "ordinary watched class")
 	old := d.eng.Generation()
 	setARP("198.51.100.34")
 	d.neighborUpdatePending = true // make Apply rescan before constructing the inline candidate
 	draft := *cfg
 	draft.Clients = slices.Clone(cfg.Clients)
 	draft.Clients[0].DirectSourceIPv4 = source
-	if err := d.Apply(t.Context(), &draft); err != nil {
-		t.Fatal(err)
-	}
-	if after, err := os.ReadFile(watched); err != nil || !bytes.Equal(before, after) {
-		t.Fatalf("enabling binding rewrote the previous generation's watched class: %s (%v)", after, err)
-	}
-	if d.eng.Generation() == old {
-		t.Fatal("enabling source binding did not replace the ordinary core")
-	}
+	require.NoError(t, d.Apply(t.Context(), &draft))
+	after, err := os.ReadFile(watched)
+	require.NoError(t, err, "enabling binding rewrote the previous generation's watched class")
+	require.Equal(t, before, after, "enabling binding rewrote the previous generation's watched class")
+	require.True(t, d.eng.Generation() != old, "enabling source binding did not replace the ordinary core")
 
 	old = d.eng.Generation()
 	setARP("198.51.100.35")
 	runner.onRestore = func(context.Context) {
-		if d.eng.Generation() == old {
-			t.Error("watchdog started installing the new firewall plan on the old bound core")
-		}
+		assert.True(t, d.eng.Generation() != old, "watchdog started installing the new firewall plan on the old bound core")
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	if d.eng.Generation() == old || !strings.Contains(runner.restoreInput, "198.51.100.35/32") {
-		t.Fatal("ARP membership did not swap the bound core before accepting the new source plan")
-	}
+	require.True(t, d.eng.Generation() != old, "ARP membership did not swap the bound core before accepting the new source plan")
+	require.Contains(t, runner.restoreInput, "198.51.100.35/32", "ARP membership did not swap the bound core before accepting the new source plan")
 	old = d.eng.Generation()
 	reason = ""
 	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "limited"}}, hosts: map[string]string{mac: "limited"}}
 	d.watch(t.Context())
-	if d.eng.Generation() == old || d.ndms.accepted.members[mac] != "limited" {
-		t.Fatal("NDMS membership did not swap the bound core before accepting the new overlay")
-	}
+	require.True(t, d.eng.Generation() != old, "NDMS membership did not swap the bound core before accepting the new overlay")
+	require.Equal(t, "limited", d.ndms.accepted.members[mac], "NDMS membership did not swap the bound core before accepting the new overlay")
 
 	// Force the candidate to fail opening its listener after the old
 	// generation has closed. The new ARP address must not be installed.
 	conflict, err := net.Listen("tcp4", "0.0.0.0:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer conflict.Close()
 	port := d.cfg.Intercept.TCPPort
 	d.cfg.Intercept.TCPPort = uint16(conflict.Addr().(*net.TCPAddr).Port)
@@ -1322,28 +1179,26 @@ func TestWatchdogBoundMembershipReplacesCoreAndRejectsFailedUpdate(t *testing.T)
 	previous := runner.applyCalls
 	for range 2 { // normal update and topology retry
 		d.watch(t.Context())
-		if _, _, running := d.eng.Outbound("direct"); running {
-			t.Fatal("listener conflict unexpectedly left a running core")
-		}
-		if d.neighbors.Unique[mac].IP.String() != "198.51.100.35" || runner.applyCalls != previous ||
-			d.plan.TCPPort != port || !d.dependenciesPending || !d.planOn || runner.missing ||
-			!d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
-			t.Fatalf("failed bound update advanced plan or stopped interception: neighbor=%v, plan port=%d, applies=%d, pending=%v, on=%v, missing=%v",
-				d.neighbors.Unique[mac], d.plan.TCPPort, runner.applyCalls, d.dependenciesPending, d.planOn, runner.missing)
-		}
+		_, _, running := d.eng.Outbound("direct")
+		require.False(t, running, "listener conflict unexpectedly left a running core")
+		require.Equal(t, "198.51.100.35", d.neighbors.Unique[mac].IP.String(), "failed bound update advanced plan or stopped interception")
+		require.Equal(t, previous, runner.applyCalls, "failed bound update advanced plan or stopped interception")
+		require.Equal(t, port, d.plan.TCPPort, "failed bound update advanced plan or stopped interception")
+		require.True(t, d.dependenciesPending, "failed bound update advanced plan or stopped interception")
+		require.True(t, d.planOn, "failed bound update advanced plan or stopped interception")
+		require.False(t, runner.missing, "failed bound update advanced plan or stopped interception")
+		require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")), "failed bound update advanced plan or stopped interception")
 	}
 	d.cfg.Intercept.TCPPort = port
 	runner.onRestore = func(context.Context) {
-		if !d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
-			t.Error("membership quarantine ended before the recovered plan was installed")
-		}
+		assert.True(t, d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")), "membership quarantine ended before the recovered plan was installed")
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	if d.dependenciesPending || d.neighbors.Unique[mac].IP.String() != "198.51.100.36" ||
-		!strings.Contains(runner.restoreInput, "198.51.100.36/32") || d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
-		t.Fatal("bound update did not recover and install the new source after the port conflict cleared")
-	}
+	require.False(t, d.dependenciesPending, "bound update did not recover and install the new source after the port conflict cleared")
+	require.Equal(t, "198.51.100.36", d.neighbors.Unique[mac].IP.String(), "bound update did not recover and install the new source after the port conflict cleared")
+	require.Contains(t, runner.restoreInput, "198.51.100.36/32", "bound update did not recover and install the new source after the port conflict cleared")
+	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")), "bound update did not recover and install the new source after the port conflict cleared")
 }
 
 func TestWatchdogQuarantinesRetiredNDMSBindingUntilLatestOverlayRecovers(t *testing.T) {
@@ -1379,68 +1234,64 @@ func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
 	reason := ""
 	d.readNDMS = func(context.Context) (ndmsSnapshot, string) { return snapshot, reason }
 	d.ndms.observe(snapshot, reason)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	old := d.eng.Generation()
 	applies := runner.applyCalls
-	if !d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, ownerIP)] {
-		t.Fatal("precondition: accepted NDMS policy must bind the owner")
-	}
+	require.True(t, d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, ownerIP)], "precondition: accepted NDMS policy must bind the owner")
 	if pending {
 		raw := d.cfg.Connections[0].Outbound
 		raw["type"] = "invalid-test-outbound"
 		arp := "IP address HW type Flags HW address Mask Device\n198.51.100.41 0x1 0x2 02:00:00:00:00:03 * lan0\n"
-		if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0600))
 		d.watch(t.Context())
-		if !d.dependenciesPending || d.eng.Generation() != old || d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) ||
-			runner.applyCalls != applies || runner.missing {
-			t.Fatal("precondition: unrelated address update must leave only dependency retry pending")
-		}
+		require.True(t, d.dependenciesPending, "precondition: unrelated address update must leave only dependency retry pending")
+		require.True(t, d.eng.Generation() == old, "precondition: unrelated address update must leave only dependency retry pending")
+		require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "precondition: unrelated address update must leave only dependency retry pending")
+		require.Equal(t, applies, runner.applyCalls, "precondition: unrelated address update must leave only dependency retry pending")
+		require.False(t, runner.missing, "precondition: unrelated address update must leave only dependency retry pending")
 	}
 	// The invalid binding is dormant in the accepted overlay. Only the
 	// latest overlay activates it, thus only that core fails construction.
 	d.cfg.Clients[1].DirectSourceIPv4 = "invalid-test-address"
 	snapshot.hosts = map[string]string{other: "limited"}
 	d.watch(t.Context())
-	if !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) || d.ndms.accepted.members[owner] != "limited" {
-		t.Fatal("failed replacement did not fence the polled withdrawal without accepting it")
-	}
+	require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "failed replacement did not fence the polled withdrawal without accepting it")
+	require.Equal(t, "limited", d.ndms.accepted.members[owner], "failed replacement did not fence the polled withdrawal without accepting it")
 	reason = ndmsRead // subsequent polls are unavailable, not a return to the accepted policy
 	d.watch(t.Context())
 	reason = ""
 	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "different"}}, hosts: map[string]string{owner: "different"}}
 	d.watch(t.Context())
-	if d.eng.Generation() != old || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) ||
-		d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) || !d.dependenciesPending ||
-		d.ndms.accepted.members[owner] != "limited" || runner.applyCalls != applies || runner.missing {
-		t.Fatal("retry reopened the stale binding rather than retaining the active core and quarantine")
-	}
+	require.True(t, d.eng.Generation() == old, "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.True(t, d.dependenciesPending, "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.Equal(t, "limited", d.ndms.accepted.members[owner], "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.Equal(t, applies, runner.applyCalls, "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.False(t, runner.missing, "retry reopened the stale binding rather than retaining the active core and quarantine")
 	d.cfg.Clients[1].DirectSourceIPv4 = source
 	d.cfg.Connections[0].Outbound["type"] = "socks"
 	runner.onRestore = func(context.Context) {
-		if d.ndms.accepted.members[owner] != "limited" || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) {
-			t.Error("NDMS withdrawal promoted or quarantine removed before firewall installation")
-		}
+		assert.Equal(t, "limited", d.ndms.accepted.members[owner], "NDMS withdrawal promoted or quarantine removed before firewall installation")
+		assert.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "NDMS withdrawal promoted or quarantine removed before firewall installation")
 	}
 	if pending {
 		runner.applyErr = errors.New("synthetic NDMS firewall restore failure")
 		d.watch(t.Context())
 		applies++
-		if d.ndms.accepted.members[owner] != "limited" || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) {
-			t.Fatal("failed firewall installation accepted the overlay or reopened the retired address")
-		}
+		require.Equal(t, "limited", d.ndms.accepted.members[owner], "failed firewall installation accepted the overlay or reopened the retired address")
+		require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "failed firewall installation accepted the overlay or reopened the retired address")
 		runner.applyErr = nil
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	if d.eng.Generation() == old || d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) || d.dependenciesPending ||
-		d.ndms.accepted.members[other] != "limited" || d.ndms.accepted.members[owner] != "" ||
-		runner.applyCalls != applies+1 || runner.missing {
-		t.Fatal("recovery did not install the most recent complete NDMS overlay")
-	}
+	require.True(t, d.eng.Generation() != old, "recovery did not install the most recent complete NDMS overlay")
+	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "recovery did not install the most recent complete NDMS overlay")
+	require.False(t, d.dependenciesPending, "recovery did not install the most recent complete NDMS overlay")
+	require.Equal(t, "limited", d.ndms.accepted.members[other], "recovery did not install the most recent complete NDMS overlay")
+	require.Empty(t, d.ndms.accepted.members[owner], "recovery did not install the most recent complete NDMS overlay")
+	require.Equal(t, applies+1, runner.applyCalls, "recovery did not install the most recent complete NDMS overlay")
+	require.False(t, runner.missing, "recovery did not install the most recent complete NDMS overlay")
 }
 
 func TestWatchdogQuarantinesStaleBindingWhenFirewallBudgetRejectsCandidate(t *testing.T) {
@@ -1474,9 +1325,7 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 		cfg.Clients[1].DirectSourceIPv4, cfg.Clients[2].DirectSourceIPv4 = "system", "system"
 	}
 	budgetARP, err := os.ReadFile(oversizedIngressARP(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	setARP := func(ip string, oversized bool) {
 		t.Helper()
 		base := "IP address HW type Flags HW address Mask Device\n"
@@ -1487,29 +1336,27 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 		if ip != oldIP {
 			base += oldIP + " 0x1 0x2 " + replacement + " * br0\n"
 		}
-		if err := os.WriteFile(d.opt.ARPPath, []byte(base), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(base), 0600))
 	}
 	setARP(oldIP, false)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if systemOverride && (watchdogTCPRoute(t, d, oldIP) != "direct" ||
-		!d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, newIP)]) {
-		t.Fatal("precondition: source override must suppress the bound subnet at the old address only")
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	if systemOverride {
+		require.Equal(t, "direct", watchdogTCPRoute(t, d, oldIP), "precondition: source override must suppress the bound subnet at the old address only")
+		require.True(t, d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, newIP)], "precondition: source override must suppress the bound subnet at the old address only")
 	}
 	original, applies := d.eng.Generation(), runner.applyCalls
 	accepted := d.plan.Render()
 	assertRejected := func(wantFence bool) {
 		t.Helper()
 		d.watch(t.Context())
-		if d.eng.Generation() != original || !d.neighborUpdatePending || !d.planOn || runner.missing ||
-			runner.applyCalls != applies || d.plan.Render() != accepted ||
-			d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)) != wantFence ||
-			d.eng.SourceQuarantined(netip.MustParseAddr(stableIP)) {
-			t.Fatalf("budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
-		}
+		require.True(t, d.eng.Generation() == original, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.True(t, d.neighborUpdatePending, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.True(t, d.planOn, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.False(t, runner.missing, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.Equal(t, applies, runner.applyCalls, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.Equal(t, accepted, d.plan.Render(), "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.Equal(t, wantFence, d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)), "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(stableIP)), "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
 	}
 	setARP(oldIP, true)
 	assertRejected(false)
@@ -1523,10 +1370,12 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 	if systemOverride {
 		correctRoute = d.apply.activeRouteMetadata.Load().directLeaves[route]
 	}
-	if d.eng.Generation() == original || d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)) ||
-		!correctRoute || d.dependenciesPending || runner.missing || runner.applyCalls != applies+1 {
-		t.Fatal("repair did not install the new ownership and clear its quarantine")
-	}
+	require.True(t, d.eng.Generation() != original, "repair did not install the new ownership and clear its quarantine")
+	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)), "repair did not install the new ownership and clear its quarantine")
+	require.True(t, correctRoute, "repair did not install the new ownership and clear its quarantine")
+	require.False(t, d.dependenciesPending, "repair did not install the new ownership and clear its quarantine")
+	require.False(t, runner.missing, "repair did not install the new ownership and clear its quarantine")
+	require.Equal(t, applies+1, runner.applyCalls, "repair did not install the new ownership and clear its quarantine")
 }
 
 func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
@@ -1578,25 +1427,18 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 				raw := "IP address HW type Flags HW address Mask Device\n" +
 					ownerIP + " 0x1 0x2 " + owner + " * lan0\n" +
 					otherIP + " 0x1 0x2 " + other + " * lan0\n"
-				if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(raw), 0600))
 			}
 			setARP(acceptedIP, otherIP)
-			if err := d.Apply(t.Context(), cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(t.Context(), cfg))
 			oldRoute := watchdogTCPRoute(t, d, acceptedIP)
 			bound := oldRoute
 			if tc.systemOverride {
 				bound = watchdogTCPRoute(t, d, reassigned)
-				if oldRoute != "direct" {
-					t.Fatal("precondition: explicit system override must suppress the subnet binding")
-				}
+				require.Equal(t, "direct", oldRoute, "precondition: explicit system override must suppress the subnet binding")
 			}
-			if !d.apply.activeRouteMetadata.Load().directLeaves[bound] || watchdogTCPRoute(t, d, otherIP) != "direct" {
-				t.Fatalf("precondition: bound and ordinary clients did not have distinct routes, bound=%q", bound)
-			}
+			require.True(t, d.apply.activeRouteMetadata.Load().directLeaves[bound], "precondition: bound and ordinary clients did not have distinct routes, bound=%q", bound)
+			require.Equal(t, "direct", watchdogTCPRoute(t, d, otherIP), "precondition: bound and ordinary clients did not have distinct routes, bound=%q", bound)
 			old := d.eng.Generation()
 			applies := runner.applyCalls
 			// Inject a construction error after compilation, before sing-box
@@ -1607,54 +1449,53 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 				t.Helper()
 				logs.Reset()
 				d.watch(t.Context())
-				if !strings.Contains(logs.String(), "sing-box configuration:") ||
-					!strings.Contains(logs.String(), "invalid-test-outbound") {
-					t.Fatalf("candidate did not fail before the core swap: %s", logs.String())
-				}
-				if !d.dependenciesPending || d.neighbors.Unique[owner].IP.String() != acceptedIP ||
-					!d.planOn || runner.missing || runner.applyCalls != applies {
-					t.Fatalf("failed update did not keep accepted interception pending retry: applied=%d pending=%v on=%v missing=%v",
-						runner.applyCalls, d.dependenciesPending, d.planOn, runner.missing)
-				}
+				require.Contains(t, logs.String(), "sing-box configuration:", "candidate did not fail before the core swap")
+				require.Contains(t, logs.String(), "invalid-test-outbound", "candidate did not fail before the core swap")
+				require.True(t, d.dependenciesPending, "failed update did not keep accepted interception pending retry")
+				require.Equal(t, acceptedIP, d.neighbors.Unique[owner].IP.String(), "failed update did not keep accepted interception pending retry")
+				require.True(t, d.planOn, "failed update did not keep accepted interception pending retry")
+				require.False(t, runner.missing, "failed update did not keep accepted interception pending retry")
+				require.Equal(t, applies, runner.applyCalls, "failed update did not keep accepted interception pending retry")
 			}
 			if tc.pending {
 				setARP(acceptedIP, nextOtherIP)
 				assertFailedUpdate()
-				if d.eng.Generation() != old || watchdogTCPRoute(t, d, acceptedIP) != oldRoute ||
-					d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) || d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) {
-					t.Fatal("an unrelated failed address update disrupted the bound client")
-				}
+				require.True(t, d.eng.Generation() == old, "an unrelated failed address update disrupted the bound client")
+				require.Equal(t, oldRoute, watchdogTCPRoute(t, d, acceptedIP), "an unrelated failed address update disrupted the bound client")
+				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "an unrelated failed address update disrupted the bound client")
+				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "an unrelated failed address update disrupted the bound client")
 			}
 			setARP(reassigned, acceptedIP)
 			for range 2 {
 				assertFailedUpdate()
-				if d.eng.Generation() != old || !d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) ||
-					d.eng.SourceQuarantined(netip.MustParseAddr(reassigned)) || d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) {
-					t.Fatal("failed replacement did not quarantine only the reassigned address on the running core")
-				}
+				require.True(t, d.eng.Generation() == old, "failed replacement did not quarantine only the reassigned address on the running core")
+				require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "failed replacement did not quarantine only the reassigned address on the running core")
+				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(reassigned)), "failed replacement did not quarantine only the reassigned address on the running core")
+				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "failed replacement did not quarantine only the reassigned address on the running core")
 			}
 			runner.missing = true
 			d.checkFirewallEvent(t.Context(), "netfilter_hook")
-			if runner.missing || runner.applyCalls != applies+1 ||
-				strings.Contains(runner.restoreInput, reassigned+"/32") || d.eng.Generation() != old ||
-				!d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) {
-				t.Fatal("firewall reload did not repair the accepted plan while retaining the source fence")
-			}
+			require.False(t, runner.missing, "firewall reload did not repair the accepted plan while retaining the source fence")
+			require.Equal(t, applies+1, runner.applyCalls, "firewall reload did not repair the accepted plan while retaining the source fence")
+			require.NotContains(t, runner.restoreInput, reassigned+"/32", "firewall reload did not repair the accepted plan while retaining the source fence")
+			require.True(t, d.eng.Generation() == old, "firewall reload did not repair the accepted plan while retaining the source fence")
+			require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "firewall reload did not repair the accepted plan while retaining the source fence")
 			applies++
 			raw["type"] = "socks"
 			d.watch(t.Context())
-			if d.dependenciesPending || d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) ||
-				!d.planOn || runner.missing || runner.applyCalls != applies+1 ||
-				d.neighbors.Unique[owner].IP.String() != reassigned || d.neighbors.Unique[other].IP.String() != acceptedIP {
-				t.Fatal("retry did not recover and install the new ownership")
-			}
+			require.False(t, d.dependenciesPending, "retry did not recover and install the new ownership")
+			require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "retry did not recover and install the new ownership")
+			require.True(t, d.planOn, "retry did not recover and install the new ownership")
+			require.False(t, runner.missing, "retry did not recover and install the new ownership")
+			require.Equal(t, applies+1, runner.applyCalls, "retry did not recover and install the new ownership")
+			require.Equal(t, reassigned, d.neighbors.Unique[owner].IP.String(), "retry did not recover and install the new ownership")
+			require.Equal(t, acceptedIP, d.neighbors.Unique[other].IP.String(), "retry did not recover and install the new ownership")
 			wantAtOld, wantAtNew := "direct", bound
 			if tc.systemOverride {
 				wantAtOld, wantAtNew = bound, "direct"
 			}
-			if gotOld, gotNew := watchdogTCPRoute(t, d, acceptedIP), watchdogTCPRoute(t, d, reassigned); gotOld != wantAtOld || gotNew != wantAtNew {
-				t.Fatalf("source routes after recovery = %q, %q; want %q, %q", gotOld, gotNew, wantAtOld, wantAtNew)
-			}
+			require.Equal(t, wantAtOld, watchdogTCPRoute(t, d, acceptedIP), "source routes after recovery")
+			require.Equal(t, wantAtNew, watchdogTCPRoute(t, d, reassigned), "source routes after recovery")
 		})
 	}
 }

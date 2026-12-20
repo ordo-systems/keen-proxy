@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfirmedLANValidation(t *testing.T) {
@@ -29,11 +31,10 @@ func TestConfirmedLANValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte("lan: {" + tc.lan + ", confirmed_lans: {" + tc.entry + "}}"))
 			if tc.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), "lan.confirmed_lans[") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("want confirmation error mentioning %q, got %v", tc.want, err)
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "lan.confirmed_lans[", "want confirmation error mentioning %q", tc.want)
+				require.ErrorContains(t, err, tc.want, "want confirmation error mentioning %q", tc.want)
 			}
 		})
 	}

@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -11,28 +14,25 @@ const profile = "[Interface]\nPrivateKey = " + key + "\nAddress = 10.0.0.2/32, 2
 
 func TestParsePreservesProfileValues(t *testing.T) {
 	ep, err := Parse(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep["type"] != "wireguard" || ep["tag"] != nil || ep["dns"] != nil {
-		t.Fatalf("endpoint boundary: %#v", ep)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "wireguard", ep["type"])
+	assert.Nil(t, ep["tag"])
+	assert.Nil(t, ep["dns"])
 	for name, want := range map[string]any{"jc": uint64(0), "mtu": uint64(1280), "h1": "100-110", "h2": uint64(200), "content_padding_addition": "0-10", "random_trailers": true, "disable_cookies": false, "header_protection_key": key, "i1": "<b 0xAbCd><r 12><d><ds><dz 2><t><rc 2><rd 3>"} {
-		if ep[name] != want {
-			t.Errorf("%s = %#v, want %#v", name, ep[name], want)
-		}
+		assert.Equal(t, want, ep[name], "field %s", name)
 	}
-	peer := ep["peers"].([]map[string]any)[0]
-	if peer["address"] != "2001:db8::1" || peer["port"] != uint64(51820) || peer["pre_shared_key"] != key || peer["persistent_keepalive_interval"] != "25-35" {
-		t.Fatalf("peer lost values: %#v", peer)
-	}
+	peers, ok := ep["peers"].([]map[string]any)
+	require.True(t, ok)
+	require.NotEmpty(t, peers)
+	peer := peers[0]
+	assert.Equal(t, "2001:db8::1", peer["address"])
+	assert.Equal(t, uint64(51820), peer["port"])
+	assert.Equal(t, key, peer["pre_shared_key"])
+	assert.Equal(t, "25-35", peer["persistent_keepalive_interval"])
 	raw, err := json.Marshal(ep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "DNS") || strings.Contains(string(raw), "resolver.example") {
-		t.Fatalf("DNS imported: %s", raw)
-	}
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "DNS", "DNS imported")
+	assert.NotContains(t, string(raw), "resolver.example", "DNS imported")
 }
 
 func TestParseBooleanAliases(t *testing.T) {
@@ -43,13 +43,9 @@ func TestParseBooleanAliases(t *testing.T) {
 				input := strings.NewReplacer("RandomTrailers = true", "RandomTrailers = "+trailers,
 					"DisableCookies = false", "DisableCookies = "+cookies).Replace(profile)
 				ep, err := Parse(input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if ep["random_trailers"] != (i == 0) || ep["disable_cookies"] != (i == 1) {
-					t.Fatalf("RandomTrailers=%s parsed as %v; DisableCookies=%s parsed as %v",
-						trailers, ep["random_trailers"], cookies, ep["disable_cookies"])
-				}
+				require.NoError(t, err)
+				assert.Equal(t, i == 0, ep["random_trailers"], "RandomTrailers=%s", trailers)
+				assert.Equal(t, i == 1, ep["disable_cookies"], "DisableCookies=%s", cookies)
 			}
 		})
 	}
@@ -101,11 +97,9 @@ func TestParseRejectsInvalidProfiles(t *testing.T) {
 	}
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse(input); err == nil {
-				t.Fatal("invalid profile accepted")
-			} else if strings.Contains(err.Error(), "SECRET") {
-				t.Fatal("error exposed secret")
-			}
+			_, err := Parse(input)
+			require.Error(t, err, "invalid profile accepted")
+			assert.NotContains(t, err.Error(), "SECRET", "error exposed secret")
 		})
 	}
 }
@@ -114,27 +108,18 @@ func TestParseDefaultAllowedIPsAndZeroKeepalive(t *testing.T) {
 	input := strings.Replace(profile, "AllowedIPs = 0.0.0.0/0, ::/0\n", "", 1)
 	input = strings.Replace(input, "PersistentKeepalive = 25-35", "PersistentKeepalive = 0", 1)
 	ep, err := Parse(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	peer := ep["peers"].([]map[string]any)[0]
-	if got := peer["allowed_ips"].([]string); len(got) != 2 || got[0] != "0.0.0.0/0" || got[1] != "::/0" {
-		t.Fatalf("defaults: %#v", got)
-	}
-	if peer["persistent_keepalive_interval"] != uint64(0) {
-		t.Fatal("zero keepalive lost")
-	}
+	assert.Equal(t, []string{"0.0.0.0/0", "::/0"}, peer["allowed_ips"])
+	assert.Equal(t, uint64(0), peer["persistent_keepalive_interval"], "zero keepalive lost")
 }
 
 func TestParseUTF8BOMAndCRLF(t *testing.T) {
 	input := "\uFEFF# exported client profile\r\n" + strings.ReplaceAll(profile, "\n", "\r\n")
 	ep, err := Parse(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep["private_key"] != key || ep["h1"] != "100-110" {
-		t.Fatal("profile values changed while decoding UTF-8 BOM/CRLF")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, key, ep["private_key"], "profile values changed while decoding UTF-8 BOM/CRLF")
+	assert.Equal(t, "100-110", ep["h1"], "profile values changed while decoding UTF-8 BOM/CRLF")
 }
 
 func TestParseOfficialSpellingsAndOptionalFields(t *testing.T) {
@@ -142,17 +127,11 @@ func TestParseOfficialSpellingsAndOptionalFields(t *testing.T) {
 	input = strings.Replace(input, "[Peer]", "ListenPort = 0\nI2 = <r 4>\nI3 = <rc 5>\nI4 = <rd 6>\nI5 = <b 0xABcd>\n[Peer]", 1)
 	input = strings.Replace(input, "PersistentKeepalive = 25-35", "PersistentKeepalive = off", 1)
 	ep, err := Parse(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for field, want := range map[string]any{"listen_port": uint64(0), "i2": "<r 4>", "i3": "<rc 5>", "i4": "<rd 6>", "i5": "<b 0xABcd>"} {
-		if ep[field] != want {
-			t.Errorf("%s = %#v, want %#v", field, ep[field], want)
-		}
+		assert.Equal(t, want, ep[field], "field %s", field)
 	}
-	if ep["peers"].([]map[string]any)[0]["persistent_keepalive_interval"] != uint64(0) {
-		t.Fatal("off keepalive not preserved")
-	}
+	assert.Equal(t, uint64(0), ep["peers"].([]map[string]any)[0]["persistent_keepalive_interval"], "off keepalive not preserved")
 }
 
 func TestParseRejectsBoundaryAndMissingValues(t *testing.T) {
@@ -169,9 +148,8 @@ func TestParseRejectsBoundaryAndMissingValues(t *testing.T) {
 		strings.Replace(profile, "<r 12>", "<c>", 1),
 		strings.Replace(profile, "<r 12>", "<r 65507><r 1>", 1),
 	} {
-		if _, err := Parse(input); err == nil {
-			t.Fatal("boundary or missing-value error accepted")
-		}
+		_, err := Parse(input)
+		require.Error(t, err, "boundary or missing-value error accepted")
 	}
 }
 
@@ -179,23 +157,17 @@ func TestParseInclusiveRangeBoundaries(t *testing.T) {
 	input := strings.Replace(profile, "Jmin = 10", "Jmin = 20", 1)
 	input = strings.Replace(input, "H1 = 100-110", "H1 = 100-100", 1)
 	ep, err := Parse(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep["jmin"] != uint64(20) || ep["jmax"] != uint64(20) || ep["h1"] != "100-100" {
-		t.Fatal("inclusive range boundaries changed")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, uint64(20), ep["jmin"], "inclusive range boundaries changed")
+	assert.Equal(t, uint64(20), ep["jmax"], "inclusive range boundaries changed")
+	assert.Equal(t, "100-100", ep["h1"], "inclusive range boundaries changed")
 }
 
 func TestParseMaximumCPSPayload(t *testing.T) {
 	input := strings.Replace(profile, "<b 0xAbCd><r 12><d><ds><dz 2><t><rc 2><rd 3>", "<r 65507>", 1)
 	ep, err := Parse(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep["i1"] != "<r 65507>" {
-		t.Fatal("maximum UDP payload changed")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "<r 65507>", ep["i1"], "maximum UDP payload changed")
 }
 
 func TestParseRejectsAssignmentsOutsideSectionsAndMissingEquals(t *testing.T) {
@@ -203,9 +175,8 @@ func TestParseRejectsAssignmentsOutsideSectionsAndMissingEquals(t *testing.T) {
 		"PublicKey = " + key + "\n" + profile,
 		strings.Replace(profile, "S1 = 12", "I2\nS1 = 12", 1),
 	} {
-		if _, err := Parse(input); err == nil {
-			t.Fatal("accepted a field outside its section or without an equals sign")
-		}
+		_, err := Parse(input)
+		require.Error(t, err, "accepted a field outside its section or without an equals sign")
 	}
 }
 
@@ -214,9 +185,8 @@ func TestParseRejectsTouchingHeaderRangesInEitherOrder(t *testing.T) {
 	input = strings.Replace(input, "H2 = 200", "H2 = 100-200", 1)
 	input = strings.Replace(input, "H3 = 300", "H3 = 500", 1)
 	input = strings.Replace(input, "H4 = 400", "H4 = 600", 1)
-	if _, err := Parse(input); err == nil {
-		t.Fatal("touching H1/H2 ranges would make packet classification ambiguous")
-	}
+	_, err := Parse(input)
+	require.Error(t, err, "touching H1/H2 ranges would make packet classification ambiguous")
 }
 
 func TestParseJunkBurstBudget(t *testing.T) {
@@ -233,12 +203,9 @@ func TestParseJunkBurstBudget(t *testing.T) {
 	for name, tc := range accepted {
 		t.Run(name, func(t *testing.T) {
 			ep, err := Parse(strings.Replace(profile, base, tc.fields, 1))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ep["jc"] != tc.jc || ep["jmax"] != tc.jmax {
-				t.Fatalf("burst rewritten: jc=%#v jmax=%#v", ep["jc"], ep["jmax"])
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.jc, ep["jc"])
+			assert.Equal(t, tc.jmax, ep["jmax"])
 		})
 	}
 	for _, fields := range []string{
@@ -249,9 +216,7 @@ func TestParseJunkBurstBudget(t *testing.T) {
 	} {
 		t.Run(fields, func(t *testing.T) {
 			_, err := Parse(strings.Replace(profile, base, fields, 1))
-			if err == nil || !strings.Contains(err.Error(), "junk packet burst") {
-				t.Fatalf("over-budget burst accepted or misclassified: %v", err)
-			}
+			require.ErrorContains(t, err, "junk packet burst", "over-budget burst accepted or misclassified")
 		})
 	}
 }

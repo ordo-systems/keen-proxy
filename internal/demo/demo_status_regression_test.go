@@ -2,7 +2,6 @@ package demo
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,6 +9,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoStatusRegressionEmptyAndCategories(t *testing.T) {
@@ -24,9 +24,7 @@ func TestDemoStatusRegressionEmptyAndCategories(t *testing.T) {
 		ConnCountries: map[string]string{},
 		Health:        map[string]daemon.ConnHealth{},
 	}
-	if got := d.Status(ctx); !reflect.DeepEqual(got, want) {
-		t.Fatalf("empty status = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, d.Status(ctx), "empty status")
 	d.cfg.GeoIP.Databases = []model.GeoIPDatabase{
 		{ID: "runetfreedom-ru", Enabled: true},
 		{ID: "ip-location-db", Enabled: true}, // Enabled but not present.
@@ -34,13 +32,13 @@ func TestDemoStatusRegressionEmptyAndCategories(t *testing.T) {
 	}
 	d.geoFetched = map[string]bool{"runetfreedom-ru": true}
 	want.GeoIP.Categories = 1
-	if got := d.Status(ctx); !reflect.DeepEqual(got, want) {
-		t.Fatalf("categories-only status = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, d.Status(ctx), "categories-only status")
 	d.geoFetched["ip-location-db"] = true
-	if geo := d.Status(ctx).GeoIP; !geo.Loaded || geo.Active != 1 || geo.Error != "" || geo.Attributions != nil {
-		t.Fatalf("one available country database without a license credit = %+v", geo)
-	}
+	geo := d.Status(ctx).GeoIP
+	require.True(t, geo.Loaded, "one available country database without a license credit = %+v", geo)
+	require.Equal(t, 1, geo.Active, "one available country database without a license credit = %+v", geo)
+	require.Empty(t, geo.Error, "one available country database without a license credit = %+v", geo)
+	require.Nil(t, geo.Attributions, "one available country database without a license credit = %+v", geo)
 }
 
 func TestDemoStatusRegressionSnapshot(t *testing.T) {
@@ -120,9 +118,7 @@ func TestDemoStatusRegressionSnapshot(t *testing.T) {
 					},
 				},
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("demo status = %+v, want %+v", got, want)
-			}
+			require.Equal(t, want, got, "demo status")
 		}
 
 		now := time.Now()
@@ -206,25 +202,20 @@ func TestDemoStatusRegressionLock(t *testing.T) {
 	}
 	assertUnlocked := func() {
 		t.Helper()
-		if !d.mu.TryLock() {
-			t.Fatal("status did not release its lock")
-		}
+		require.True(t, d.mu.TryLock(), "status did not release its lock")
 		d.mu.Unlock()
 	}
 
 	for _, want := range []publication{current, old} {
 		<-handoff
-		if got := snapshot(); got != want {
-			t.Fatalf("published status = %+v, want %+v", got, want)
-		}
+		require.Equal(t, want, snapshot(), "published status")
 		// The writer is paused, so detect a leaked lock before resuming it.
 		assertUnlocked()
 		handoff <- struct{}{}
 	}
 	for range 200 {
-		if got := snapshot(); got != old && got != current {
-			t.Fatalf("status mixed distinct publications: %+v", got)
-		}
+		got := snapshot()
+		require.True(t, got == old || got == current, "status mixed distinct publications: %+v", got)
 	}
 	<-done
 	assertUnlocked()

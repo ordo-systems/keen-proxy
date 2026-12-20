@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -15,8 +17,16 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 	addrUnavailable := errors.New("synthetic address read failure")
 	check := func(t *testing.T, got IngressSelection, interfaces []string, skipped []IngressSkip) {
 		t.Helper()
-		if got.Interfaces == nil || !slices.Equal(got.Interfaces, interfaces) || !slices.Equal(got.Skipped, skipped) {
-			t.Fatalf("ingress = %+v, want interfaces %v and skips %v", got, interfaces, skipped)
+		require.NotNil(t, got.Interfaces, "ingress = %+v", got)
+		if len(interfaces) == 0 {
+			require.Empty(t, got.Interfaces, "ingress = %+v", got)
+		} else {
+			require.Equal(t, interfaces, got.Interfaces, "ingress = %+v", got)
+		}
+		if len(skipped) == 0 {
+			require.Empty(t, got.Skipped, "ingress = %+v", got)
+		} else {
+			require.Equal(t, skipped, got.Skipped, "ingress = %+v", got)
 		}
 	}
 
@@ -39,9 +49,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 			{Interface: "missing", Reason: "interface is missing"},
 		})
 		got.Interfaces[1] = "changed"
-		if !slices.Equal(lan.AdditionalInterfaces, []string{"provider", "br-read", "missing", "br-work"}) {
-			t.Fatalf("selection aliases LAN configuration: %v", lan.AdditionalInterfaces)
-		}
+		assert.Equal(t, []string{"provider", "br-read", "missing", "br-work"}, []string(lan.AdditionalInterfaces), "selection aliases LAN configuration")
 	})
 
 	t.Run("first rejection wins even with legacy loopback enabled", func(t *testing.T) {

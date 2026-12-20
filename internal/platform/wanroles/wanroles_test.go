@@ -3,7 +3,6 @@ package wanroles
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInventoryRoles(t *testing.T) {
@@ -70,9 +72,7 @@ Interface, name = Tunnel:
 	got := fixtureView(links, interfaces, policy, fixtureAddresses(2, "198.51.100.4"))
 	checkProtected(t, got, "eth2", "wwan0", "br3", "wlan2", "edge", "br2", "ppp0")
 	wantLabels := map[string]string{"eth2": "Broadband", "br3": "Policy segment", "br1": "WAN-looking name"}
-	if !maps.Equal(got.Labels, wantLabels) {
-		t.Errorf("labels = %v, want %v", got.Labels, wantLabels)
-	}
+	assert.Equal(t, wantLabels, got.Labels)
 }
 
 // #264: Linux has a marked, on-link default through br0 in table 4096.
@@ -81,13 +81,9 @@ Interface, name = Tunnel:
 // decide whether any link is eligible; Linux route guards test that separately.
 func TestIssue264FirmwarePolicyOmissionDoesNotGrantIngress(t *testing.T) {
 	raw, err := os.ReadFile("testdata/264-interfaces.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	policy, err := os.ReadFile("testdata/264-policy.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	links := testLinks("br0", "br2", "eth3")
 	addrs := map[int][]netip.Addr{
 		1: {netip.MustParseAddr("192.0.2.1")},
@@ -97,9 +93,7 @@ func TestIssue264FirmwarePolicyOmissionDoesNotGrantIngress(t *testing.T) {
 	got := fixtureView(links, string(raw), string(policy), addrs)
 	checkProtected(t, got, "eth3")
 	wantLabels := map[string]string{"br0": "Home segment", "br2": "Guest segment", "eth3": "Broadband"}
-	if !maps.Equal(got.Labels, wantLabels) {
-		t.Errorf("labels = %v, want %v", got.Labels, wantLabels)
-	}
+	assert.Equal(t, wantLabels, got.Labels)
 	// If firmware acquires positive evidence for that same table, its view
 	// additionally excludes br0, despite its unchanged label and role flags.
 	got = fixtureView(links, string(raw), string(policy)+`policy, name = Policy1:
@@ -110,9 +104,7 @@ func TestIssue264FirmwarePolicyOmissionDoesNotGrantIngress(t *testing.T) {
           interface: Home
 `, addrs)
 	checkProtected(t, got, "eth3", "br0")
-	if !maps.Equal(got.Labels, wantLabels) {
-		t.Errorf("labels changed after new egress evidence: %v", got.Labels)
-	}
+	assert.Equal(t, wantLabels, got.Labels, "labels changed after new egress evidence")
 }
 
 func TestPolicyMemberProtectsBridgeWithoutUsingLabels(t *testing.T) {
@@ -140,9 +132,7 @@ Interface, name = Local:
 `
 	got := fixtureView(testLinks("br3", "ppp0", "br1"), interfaces, policy, nil)
 	checkProtected(t, got, "br3", "ppp0")
-	if len(got.Labels) != 0 {
-		t.Errorf("conflicting descriptions leaked into labels: %v", got.Labels)
-	}
+	assert.Empty(t, got.Labels, "conflicting descriptions leaked into labels")
 }
 
 func TestAmbiguousIdentityIsExcludedWithoutLabels(t *testing.T) {
@@ -189,9 +179,7 @@ func TestAmbiguousIdentityIsExcludedWithoutLabels(t *testing.T) {
 			}
 			got := fixtureView(testLinks("br0", "br1", "lo"), raw, "", tt.addresses)
 			checkProtected(t, got, tt.want...)
-			if len(got.Labels) != 0 {
-				t.Errorf("ambiguous labels = %v", got.Labels)
-			}
+			assert.Empty(t, got.Labels, "ambiguous labels")
 		})
 	}
 }
@@ -227,20 +215,15 @@ func TestCLIBounds(t *testing.T) {
 				command = "unrecognized command"
 			}
 			raw := runCLI(ctx, command, func(ctx context.Context, exe string, args ...string) *exec.Cmd {
-				if mode == "invalid-command" {
-					t.Fatal("unrecognized command reached process boundary")
-				}
-				if exe != "/bin/ndmc" || !slices.Equal(args, []string{"-c", "show interface"}) {
-					t.Fatalf("unexpected CLI invocation: %q %q", exe, args)
-				}
+				require.NotEqual(t, "invalid-command", mode, "unrecognized command reached process boundary")
+				require.Equal(t, "/bin/ndmc", exe, "unexpected CLI invocation: %q %q", exe, args)
+				require.Equal(t, []string{"-c", "show interface"}, args, "unexpected CLI invocation: %q %q", exe, args)
 				return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCLIHelper$", "--", mode)
 			})
 			if mode == "success" {
-				if string(raw) != "fixture\n" {
-					t.Fatalf("CLI stdout = %q", raw)
-				}
-			} else if len(raw) != 0 {
-				t.Fatalf("CLI returned %d bytes for %s", len(raw), mode)
+				require.Equal(t, "fixture\n", string(raw), "CLI stdout")
+			} else {
+				require.Empty(t, raw, "CLI returned bytes for %s", mode)
 			}
 		})
 	}
@@ -296,12 +279,8 @@ func fixtureView(links []net.Interface, interfaces, policy string, addrs map[int
 
 func checkProtected(t *testing.T, got View, want ...string) {
 	t.Helper()
-	if len(got.Protected) != len(want) {
-		t.Errorf("protected = %v, want names %v", got.Protected, want)
-	}
+	assert.Len(t, got.Protected, len(want), "protected = %v, want names %v", got.Protected, want)
 	for _, name := range want {
-		if got.Protected[name] == "" {
-			t.Errorf("no protection reason for %q", name)
-		}
+		assert.NotEmpty(t, got.Protected[name], "no protection reason for %q", name)
 	}
 }

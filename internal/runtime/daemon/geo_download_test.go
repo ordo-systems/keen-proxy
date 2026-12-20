@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -25,14 +23,17 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
-	"github.com/sagernet/sing-box/adapter"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 func geoDownloadDaemon(t *testing.T) (*Daemon, *model.Config) {
@@ -48,18 +49,14 @@ func geoBody(t *testing.T, country string) []byte {
 	path := filepath.Join(t.TempDir(), "db.mmdb")
 	writeGeo(t, path, map[string]string{"10.0.0.0/8": country})
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return raw
 }
 
 func geoFixtureTLS(t *testing.T, h http.Handler) *httptest.Server {
 	t.Helper()
 	pk, sk, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	now := time.Now()
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
@@ -70,9 +67,7 @@ func geoFixtureTLS(t *testing.T, h http.Handler) *httptest.Server {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pk, sk)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := httptest.NewUnstartedServer(h)
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: sk}}}
 	srv.EnableHTTP2 = true
@@ -97,8 +92,7 @@ func geoConnectProxy(t *testing.T, target string) *httptest.Server {
 		}
 		defer remote.Close()
 		conn, rw, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
+		if !assert.NoError(t, err) {
 			return
 		}
 		defer conn.Close()
@@ -133,19 +127,17 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 	bodyStarted, bodyStopped := make(chan struct{}), make(chan struct{})
 	srv := geoFixtureTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.Split(r.Host, ":")[0]
-		if host != "127.0.0.1" && r.TLS.ServerName != host {
-			t.Errorf("unexpected TLS identity %q for Host %q", r.TLS.ServerName, host)
+		if host != "127.0.0.1" {
+			assert.Equal(t, host, r.TLS.ServerName, "unexpected TLS identity for Host %q", host)
 		}
 		switch host {
 		case "resolver.geo.test":
 			doh.Add(1)
-			if r.URL.Path != "/dns-query" || r.Header.Get("X-Real-IP") != "" {
-				t.Errorf("GeoIP sent an invalid DoH request: path %s, headers %v", r.URL.Path, r.Header)
-			}
+			assert.Equal(t, "/dns-query", r.URL.Path, "GeoIP sent an invalid DoH request: headers %v", r.Header)
+			assert.Empty(t, r.Header.Get("X-Real-IP"), "GeoIP sent an invalid DoH request: headers %v", r.Header)
 			raw, _ := io.ReadAll(r.Body)
 			q := new(dns.Msg)
-			if err := q.Unpack(raw); err != nil || len(q.Question) != 1 {
-				t.Errorf("invalid DoH query: %v", err)
+			if !assert.NoError(t, q.Unpack(raw), "invalid DoH query") || !assert.Len(t, q.Question, 1, "invalid DoH query") {
 				http.Error(w, "invalid query", http.StatusBadRequest)
 				return
 			}
@@ -169,18 +161,14 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 			w.Write(raw)
 		case "api.github.com":
 			metadata.Add(1)
-			if r.URL.Path != "/repos/sapics/ip-location-db/releases/tags/latest" {
-				t.Errorf("unexpected release metadata path: %s", r.URL.Path)
-			}
+			assert.Equal(t, "/repos/sapics/ip-location-db/releases/tags/latest", r.URL.Path, "unexpected release metadata path")
 			fmt.Fprintf(w, `{"tag_name":"v1","assets":[{"name":"user-country.mmdb","browser_download_url":"https://asset.geo.test/artifact","digest":"sha256:%x"}]}`, sha256.Sum256(mmdb))
 		case "asset.geo.test":
 			asset.Add(1)
 			http.Redirect(w, r, "https://mirror.geo.test/db.mmdb", http.StatusFound)
 		case "mirror.geo.test":
 			mirror.Add(1)
-			if r.Header.Get("Referer") != "" {
-				t.Error("GeoIP redirect sent a Referer header through the configured route")
-			}
+			assert.Empty(t, r.Header.Get("Referer"), "GeoIP redirect sent a Referer header through the configured route")
 			if slow.Load() {
 				w.WriteHeader(http.StatusOK)
 				w.(http.Flusher).Flush()
@@ -201,15 +189,16 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 	seen := make(chan string, 16)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, port, err := net.SplitHostPort(r.Host)
-		if err != nil || r.Method != http.MethodConnect || port != "443" {
-			t.Errorf("unexpected outbound request %s %s: %v", r.Method, r.Host, err)
+		if !assert.NoError(t, err, "unexpected outbound request %s %s", r.Method, r.Host) ||
+			!assert.Equal(t, http.MethodConnect, r.Method, "unexpected outbound request %s %s", r.Method, r.Host) ||
+			!assert.Equal(t, "443", port, "unexpected outbound request %s %s", r.Method, r.Host) {
 			http.Error(w, "unexpected target", http.StatusBadRequest)
 			return
 		}
 		switch host {
 		case dohIP, apiIP, assetIP, mirrorIP:
 		default:
-			t.Errorf("name was not resolved to a pinned or agreed IP: %s", host)
+			assert.Failf(t, "name was not resolved to a pinned or agreed IP", "%s", host)
 			http.Error(w, "unexpected target", http.StatusBadRequest)
 			return
 		}
@@ -221,8 +210,7 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 		}
 		defer remote.Close()
 		conn, rw, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
+		if !assert.NoError(t, err) {
 			return
 		}
 		defer conn.Close()
@@ -259,32 +247,25 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 		Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": proxy.Listener.Addr().(*net.TCPAddr).Port}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	checkGeoDownloadReadiness(t, ctx, d)
-	if !d.eng.Select(compile.FailoverTagPrefix+"download", model.TargetDirect) {
-		t.Fatal("could not select direct in the LAN fallback chain")
-	}
-	if err := d.UpdateGeo(ctx, "ip-location-db"); err != nil {
-		t.Fatal(err)
-	}
+	require.True(t, d.eng.Select(compile.FailoverTagPrefix+"download", model.TargetDirect), "could not select direct in the LAN fallback chain")
+	require.NoError(t, d.UpdateGeo(ctx, "ip-location-db"))
 	for _, want := range []string{dohIP, apiIP, assetIP, mirrorIP} {
 		select {
 		case got := <-seen:
-			if got != want {
-				t.Fatalf("outbound dial %s, want %s", got, want)
-			}
+			require.Equal(t, want, got, "outbound dial")
 		default:
-			t.Fatalf("selected proxy never received %s", want)
+			require.FailNowf(t, "selected proxy never received expected IP", "%s", want)
 		}
 	}
-	if doh.Load() != 3 || metadata.Load() != 1 || asset.Load() != 1 || mirror.Load() != 1 {
-		t.Fatalf("origin hits: DNS=%d metadata=%d asset=%d mirror=%d", doh.Load(), metadata.Load(), asset.Load(), mirror.Load())
-	}
-	if got, err := os.ReadFile(d.geoStore.Path("ip-location-db")); err != nil || !bytes.Equal(got, mmdb) {
-		t.Fatalf("routed asset not installed: %v", err)
-	}
+	require.Equal(t, int32(3), doh.Load(), "DNS hits")
+	require.Equal(t, int32(1), metadata.Load(), "metadata hits")
+	require.Equal(t, int32(1), asset.Load(), "asset hits")
+	require.Equal(t, int32(1), mirror.Load(), "mirror hits")
+	got, err := os.ReadFile(d.geoStore.Path("ip-location-db"))
+	require.NoError(t, err, "routed asset not installed")
+	require.Equal(t, mmdb, got, "routed asset not installed")
 
 	// A resolver-only Apply cannot publish or keep using the old route, even
 	// though it does not restart this engine or alter the database URL.
@@ -294,60 +275,45 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 	select {
 	case <-bodyStarted:
 	case <-ctx.Done():
-		t.Fatal("routed download never started")
+		require.FailNow(t, "routed download never started")
 	}
 	next := d.Config()
 	next.DNS.Bootstrap["resolver.geo.test"] = "192.0.2.14"
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatal(err)
-	}
-	if d.apply.coreRestarted {
-		t.Fatal("resolver policy restarted the engine")
-	}
+	require.NoError(t, d.Apply(ctx, next))
+	require.False(t, d.apply.coreRestarted, "resolver policy restarted the engine")
 	select {
 	case err := <-done:
-		if !errors.Is(err, errGeoSuperseded) {
-			t.Fatalf("want superseded routed update, got %v", err)
-		}
+		require.ErrorIs(t, err, errGeoSuperseded, "want superseded routed update")
 	case <-ctx.Done():
-		t.Fatal("routed update did not stop after Apply")
+		require.FailNow(t, "routed update did not stop after Apply")
 	}
 	select {
 	case <-bodyStopped:
 	case <-ctx.Done():
-		t.Fatal("superseded routed socket remained open")
+		require.FailNow(t, "superseded routed socket remained open")
 	}
-	if st := d.geoStore.State("slow"); st != (geoip.State{}) {
-		t.Fatalf("superseded routed update published state: %+v", st)
-	}
-	if _, err := os.Stat(d.geoStore.Path("slow")); !os.IsNotExist(err) {
-		t.Fatalf("superseded routed update published a database: %v", err)
-	}
+	require.Equal(t, geoip.State{}, d.geoStore.State("slow"), "superseded routed update published state")
+	_, err = os.Stat(d.geoStore.Path("slow"))
+	require.ErrorIs(t, err, os.ErrNotExist, "superseded routed update published a database")
 
 	// This TLS URL is directly reachable. A dead, then disabled, selected
 	// profile still cannot fall through to direct or damage the last copy.
 	lastGood := geoBody(t, "FI")
-	if err := os.WriteFile(d.geoStore.Path("literal"), lastGood, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.geoStore.Path("literal"), lastGood, 0o600))
 	proxy.Close()
-	if err := d.UpdateGeo(ctx, "literal"); err == nil {
-		t.Fatal("dead profile bypassed the selected outbound")
-	}
+	require.Error(t, d.UpdateGeo(ctx, "literal"), "dead profile bypassed the selected outbound")
 	cfg = d.Config()
 	cfg.Connections[0].Disabled = true
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "is disabled") {
-		t.Fatalf("want disabled profile error, got %v", err)
-	}
-	if got, err := os.ReadFile(d.geoStore.Path("literal")); err != nil || !bytes.Equal(got, lastGood) || literal.Load() != 0 {
-		t.Fatalf("fell through or replaced last good: hits=%d error=%v", literal.Load(), err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "is disabled", "want disabled profile error")
+	got, err = os.ReadFile(d.geoStore.Path("literal"))
+	require.NoError(t, err, "fell through or replaced last good")
+	require.Equal(t, lastGood, got, "fell through or replaced last good")
+	require.Zero(t, literal.Load(), "fell through to direct")
 	for _, info := range d.GeoDatabases() {
-		if info.ID == "literal" && (info.Failures != 2 || !strings.Contains(info.Error, "is disabled")) {
-			t.Fatalf("route failure not recorded for backoff: %+v", info)
+		if info.ID == "literal" {
+			require.Equal(t, 2, info.Failures, "route failure not recorded for backoff: %+v", info)
+			require.Contains(t, info.Error, "is disabled", "route failure not recorded for backoff: %+v", info)
 		}
 	}
 }
@@ -367,9 +333,10 @@ func checkGeoDownloadReadiness(t *testing.T, ctx context.Context, d *Daemon) {
 		t.Run(tt.name, func(t *testing.T) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if d.apply.startupBlocked != nil || d.apply.rollbackPending != nil || d.dependenciesPending || d.geoUpdate != nil {
-				t.Fatal("fixture is not ready and idle")
-			}
+			require.Nil(t, d.apply.startupBlocked, "fixture is not ready and idle")
+			require.Nil(t, d.apply.rollbackPending, "fixture is not ready and idle")
+			require.False(t, d.dependenciesPending, "fixture is not ready and idle")
+			require.Nil(t, d.geoUpdate, "fixture is not ready and idle")
 			attemptCtx, cancel := context.WithCancelCause(ctx)
 			a := &geoUpdate{ctx: attemptCtx, cancel: cancel}
 			d.geoUpdate = a
@@ -387,11 +354,11 @@ func checkGeoDownloadReadiness(t *testing.T, ctx context.Context, d *Daemon) {
 
 			client, err := d.openGeoClientLocked(a, d.cfg)
 			if tt.block == nil {
-				if err != nil || client == nil {
-					t.Fatalf("ready route did not open: %v", err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), `"download" is not running`) || client != nil {
-				t.Fatalf("unready route: client=%t error=%v; want not running", client != nil, err)
+				require.NoError(t, err, "ready route did not open")
+				require.NotNil(t, client, "ready route did not open")
+			} else {
+				require.ErrorContains(t, err, `"download" is not running`, "unready route")
+				require.Nil(t, client, "unready route")
 			}
 		})
 	}
@@ -412,21 +379,13 @@ func TestGeoDownloadBoundInterfaceRejectsUnboundAddresses(t *testing.T) {
 		model.GeoIPDatabase{ID: "literal", URL: srv.URL + "/ip"},
 		model.GeoIPDatabase{ID: "named", URL: "https://localhost/ip"})
 	cfg.DNS.Upstreams = []string{srv.URL + "/dns-query"}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	for id, msg := range map[string]string{"literal": "cannot dial destination", "named": "requires a usable DoH or DoT"} {
-		if err := d.UpdateGeo(t.Context(), id); err == nil || !strings.Contains(err.Error(), msg) {
-			t.Errorf("%s: expected %q, got %v", id, msg, err)
-		}
+		assert.ErrorContains(t, d.UpdateGeo(t.Context(), id), msg, "%s", id)
 	}
-	if hits.Load() != 0 {
-		t.Fatalf("loopback bypassed binding: %d requests", hits.Load())
-	}
+	require.Zero(t, hits.Load(), "loopback bypassed binding")
 	for _, ip := range []string{"::ffff:127.0.0.1", "::1", "0.0.0.0", "::", "224.0.0.1", "ff02::1", "fe80::1%test"} {
-		if geosrs.DialableIP(netip.MustParseAddr(ip), true) {
-			t.Errorf("bound interface accepted %s", ip)
-		}
+		assert.False(t, geosrs.DialableIP(netip.MustParseAddr(ip), true), "bound interface accepted %s", ip)
 	}
 }
 
@@ -478,12 +437,8 @@ func TestGeoDownloadApplyCancelsStaleFiles(t *testing.T) {
 					}
 				}
 			}
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.UpdateGeo(ctx, "downloaded"); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
+			require.NoError(t, d.UpdateGeo(ctx, "downloaded"))
 			oldState := d.geoStore.State("downloaded")
 			holdDial.Store(true)
 			done := make(chan error, 1)
@@ -491,7 +446,7 @@ func TestGeoDownloadApplyCancelsStaleFiles(t *testing.T) {
 			select {
 			case <-started:
 			case <-ctx.Done():
-				t.Fatal("download never started")
+				require.FailNow(t, "download never started")
 			}
 			next := d.Config()
 			if change != "source" {
@@ -499,36 +454,26 @@ func TestGeoDownloadApplyCancelsStaleFiles(t *testing.T) {
 			} else {
 				next.GeoIP.Databases[len(next.GeoIP.Databases)-1].URL = srv.URL + "/replacement"
 			}
-			if err := d.Apply(ctx, next); err != nil {
-				t.Fatal(err)
-			}
-			if d.apply.coreRestarted {
-				t.Fatal("GeoIP policy edit restarted the engine")
-			}
+			require.NoError(t, d.Apply(ctx, next))
+			require.False(t, d.apply.coreRestarted, "GeoIP policy edit restarted the engine")
 			select {
 			case err := <-done:
-				if !errors.Is(err, errGeoSuperseded) {
-					t.Fatalf("want superseded attempt, got %v", err)
-				}
+				require.ErrorIs(t, err, errGeoSuperseded, "want superseded attempt")
 			case <-ctx.Done():
-				t.Fatal("Apply did not stop the stale download")
+				require.FailNow(t, "Apply did not stop the stale download")
 			}
 			select {
 			case <-peerCanceled:
 			case <-ctx.Done():
-				t.Fatal("old HTTP peer or detached direct dial still active after Apply")
+				require.FailNow(t, "old HTTP peer or detached direct dial still active after Apply")
 			}
 			got, err := os.ReadFile(d.geoStore.Path("downloaded"))
-			if err != nil || !bytes.Equal(got, good) || d.geoStore.State("downloaded") != oldState {
-				t.Fatalf("stale download replaced last good file or state: %v", err)
-			}
+			require.NoError(t, err, "stale download damaged last good file")
+			require.Equal(t, good, got, "stale download replaced last good file")
+			require.Equal(t, oldState, d.geoStore.State("downloaded"), "stale download replaced last good state")
 			if change == "source" {
-				if err := d.UpdateGeo(ctx, "downloaded"); err != nil {
-					t.Fatal(err)
-				}
-				if s := d.geoStore.State("downloaded"); s.Source != (geoip.URLSource{URL: srv.URL + "/replacement"}).Key() {
-					t.Fatalf("replacement source was not installed: %+v", s)
-				}
+				require.NoError(t, d.UpdateGeo(ctx, "downloaded"))
+				require.Equal(t, (geoip.URLSource{URL: srv.URL + "/replacement"}).Key(), d.geoStore.State("downloaded").Source, "replacement source was not installed")
 			}
 		})
 	}
@@ -544,15 +489,10 @@ func TestGeoDownloadChangedIgnoresConnectionName(t *testing.T) {
 		}
 	}
 	prev, next := route("Primary", "secret"), route("Renamed", "secret")
-	if geoDownloadChanged(prev, next) {
-		t.Fatal("display name change canceled the download")
-	}
-	if prev.Connections[0].Name != "Primary" || next.Connections[0].Name != "Renamed" {
-		t.Fatal("route comparison mutated the applied configuration")
-	}
-	if !geoDownloadChanged(route("Primary", "secret"), route("Primary", "rotated")) {
-		t.Fatal("credential rotation kept the old download route")
-	}
+	require.False(t, geoDownloadChanged(prev, next), "display name change canceled the download")
+	require.Equal(t, "Primary", prev.Connections[0].Name, "route comparison mutated the applied configuration")
+	require.Equal(t, "Renamed", next.Connections[0].Name, "route comparison mutated the applied configuration")
+	require.True(t, geoDownloadChanged(route("Primary", "secret"), route("Primary", "rotated")), "credential rotation kept the old download route")
 }
 
 // A display-name edit is cosmetic for the download route: Apply must leave the
@@ -564,8 +504,7 @@ func TestGeoDownloadApplyIgnoresConnectionRename(t *testing.T) {
 	mmdb := geoBody(t, "FI")
 	started, release := make(chan struct{}), make(chan struct{})
 	srv := geoFixtureTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/db" {
-			t.Errorf("unexpected download path: %s", r.URL.Path)
+		if !assert.Equal(t, "/db", r.URL.Path, "unexpected download path") {
 			http.NotFound(w, r)
 			return
 		}
@@ -588,41 +527,33 @@ func TestGeoDownloadApplyIgnoresConnectionRename(t *testing.T) {
 		Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": proxy.Listener.Addr().(*net.TCPAddr).Port}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	done := make(chan error, 1)
 	go func() { done <- d.UpdateGeo(ctx, "downloaded") }()
 	select {
 	case <-started:
 	case <-ctx.Done():
-		t.Fatal("download never started")
+		require.FailNow(t, "download never started")
 	}
 	next := d.Config()
 	next.Connections[0].Name = "Renamed"
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatal(err)
-	}
-	if d.apply.coreRestarted {
-		t.Fatal("connection rename restarted the engine")
-	}
+	require.NoError(t, d.Apply(ctx, next))
+	require.False(t, d.apply.coreRestarted, "connection rename restarted the engine")
 	select {
 	case err := <-done:
-		t.Fatalf("rename canceled the in-flight download: %v", err)
+		require.FailNowf(t, "rename canceled the in-flight download", "%v", err)
 	default:
 	}
 	close(release)
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("download failed after rename: %v", err)
-		}
+		require.NoError(t, err, "download failed after rename")
 	case <-ctx.Done():
-		t.Fatal("download did not finish after rename")
+		require.FailNow(t, "download did not finish after rename")
 	}
-	if got, err := os.ReadFile(d.geoStore.Path("downloaded")); err != nil || !bytes.Equal(got, mmdb) {
-		t.Fatalf("renamed connection did not publish the download: %v", err)
-	}
+	got, err := os.ReadFile(d.geoStore.Path("downloaded"))
+	require.NoError(t, err, "renamed connection did not publish the download")
+	require.Equal(t, mmdb, got, "renamed connection did not publish the download")
 }
 
 type blockedGeoOutbound struct {
@@ -654,17 +585,15 @@ func TestGeoDownloadCancelsDetachedHTTPDial(t *testing.T) {
 	select {
 	case <-out.started:
 	case <-ctx.Done():
-		t.Fatal("HTTP dial never started")
+		require.FailNow(t, "HTTP dial never started")
 	}
 	invalidate()
 	select {
 	case <-out.stopped:
 	case <-ctx.Done():
-		t.Fatal("detached dial did not stop with the update lifetime")
+		require.FailNow(t, "detached dial did not stop with the update lifetime")
 	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled dial, got %v", err)
-	}
+	require.ErrorIs(t, <-done, context.Canceled, "expected canceled dial")
 }
 
 func TestGeoDownloadResolverUsesOnlyPinnedEncryptedUpstreams(t *testing.T) {
@@ -677,10 +606,13 @@ func TestGeoDownloadResolverUsesOnlyPinnedEncryptedUpstreams(t *testing.T) {
 		},
 		Bootstrap: map[string]string{"pinned.example": "192.0.2.2", "void.example": "0.0.0.0"},
 	}, false)
-	if len(cfg.Upstreams) != 2 || cfg.Upstreams[0].Host != "pinned.example" || cfg.Upstreams[1].Host != "2001:db8::1" ||
-		cfg.Fallback != "" || cfg.DirectFallback || cfg.ClientIPUpstream != nil || !cfg.RequireBootstrap {
-		t.Fatalf("routed GeoIP resolver inherited unsafe DNS policy: %+v", cfg)
-	}
+	require.Len(t, cfg.Upstreams, 2, "routed GeoIP resolver inherited unsafe DNS policy: %+v", cfg)
+	require.Equal(t, "pinned.example", cfg.Upstreams[0].Host)
+	require.Equal(t, "2001:db8::1", cfg.Upstreams[1].Host)
+	require.Empty(t, cfg.Fallback)
+	require.False(t, cfg.DirectFallback)
+	require.Nil(t, cfg.ClientIPUpstream)
+	require.True(t, cfg.RequireBootstrap)
 }
 
 func TestGeoDownloadViaSubscription(t *testing.T) {
@@ -742,8 +674,7 @@ func TestGeoDownloadViaSubscription(t *testing.T) {
 			}
 			defer remote.Close()
 			conn, rw, err := w.(http.Hijacker).Hijack()
-			if err != nil {
-				t.Error(err)
+			if !assert.NoError(t, err) {
 				return
 			}
 			defer conn.Close()
@@ -791,9 +722,7 @@ func TestGeoDownloadViaSubscription(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	// Compiled subscription members use subscription-egress, which blocks loopback
 	// proxy servers; swap the engine outbounds so local CONNECT proxies can verify
 	// live selector resolution and member reselection end-to-end.
@@ -805,97 +734,62 @@ func TestGeoDownloadViaSubscription(t *testing.T) {
 		{"type": "block", "tag": model.TargetBlock},
 		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"m1", "m2", "udp-only", model.TargetDirect}},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.eng.Apply(rawEngine); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = d.eng.Apply(rawEngine)
+	require.NoError(t, err)
 
 	// First download goes through the active subscription member (m1).
-	if err := d.UpdateGeo(ctx, "sub-db"); err != nil {
-		t.Fatalf("download via subscription active member m1 failed: %v", err)
-	}
-	if proxy1Hits.Load() == 0 || proxy2Hits.Load() != 0 {
-		t.Fatalf("unexpected member hits after initial download: m1=%d m2=%d", proxy1Hits.Load(), proxy2Hits.Load())
-	}
-	if got, err := os.ReadFile(d.geoStore.Path("sub-db")); err != nil || !bytes.Equal(got, mmdb1) {
-		t.Fatalf("m1 asset not installed: %v", err)
-	}
+	require.NoError(t, d.UpdateGeo(ctx, "sub-db"), "download via subscription active member m1 failed")
+	require.NotZero(t, proxy1Hits.Load(), "unexpected member hits after initial download: m1=%d m2=%d", proxy1Hits.Load(), proxy2Hits.Load())
+	require.Zero(t, proxy2Hits.Load(), "unexpected member hits after initial download: m1=%d m2=%d", proxy1Hits.Load(), proxy2Hits.Load())
+	got, err := os.ReadFile(d.geoStore.Path("sub-db"))
+	require.NoError(t, err, "m1 asset not installed")
+	require.Equal(t, mmdb1, got, "m1 asset not installed")
 
 	// Reselecting the subscription selector routes the next download through m2.
 	p1Before := proxy1Hits.Load()
-	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "m2") {
-		t.Fatal("could not reselect subscription member m2")
-	}
+	require.True(t, d.eng.Select(compile.SubscriptionTagPrefix+"feed", "m2"), "could not reselect subscription member m2")
 	currentBody.Store(&mmdb2)
-	if err := d.UpdateGeo(ctx, "sub-db"); err != nil {
-		t.Fatalf("download via reselected subscription member m2 failed: %v", err)
-	}
-	if proxy1Hits.Load() != p1Before || proxy2Hits.Load() == 0 {
-		t.Fatalf("reselected member m2 was not used: m1=%d (was %d) m2=%d", proxy1Hits.Load(), p1Before, proxy2Hits.Load())
-	}
-	if got, err := os.ReadFile(d.geoStore.Path("sub-db")); err != nil || !bytes.Equal(got, mmdb2) {
-		t.Fatalf("m2 asset not installed: %v", err)
-	}
+	require.NoError(t, d.UpdateGeo(ctx, "sub-db"), "download via reselected subscription member m2 failed")
+	require.Equal(t, p1Before, proxy1Hits.Load(), "reselected member m2 was not used: m1=%d (was %d) m2=%d", proxy1Hits.Load(), p1Before, proxy2Hits.Load())
+	require.NotZero(t, proxy2Hits.Load(), "reselected member m2 was not used: m1=%d (was %d) m2=%d", proxy1Hits.Load(), p1Before, proxy2Hits.Load())
+	got, err = os.ReadFile(d.geoStore.Path("sub-db"))
+	require.NoError(t, err, "m2 asset not installed")
+	require.Equal(t, mmdb2, got, "m2 asset not installed")
 
 	// Non-TCP or direct selector target is rejected without falling back to direct.
 	lastGood := geoBody(t, "NL")
-	if err := os.WriteFile(d.geoStore.Path("literal"), lastGood, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "udp-only") {
-		t.Fatal("could not select udp-only member")
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "not a running TCP exit") {
-		t.Fatalf("want non-TCP active exit error, got %v", err)
-	}
-	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", model.TargetDirect) {
-		t.Fatal("could not select direct outbound in selector")
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "not a running TCP exit") {
-		t.Fatalf("want direct active exit rejection, got %v", err)
-	}
+	require.NoError(t, os.WriteFile(d.geoStore.Path("literal"), lastGood, 0o600))
+	require.True(t, d.eng.Select(compile.SubscriptionTagPrefix+"feed", "udp-only"), "could not select udp-only member")
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "not a running TCP exit", "want non-TCP active exit error")
+	require.True(t, d.eng.Select(compile.SubscriptionTagPrefix+"feed", model.TargetDirect), "could not select direct outbound in selector")
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "not a running TCP exit", "want direct active exit rejection")
 
 	// Empty subscription (no active members) fails without direct fallback.
 	empty := d.Config()
 	empty.Connections = nil
-	if err := d.Apply(ctx, empty); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "has no active exit") {
-		t.Fatalf("want no active exit error, got %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, empty))
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "has no active exit", "want no active exit error")
 
 	// Selection-required subscription fails without direct fallback.
 	needSelect := d.Config()
 	needSelect.Subscriptions[0].Mode = model.SubscriptionManual
 	needSelect.Subscriptions[0].SelectionRequired = true
-	if err := d.Apply(ctx, needSelect); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "requires selecting a connection") {
-		t.Fatalf("want selection required error, got %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, needSelect))
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "requires selecting a connection", "want selection required error")
 
 	// Disabled subscription fails without direct fallback.
 	disabled := d.Config()
 	disabled.Subscriptions[0].Disabled = true
 	disabled.Subscriptions[0].Mode = model.SubscriptionAuto
 	disabled.Subscriptions[0].SelectionRequired = false
-	if err := d.Apply(ctx, disabled); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "is disabled") {
-		t.Fatalf("want disabled subscription error, got %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, disabled))
+	require.ErrorContains(t, d.UpdateGeo(ctx, "literal"), "is disabled", "want disabled subscription error")
 
-	if literalHits.Load() != 0 {
-		t.Fatalf("unavailable subscription fell back to direct: %d hits", literalHits.Load())
-	}
-	if got, err := os.ReadFile(d.geoStore.Path("literal")); err != nil || !bytes.Equal(got, lastGood) {
-		t.Fatalf("failed subscription downloads damaged last good database: %v", err)
-	}
+	require.Zero(t, literalHits.Load(), "unavailable subscription fell back to direct")
+	got, err = os.ReadFile(d.geoStore.Path("literal"))
+	require.NoError(t, err, "failed subscription downloads damaged last good database")
+	require.Equal(t, lastGood, got, "failed subscription downloads damaged last good database")
 }
 
 func TestGeoDownloadSubscriptionInUse(t *testing.T) {
@@ -918,9 +812,7 @@ func TestGeoDownloadSubscriptionInUse(t *testing.T) {
 			d.mu.Lock()
 			got := d.subscriptionInUseLocked(feed)
 			d.mu.Unlock()
-			if got != tc.want {
-				t.Fatalf("subscriptionInUseLocked(%q) = %t, want %t", feed, got, tc.want)
-			}
+			require.Equal(t, tc.want, got, "subscriptionInUseLocked(%q)", feed)
 		})
 	}
 }

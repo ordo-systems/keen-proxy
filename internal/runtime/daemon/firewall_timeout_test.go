@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
@@ -39,14 +41,11 @@ func budgetDaemon(t *testing.T) (*Daemon, *deadlineRunner) {
 
 func assertDeadlineWithin(t *testing.T, deadlines []time.Time, started time.Time, min, max time.Duration) {
 	t.Helper()
-	if len(deadlines) == 0 {
-		t.Fatal("no firewall commands ran")
-	}
+	require.NotEmpty(t, deadlines, "no firewall commands ran")
 	for _, deadline := range deadlines {
 		remaining := deadline.Sub(started)
-		if remaining < min || remaining > max {
-			t.Fatalf("firewall command deadline %v outside [%v, %v]", remaining, min, max)
-		}
+		require.GreaterOrEqual(t, remaining, min, "firewall command deadline %v outside [%v, %v]", remaining, min, max)
+		require.LessOrEqual(t, remaining, max, "firewall command deadline %v outside [%v, %v]", remaining, min, max)
 	}
 }
 
@@ -55,13 +54,11 @@ func assertDeadlineWithin(t *testing.T, deadlines []time.Time, started time.Time
 func TestRemoveFirewallUsesShutdownBudget(t *testing.T) {
 	d, runner := budgetDaemon(t)
 	started := time.Now()
-	if err := d.removeFirewall(); err != nil {
-		t.Fatalf("removeFirewall: %v", err)
-	}
+	require.NoError(t, d.removeFirewall(), "removeFirewall")
 	assertDeadlineWithin(t, runner.deadlines, started, 9*time.Second, 11*time.Second)
-	if d.planOn || d.planPending || d.planDetachPending {
-		t.Fatal("removeFirewall left plan flags set")
-	}
+	require.False(t, d.planOn, "removeFirewall left planOn set")
+	require.False(t, d.planPending, "removeFirewall left planPending set")
+	require.False(t, d.planDetachPending, "removeFirewall left planDetachPending set")
 }
 
 // TestDetachFirewallKeepsWatchdogBudget pins the short watchdog/apply budget so
@@ -69,9 +66,7 @@ func TestRemoveFirewallUsesShutdownBudget(t *testing.T) {
 func TestDetachFirewallKeepsWatchdogBudget(t *testing.T) {
 	d, runner := budgetDaemon(t)
 	started := time.Now()
-	if err := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); err != nil {
-		t.Fatalf("detachFirewallLocked: %v", err)
-	}
+	require.NoError(t, d.detachFirewallLocked(context.Background(), firewallDetachTimeout), "detachFirewallLocked")
 	assertDeadlineWithin(t, runner.deadlines, started, 500*time.Millisecond, 2*time.Second)
 }
 
@@ -93,8 +88,7 @@ func TestStartupDetachPrecedesManagementOnly(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("startup: blocked=%t err=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "startup")
+	require.NotNil(t, blocked, "startup: expected blocked")
 	assertDeadlineWithin(t, runner.deadlines, started, 9*time.Second, 11*time.Second)
 }

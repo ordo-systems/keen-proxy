@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type guardedRuntimeSpec struct {
@@ -29,15 +32,12 @@ func loadGuardedRuntimeSpecs(t *testing.T) []*guardedRuntimeSpec {
 
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "daemon_state.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse daemon_state.go: %v", err)
-	}
+	require.NoError(t, err, "parse daemon_state.go")
 	structs := extractStructFields(file)
 	for _, spec := range specs {
 		fields, ok := structs[spec.typeName]
-		if !ok || len(fields) == 0 {
-			t.Fatalf("daemon_state.go missing non-empty struct definition for %s", spec.typeName)
-		}
+		require.True(t, ok, "daemon_state.go missing non-empty struct definition for %s", spec.typeName)
+		require.NotEmpty(t, fields, "daemon_state.go missing non-empty struct definition for %s", spec.typeName)
 		spec.fields = fields
 	}
 	return specs
@@ -256,11 +256,9 @@ func checkDaemonNamedSubStates(t *testing.T, specs []*guardedRuntimeSpec) {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "daemon.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse daemon.go: %v", err)
-	}
+	require.NoError(t, err, "parse daemon.go")
 	for _, v := range checkDaemonStruct(file, specs) {
-		t.Error(v)
+		assert.Fail(t, v)
 	}
 }
 
@@ -581,15 +579,11 @@ func TestStateOwnership(t *testing.T) {
 	}
 	for _, spec := range specs {
 		wantField := sentinels[spec.typeName]
-		if !spec.fields[wantField] {
-			t.Fatalf("%s field map missing expected field %q (got %d fields)", spec.typeName, wantField, len(spec.fields))
-		}
+		require.True(t, spec.fields[wantField], "%s field map missing expected field %q (got %d fields)", spec.typeName, wantField, len(spec.fields))
 	}
 
 	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("read daemon directory: %v", err)
-	}
+	require.NoError(t, err, "read daemon directory")
 
 	fset := token.NewFileSet()
 	var parsedPackage struct {
@@ -602,9 +596,7 @@ func TestStateOwnership(t *testing.T) {
 			continue
 		}
 		file, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
-		}
+		require.NoError(t, err, "parse %s", name)
 		parsedPackage.names = append(parsedPackage.names, name)
 		parsedPackage.files = append(parsedPackage.files, file)
 	}
@@ -617,20 +609,16 @@ func TestStateOwnership(t *testing.T) {
 		scannedFiles++
 		violations, calls := inspectFileStateOwnership(fset, name, file, specs, typeIndex)
 		for _, v := range violations {
-			t.Error(v)
+			assert.Fail(t, v)
 		}
 		for k, count := range calls {
 			totalMethodCalls[k] += count
 		}
 	}
 
-	if scannedFiles < 10 {
-		t.Fatalf("scanned only %d production Go files; expected full daemon package", scannedFiles)
-	}
+	require.GreaterOrEqual(t, scannedFiles, 10, "scanned only %d production Go files; expected full daemon package", scannedFiles)
 	for _, spec := range specs {
-		if totalMethodCalls[spec.daemonField] == 0 {
-			t.Errorf("anti-vacuity: observed 0 production method calls on d.%s outside %s", spec.daemonField, spec.ownerFile)
-		}
+		assert.NotZero(t, totalMethodCalls[spec.daemonField], "anti-vacuity: observed 0 production method calls on d.%s outside %s", spec.daemonField, spec.ownerFile)
 	}
 }
 
@@ -716,13 +704,9 @@ func TestStateOwnershipRejectsDirectFieldAccess(t *testing.T) {
 			src := "package daemon\nfunc synthetic(d *Daemon) {\n\t" + tc.body + "\n}\n"
 			fset := token.NewFileSet()
 			file, err := parser.ParseFile(fset, tc.fileName, src, 0)
-			if err != nil {
-				t.Fatalf("parse synthetic source: %v", err)
-			}
+			require.NoError(t, err, "parse synthetic source")
 			violations, _ := inspectFileStateOwnership(fset, tc.fileName, file, specs, buildPackageTypeIndex([]*ast.File{file}))
-			if len(violations) == 0 {
-				t.Fatalf("expected violation matching %q, got none", tc.wantMatch)
-			}
+			require.NotEmpty(t, violations, "expected violation matching %q, got none", tc.wantMatch)
 			matched := false
 			for _, v := range violations {
 				if strings.Contains(v, tc.wantMatch) {
@@ -730,9 +714,7 @@ func TestStateOwnershipRejectsDirectFieldAccess(t *testing.T) {
 					break
 				}
 			}
-			if !matched {
-				t.Fatalf("violations %v do not contain %q", violations, tc.wantMatch)
-			}
+			require.True(t, matched, "violations %v do not contain %q", violations, tc.wantMatch)
 		})
 	}
 
@@ -740,42 +722,33 @@ func TestStateOwnershipRejectsDirectFieldAccess(t *testing.T) {
 		src := "package daemon\nfunc helper(a *applyRuntime) { a.unsaved = nil }\n"
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, _ := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
 		const want = "forbidden type reference applyRuntime outside apply_state.go"
-		if len(violations) != 1 || !strings.Contains(violations[0], want) {
-			t.Fatalf("violations = %v, want match for %q", violations, want)
-		}
+		require.Len(t, violations, 1, "violations = %v, want match for %q", violations, want)
+		require.Contains(t, violations[0], want)
 	})
 
 	t.Run("struct field holding guarded runtime outside Daemon", func(t *testing.T) {
 		src := "package daemon\ntype leak struct { s *subscriptionRuntime }\n"
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, _ := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
 		const want = "forbidden type reference subscriptionRuntime outside subscription_state.go"
-		if len(violations) != 1 || !strings.Contains(violations[0], want) {
-			t.Fatalf("violations = %v, want match for %q", violations, want)
-		}
+		require.Len(t, violations, 1, "violations = %v, want match for %q", violations, want)
+		require.Contains(t, violations[0], want)
 	})
 
 	t.Run("method declaration outside owner file", func(t *testing.T) {
 		src := "package daemon\nfunc (a *applyRuntime) leak() {}\n"
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, _ := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
 		const want = "method leak on applyRuntime declared outside apply_state.go"
-		if len(violations) != 1 || !strings.Contains(violations[0], want) {
-			t.Fatalf("violations = %v, want match for %q", violations, want)
-		}
+		require.Len(t, violations, 1, "violations = %v, want match for %q", violations, want)
+		require.Contains(t, violations[0], want)
 	})
 
 	t.Run("anonymous pointer embedding on Daemon rejected", func(t *testing.T) {
@@ -788,9 +761,7 @@ type Daemon struct {
 `
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "daemon.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic daemon.go: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic daemon.go")
 		violations := checkDaemonStruct(file, specs)
 		const want = "Daemon anonymously embeds *applyRuntime; must use named field apply"
 		matched := false
@@ -800,9 +771,7 @@ type Daemon struct {
 				break
 			}
 		}
-		if !matched {
-			t.Fatalf("violations = %v, want match for %q", violations, want)
-		}
+		require.True(t, matched, "violations = %v, want match for %q", violations, want)
 	})
 
 	t.Run("method calls are allowed and counted", func(t *testing.T) {
@@ -815,17 +784,11 @@ func allowed(d *Daemon) {
 `
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, calls := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
-		if len(violations) != 0 {
-			t.Fatalf("unexpected violations for method calls: %v", violations)
-		}
+		require.Empty(t, violations, "unexpected violations for method calls")
 		for _, field := range []string{"failover", "apply", "subscriptions"} {
-			if calls[field] != 1 {
-				t.Errorf("calls[%q] = %d, want 1", field, calls[field])
-			}
+			assert.Equal(t, 1, calls[field], "calls[%q]", field)
 		}
 	})
 
@@ -838,14 +801,11 @@ func auditAlias(d *auditDaemon) {
 `
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, _ := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
 		const want = "direct field access apply.unsaved outside apply_state.go"
-		if len(violations) != 1 || !strings.Contains(violations[0], want) {
-			t.Fatalf("violations = %v, want match for %q", violations, want)
-		}
+		require.Len(t, violations, 1, "violations = %v, want match for %q", violations, want)
+		require.Contains(t, violations[0], want)
 	})
 
 	t.Run("function returning unrelated struct with apply field is not Daemon", func(t *testing.T) {
@@ -863,12 +823,8 @@ func auditReadTask() bool {
 `
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
-		if err != nil {
-			t.Fatalf("parse synthetic source: %v", err)
-		}
+		require.NoError(t, err, "parse synthetic source")
 		violations, _ := inspectFileStateOwnership(fset, "synthetic.go", file, specs, buildPackageTypeIndex([]*ast.File{file}))
-		if len(violations) != 0 {
-			t.Fatalf("unexpected violations: %v", violations)
-		}
+		require.Empty(t, violations, "unexpected violations")
 	})
 }

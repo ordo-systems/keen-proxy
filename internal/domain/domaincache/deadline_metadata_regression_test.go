@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDeadlineMetadataIndependentDeadlines(t *testing.T) {
@@ -20,10 +22,9 @@ func TestDeadlineMetadataIndependentDeadlines(t *testing.T) {
 	}
 	expect := func(t *testing.T, step string, got, want Deadlines) {
 		t.Helper()
-		if !got.OpeningAt.Equal(want.OpeningAt) || !got.OpeningUntil.Equal(want.OpeningUntil) ||
-			!got.PromotionDeadline.Equal(want.PromotionDeadline) {
-			t.Fatalf("%s: deadlines = %+v, want %+v", step, got, want)
-		}
+		require.True(t, got.OpeningAt.Equal(want.OpeningAt), "%s: deadlines = %+v, want %+v", step, got, want)
+		require.True(t, got.OpeningUntil.Equal(want.OpeningUntil), "%s: deadlines = %+v, want %+v", step, got, want)
+		require.True(t, got.PromotionDeadline.Equal(want.PromotionDeadline), "%s: deadlines = %+v, want %+v", step, got, want)
 	}
 
 	t.Run("independent opening minima", func(t *testing.T) {

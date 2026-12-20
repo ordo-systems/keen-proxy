@@ -4,6 +4,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -45,13 +48,9 @@ func TestDNSRuleSetsArtifactBytes(t *testing.T) {
 	check := func() {
 		t.Helper()
 		got := DNSRuleSets(cfg, records)
-		if len(got) != len(want) {
-			t.Fatalf("got %d artifacts, want %d", len(got), len(want))
-		}
+		require.Len(t, got, len(want))
 		for name, raw := range want {
-			if string(got[name]) != raw {
-				t.Errorf("%s = %s, want %s", name, got[name], raw)
-			}
+			assert.Equal(t, raw, string(got[name]), "%s", name)
 		}
 	}
 	check()
@@ -72,13 +71,9 @@ func TestDNSRuleSetsDoesNotReuseRecordHits(t *testing.T) {
 		DomainTag(first) + ".json":  `{"rules":[{"ip_cidr":["192.0.2.1/32"]}],"version":3}`,
 		DomainTag(second) + ".json": `{"rules":[{"ip_cidr":["198.51.100.1/32"]}],"version":3}`,
 	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d artifacts, want %d", len(got), len(want))
-	}
+	require.Len(t, got, len(want))
 	for name, raw := range want {
-		if string(got[name]) != raw {
-			t.Errorf("%s = %s, want %s", name, got[name], raw)
-		}
+		assert.Equal(t, raw, string(got[name]), "%s", name)
 	}
 }
 
@@ -88,9 +83,9 @@ func TestDNSRuleSetsEmptyArtifacts(t *testing.T) {
 		{Groups: []model.Group{}},
 		{Groups: []model.Group{{Disabled: true, Entries: []string{"cache.test"}}}},
 	} {
-		if got := DNSRuleSets(cfg, nil); got == nil || len(got) != 0 {
-			t.Fatalf("got %#v, want a non-nil empty artifact map", got)
-		}
+		got := DNSRuleSets(cfg, nil)
+		require.NotNil(t, got, "want a non-nil empty artifact map")
+		require.Empty(t, got, "want a non-nil empty artifact map")
 	}
 
 	const want = `{"rules":[{"ip_cidr":["255.255.255.255/32"]}],"version":3}`
@@ -102,10 +97,8 @@ func TestDNSRuleSetsEmptyArtifacts(t *testing.T) {
 			nil, {}, {"cache.test": nil}, {"cache.test": {}}, {"other.test": {"203.0.113.1"}},
 		} {
 			got := DNSRuleSets(cfg, records)
-			if len(got) != 1 || string(got[name]) != want {
-				t.Errorf("entry %q, records %v: got %d artifacts, %s = %s, want one with %s",
-					entry, records, len(got), name, got[name], want)
-			}
+			assert.Len(t, got, 1, "entry %q, records %v", entry, records)
+			assert.Equal(t, want, string(got[name]), "entry %q, records %v: %s", entry, records, name)
 		}
 	}
 }
@@ -118,18 +111,14 @@ func TestDNSRuleSetsOutputOwnership(t *testing.T) {
 	a, b := DNSRuleSets(cfg, records), DNSRuleSets(cfg, records)
 	key, peer := DomainTag(first)+".json", DomainTag(second)+".json"
 	const want = `{"rules":[{"ip_cidr":["203.0.113.1/32","203.0.113.2/32"]}],"version":3}`
-	if string(a[key]) != want {
-		t.Fatalf("%s = %s, want %s", key, a[key], want)
-	}
+	require.Equal(t, want, string(a[key]), "%s", key)
 	a[key][0] = '!'
 	delete(a, key)
-	if string(a[peer]) != want || string(b[key]) != want || string(b[peer]) != want {
-		t.Errorf("editing one file changed a peer or subsequent result: peer %s, subsequent %s / %s", a[peer], b[key], b[peer])
-	}
-	if got := DNSRuleSets(cfg, records); string(got[key]) != want || string(got[peer]) != want {
-		t.Errorf("editing an earlier result changed a later result: %s / %s", got[key], got[peer])
-	}
-	if !slices.Equal(records["cache.test"], []string{"203.0.113.2", "203.0.113.1"}) {
-		t.Errorf("cache input addresses changed: %v", records)
-	}
+	assert.Equal(t, want, string(a[peer]), "editing one file changed a peer result")
+	assert.Equal(t, want, string(b[key]), "editing one file changed a subsequent result")
+	assert.Equal(t, want, string(b[peer]), "editing one file changed a subsequent result")
+	got := DNSRuleSets(cfg, records)
+	assert.Equal(t, want, string(got[key]), "editing an earlier result changed a later result")
+	assert.Equal(t, want, string(got[peer]), "editing an earlier result changed a later result")
+	assert.Equal(t, []string{"203.0.113.2", "203.0.113.1"}, records["cache.test"], "cache input addresses changed")
 }

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMatchesNDMSProfileExcludesExplicitlyAssignedBlocks(t *testing.T) {
@@ -16,13 +17,9 @@ func TestMatchesNDMSProfileExcludesExplicitlyAssignedBlocks(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			group := model.Group{Target: model.TargetDirect, NDMSProfiles: []string{"scoped"}}
-			if !group.MatchesNDMSProfile(tt.profile) {
-				t.Fatal("the non-block group should match this profile")
-			}
+			require.True(t, group.MatchesNDMSProfile(tt.profile), "the non-block group should match this profile")
 			group.Target = model.TargetBlock
-			if group.MatchesNDMSProfile(tt.profile) {
-				t.Fatal("the global block must stay outside the profile's group selection")
-			}
+			require.False(t, group.MatchesNDMSProfile(tt.profile), "the global block must stay outside the profile's group selection")
 		})
 	}
 }

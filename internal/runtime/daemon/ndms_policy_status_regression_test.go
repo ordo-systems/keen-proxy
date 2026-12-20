@@ -3,9 +3,11 @@ package daemon
 import (
 	"context"
 	"maps"
-	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -61,7 +63,7 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 				},
 				daemonHooks: daemonHooks{
 					readNDMS: func(context.Context) (ndmsSnapshot, string) {
-						t.Fatal("reading cached status must not poll")
+						require.FailNow(t, "reading cached status must not poll")
 						return ndmsSnapshot{}, ""
 					},
 				},
@@ -71,20 +73,15 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 			}
 
 			got := d.NDMSPolicy()
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("cached status = %+v, want %+v (including a non-nil policy list)", got, tt.want)
-			}
+			require.Equal(t, tt.want, got, "cached status (including a non-nil policy list)")
 			if len(got.Policies) > 0 {
 				got.Policies[0] = NDMSPolicy{ID: "caller-write"}
-				if reread := d.NDMSPolicy(); !reflect.DeepEqual(reread, tt.want) {
-					t.Errorf("caller mutation changed cached status: got %+v, want %+v", reread, tt.want)
-				}
+				assert.Equal(t, tt.want, d.NDMSPolicy(), "caller mutation changed cached status")
 			}
-			if !reflect.DeepEqual(d.ndms.latest.policies, tt.policies) ||
-				!maps.Equal(d.ndms.latest.hosts, map[string]string{mac: "selected"}) ||
-				d.ndms.reason != tt.reason || !reflect.DeepEqual(d.ndms.accepted, tt.accepted) {
-				t.Error("status read changed cached inputs")
-			}
+			assert.Equal(t, tt.policies, d.ndms.latest.policies, "status read changed cached policies")
+			assert.Equal(t, map[string]string{mac: "selected"}, d.ndms.latest.hosts, "status read changed cached hosts")
+			assert.Equal(t, tt.reason, d.ndms.reason, "status read changed cached reason")
+			assert.Equal(t, tt.accepted, d.ndms.accepted, "status read changed cached accepted overlay")
 		})
 	}
 
@@ -112,9 +109,7 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 		wantStale := NDMSPolicyStatus{State: "stale", Policies: empty, Reason: "access"}
 		for range 128 {
 			got := d.NDMSPolicy()
-			if !reflect.DeepEqual(got, wantReady) && !reflect.DeepEqual(got, wantStale) {
-				t.Fatalf("observed a status from neither published snapshot: %+v", got)
-			}
+			require.Contains(t, []NDMSPolicyStatus{wantReady, wantStale}, got, "observed a status from neither published snapshot")
 		}
 	})
 }

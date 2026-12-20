@@ -3,6 +3,9 @@ package model
 import (
 	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateFeaturesReportsIndependentErrorsInOrder(t *testing.T) {
@@ -47,9 +50,7 @@ func TestValidateFeaturesReportsIndependentErrorsInOrder(t *testing.T) {
   preset: id/version required
   preset.base: empty entry
   preset: id/version required`
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Errorf("Validate() =\n%v\nwant:\n%s", err, want)
-	}
+	assert.EqualError(t, c.Validate(), want)
 }
 
 func TestValidateDNSFailureRequiresExplicitRoute(t *testing.T) {
@@ -58,9 +59,7 @@ func TestValidateDNSFailureRequiresExplicitRoute(t *testing.T) {
 	c.DNS.Failure = "strict"
 	c.DNS.Fallback = "192.0.2.53" // No port; report both independent legacy DNS errors.
 	want := "invalid configuration:\n  dns.route: select a route explicitly\n  dns.fallback: expected a host and numeric port 1\u201365535"
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Errorf("Validate() = %v, want %q", err, want)
-	}
+	assert.EqualError(t, c.Validate(), want)
 }
 
 func TestValidateDNSRouterCarrierRejectsAdditionalLAN(t *testing.T) {
@@ -72,14 +71,10 @@ func TestValidateDNSRouterCarrierRejectsAdditionalLAN(t *testing.T) {
 		ID: "router-vpn", Type: ConnSingBox,
 		Outbound: map[string]any{"type": "direct", "bind_interface": "vpn0"},
 	}}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("standalone tunnel interface: %v", err)
-	}
+	require.NoError(t, c.Validate(), "standalone tunnel interface")
 	c.LAN.AdditionalInterfaces = []string{"vpn0"}
 	want := "invalid configuration:\n  dns.connection: interface \"vpn0\" is configured as LAN or WAN"
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Errorf("carrier bound to a secondary LAN: Validate() = %v, want %q", err, want)
-	}
+	assert.EqualError(t, c.Validate(), want, "carrier bound to a secondary LAN")
 }
 
 func TestValidateOpenWrtScopeReportsListenerAndActiveGroupErrorsInOrder(t *testing.T) {
@@ -114,7 +109,5 @@ func TestValidateOpenWrtScopeReportsListenerAndActiveGroupErrorsInOrder(t *testi
   openwrt_scope.group: destination prefixes must be wholly within a private IPv4 range
   openwrt_scope.group: requires an active domain and private IPv4 prefix
   openwrt_scope.group: target must be an enabled standalone direct outbound bound to a separate tunnel interface, without fallback`
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Errorf("Validate() =\n%v\nwant:\n%s", err, want)
-	}
+	assert.EqualError(t, c.Validate(), want)
 }

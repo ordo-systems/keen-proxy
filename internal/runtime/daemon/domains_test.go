@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDomainsObserveAndReconcile(t *testing.T) {
@@ -31,41 +31,28 @@ func TestDomainsObserveAndReconcile(t *testing.T) {
 	m.Answer = []dns.RR{rr}
 	d.observeDomain("www.example.com.", m, time.Now())
 	d.flushDomains()
-	if len(d.Domains().Records) != 1 {
-		t.Fatal("observation lost")
-	}
+	require.Len(t, d.Domains().Records, 1, "observation lost")
 	oldSet := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
 	// A publish with the same DNS fingerprint must not overwrite live
 	// answers with the empty sets used to compile the engine configuration.
-	if _, err := d.compileLocked(nil); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.compileLocked(nil)
+	require.NoError(t, err)
 	raw, err := os.ReadFile(oldSet)
-	if err != nil || !strings.Contains(string(raw), "203.0.113.9") {
-		t.Fatalf("%s %v", raw, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.9")
 	notes := filepath.Join(d.opt.RuleSetDir, "dns-backup.json")
-	if err := os.WriteFile(notes, []byte("operator notes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(notes, []byte("operator notes"), 0o600))
 	changed := &model.Config{Groups: []model.Group{{Name: "other", Target: "direct", Entries: []string{"other.test"}}}}
 	d.live.Store(changed)
 	d.cfg = changed
-	if !d.flushDomains() {
-		t.Fatal("could not publish updated DNS rule sets")
-	}
-	if _, err := os.Stat(oldSet); !os.IsNotExist(err) {
-		t.Fatalf("superseded DNS rule set was not removed: %v", err)
-	}
-	if _, err := os.Stat(notes); err != nil {
-		t.Fatalf("unrelated DNS file was not preserved: %v", err)
-	}
-	if len(d.Domains().Records) != 0 {
-		t.Fatal("old group observations exposed")
-	}
-	if _, err = d.RefreshDomains(context.Background(), []string{"example.com"}, false); err == nil {
-		t.Fatal("refresh of removed domain accepted")
-	}
+	require.True(t, d.flushDomains(), "could not publish updated DNS rule sets")
+	_, err = os.Stat(oldSet)
+	require.ErrorIs(t, err, os.ErrNotExist, "superseded DNS rule set was not removed")
+	_, err = os.Stat(notes)
+	require.NoError(t, err, "unrelated DNS file was not preserved")
+	require.Empty(t, d.Domains().Records, "old group observations exposed")
+	_, err = d.RefreshDomains(context.Background(), []string{"example.com"}, false)
+	require.Error(t, err, "refresh of removed domain accepted")
 }
 
 func TestLongObservedCNAMEPublishesAliasRuleSet(t *testing.T) {
@@ -89,9 +76,8 @@ func TestLongObservedCNAMEPublishesAliasRuleSet(t *testing.T) {
 	d.flushDomains()
 
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json"))
-	if err != nil || !strings.Contains(string(raw), "203.0.113.42/32") {
-		t.Fatalf("alias rule set did not receive the terminal IPv4: %s, %v", raw, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.42/32", "alias rule set did not receive the terminal IPv4")
 }
 
 func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
@@ -104,12 +90,9 @@ func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 	d.cfg = cfg
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := d.RefreshDomains(ctx, []string{"draft.test"}, true); err == nil {
-		t.Fatal("cancellation ignored")
-	}
-	if len(d.Domains().Records) != 0 {
-		t.Fatal("preview escaped into active cache")
-	}
+	_, err := d.RefreshDomains(ctx, []string{"draft.test"}, true)
+	require.Error(t, err, "cancellation ignored")
+	require.Empty(t, d.Domains().Records, "preview escaped into active cache")
 }
 
 func TestDomainRefreshDue(t *testing.T) {
@@ -130,9 +113,7 @@ func TestDomainRefreshDue(t *testing.T) {
 		{"never attempted", domaincache.Record{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := domainRefreshDue(tc.r, now); got != tc.want {
-				t.Fatalf("due = %v, want %v", got, tc.want)
-			}
+			require.Equal(t, tc.want, domainRefreshDue(tc.r, now), "due")
 		})
 	}
 }
@@ -152,39 +133,25 @@ func TestDomainRefreshQueueOrdersByDeadlineAndReservesRetry(t *testing.T) {
 	names := []string{"short.test", "earlier.test", "long.test", "error.test", "empty.test", "fresh-empty.test", "never.test"}
 	queue := domainRefreshQueue(names, existing, nil, now)
 	want := []string{"short.test", "earlier.test", "empty.test", "error.test", "never.test"}
-	if !slices.Equal(queue, want) {
-		t.Fatalf("queue = %v, want %v", queue, want)
-	}
+	require.Equal(t, want, queue, "queue")
 	// Two free slots filled by live records still leave one for a due retry.
 	picked := pickDomainRefreshes(queue, existing, 2, false)
-	if wantPicked := []string{"short.test", "empty.test"}; !slices.Equal(picked, wantPicked) {
-		t.Fatalf("picked = %v, want %v", picked, wantPicked)
-	}
+	require.Equal(t, []string{"short.test", "empty.test"}, picked, "picked")
 	// A retry already inside the wave is not displaced.
 	picked = pickDomainRefreshes(queue, existing, 3, false)
-	if wantPicked := []string{"short.test", "earlier.test", "empty.test"}; !slices.Equal(picked, wantPicked) {
-		t.Fatalf("picked = %v, want %v", picked, wantPicked)
-	}
+	require.Equal(t, []string{"short.test", "earlier.test", "empty.test"}, picked, "picked")
 	// When one slot frees up, a retry already in flight satisfies the reservation.
-	if picked := pickDomainRefreshes(queue, existing, 1, true); !slices.Equal(picked, []string{"short.test"}) {
-		t.Fatalf("picked = %v, want the shortest remaining TTL", picked)
-	}
+	require.Equal(t, []string{"short.test"}, pickDomainRefreshes(queue, existing, 1, true), "want the shortest remaining TTL")
 }
 
 func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	addr, err := dns.NewRR("cdn.test. 4 IN A 203.0.113.9")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	alias, err := dns.NewRR("short.test. 60 IN CNAME cdn.test.")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		resp := new(dns.Msg).SetReply(req)
 		if req.Question[0].Name == "short.test." {
@@ -202,9 +169,10 @@ func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	initial, err := d.RefreshDomains(ctx, []string{"short.test", "empty.test"}, false)
-	if err != nil || len(initial.Records) != 2 || len(initial.Records[0].Addresses) != 0 || len(initial.Records[1].Addresses) != 1 {
-		t.Fatalf("initial DNS records: %+v, %v", initial.Records, err)
-	}
+	require.NoError(t, err, "initial DNS records: %+v", initial.Records)
+	require.Len(t, initial.Records, 2, "initial DNS records: %+v", initial.Records)
+	require.Empty(t, initial.Records[0].Addresses, "initial DNS records: %+v", initial.Records)
+	require.Len(t, initial.Records[1].Addresses, 1, "initial DNS records: %+v", initial.Records)
 	before := initial.Records[1].Addresses[0].ExpiresAt
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
@@ -212,15 +180,12 @@ func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
 	for {
 		select {
 		case <-ctx.Done():
-			t.Fatal("four-second DNS answer was not refreshed before it expired")
+			require.FailNow(t, "four-second DNS answer was not refreshed before it expired")
 		case <-ticker.C:
 			records := d.Domains().Records
-			if !records[0].AttemptedAt.Equal(initial.Records[0].AttemptedAt) {
-				t.Fatal("empty answer retried before the retry interval")
-			}
-			if len(records[1].Addresses) == 0 || !time.Now().Before(before) {
-				t.Fatal("four-second DNS answer was not refreshed before it expired")
-			}
+			require.True(t, records[0].AttemptedAt.Equal(initial.Records[0].AttemptedAt), "empty answer retried before the retry interval")
+			require.NotEmpty(t, records[1].Addresses, "four-second DNS answer was not refreshed before it expired")
+			require.True(t, time.Now().Before(before), "four-second DNS answer was not refreshed before it expired")
 			if records[1].Addresses[0].ExpiresAt.After(before) {
 				return
 			}
@@ -230,9 +195,7 @@ func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
 
 func TestDomainSchedulerRefreshesDueNameDuringSlowQuery(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	var slowQueries, fastQueries atomic.Int32
 	release := make(chan struct{})
@@ -288,21 +251,16 @@ func TestDomainSchedulerRefreshesDueNameDuringSlowQuery(t *testing.T) {
 		if refreshed {
 			break
 		}
-		if !time.Now().Before(deadline) {
-			t.Fatal("due name was not refreshed while the slow query was still running")
-		}
+		require.True(t, time.Now().Before(deadline), "due name was not refreshed while the slow query was still running")
 		time.Sleep(20 * time.Millisecond)
 	}
-	if slowQueries.Load() != 1 || fastQueries.Load() != 1 {
-		t.Fatalf("queries: slow=%d fast=%d, want one each", slowQueries.Load(), fastQueries.Load())
-	}
+	require.Equal(t, int32(1), slowQueries.Load(), "queries: slow=%d fast=%d, want one each", slowQueries.Load(), fastQueries.Load())
+	require.Equal(t, int32(1), fastQueries.Load(), "queries: slow=%d fast=%d, want one each", slowQueries.Load(), fastQueries.Load())
 }
 
 func TestDomainSchedulerRefreshesOneSecondTTLBetweenScans(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		resp := new(dns.Msg).SetReply(req)
@@ -346,14 +304,10 @@ func TestDomainSchedulerRefreshesOneSecondTTLBetweenScans(t *testing.T) {
 			}
 		}
 		if refreshed {
-			if !time.Now().Before(deadline) {
-				t.Fatal("one-second answer was only renewed after it expired")
-			}
+			require.True(t, time.Now().Before(deadline), "one-second answer was only renewed after it expired")
 			return
 		}
-		if !time.Now().Before(deadline) {
-			t.Fatal("one-second answer was not renewed before it expired")
-		}
+		require.True(t, time.Now().Before(deadline), "one-second answer was not renewed before it expired")
 		time.Sleep(10 * time.Millisecond)
 	}
 }
@@ -363,40 +317,30 @@ func TestRefreshStopsUnusedObservedNames(t *testing.T) {
 	cfg := &model.Config{Groups: []model.Group{{Entries: []string{"example.com"}}}}
 	records := []domaincache.Record{{Name: "old.example.com", ObservedAt: now.Add(-11 * time.Minute)}, {Name: "new.example.com", ObservedAt: now.Add(-time.Minute)}}
 	names := refreshDomainNames(cfg, records, now)
-	if containsName(names, "old.example.com") || !containsName(names, "new.example.com") || !containsName(names, "example.com") {
-		t.Fatal(names)
-	}
+	require.NotContains(t, names, "old.example.com")
+	require.Contains(t, names, "new.example.com")
+	require.Contains(t, names, "example.com")
 }
 func TestSameDomainDifferentGroupsIsConflict(t *testing.T) {
 	cfg := &model.Config{Groups: []model.Group{{Name: "one", Target: "direct", Entries: []string{"example.com"}}, {Name: "two", Target: "vpn", Entries: []string{"example.com"}}}}
 	records := []domaincache.Record{{Name: "example.com", Addresses: []domaincache.Address{{IP: "203.0.113.1"}}}}
-	if len(domainConflicts(cfg, records)["203.0.113.1"]) != 2 {
-		t.Fatal("same name hides group ambiguity")
-	}
+	require.Len(t, domainConflicts(cfg, records)["203.0.113.1"], 2, "same name hides group ambiguity")
 	note := dnsRouteNote(cfg, records, compile.DomainTag(cfg.Groups[0]), "203.0.113.1")
-	if !strings.Contains(note, "example.com") || !strings.Contains(note, "ambiguous") {
-		t.Fatal(note)
-	}
+	require.Contains(t, note, "example.com")
+	require.Contains(t, note, "ambiguous")
 	cfg.Groups[1].Target = model.TargetBlock
-	if conflicts := domainConflicts(cfg, records); len(conflicts) != 0 {
-		t.Fatalf("block group caused a DNS IP conflict: %v", conflicts)
-	}
+	require.Empty(t, domainConflicts(cfg, records), "block group caused a DNS IP conflict")
 	cfg.Groups[1].Target = "vpn"
 	cfg.OpenWrtScope = &model.OpenWrtScope{Group: "two"}
-	if conflicts := domainConflicts(cfg, records); len(conflicts) != 0 {
-		t.Fatalf("scoped group caused an ordinary DNS conflict: %v", conflicts)
-	}
+	require.Empty(t, domainConflicts(cfg, records), "scoped group caused an ordinary DNS conflict")
 	note = dnsRouteNote(cfg, records, compile.DomainTag(cfg.Groups[0]), "203.0.113.1")
-	if !strings.Contains(note, "example.com") || strings.Contains(note, "ambiguous") {
-		t.Fatal(note)
-	}
+	require.Contains(t, note, "example.com")
+	require.NotContains(t, note, "ambiguous")
 }
 
 func TestDomainResolutionInFlightCancellation(t *testing.T) {
 	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	received := make(chan struct{}, 4)
 	go func() {
@@ -425,20 +369,16 @@ func TestDomainResolutionInFlightCancellation(t *testing.T) {
 	select {
 	case <-received:
 	case <-time.After(time.Second):
-		t.Fatal("no DNS request")
+		require.FailNow(t, "no DNS request")
 	}
 	cancel()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("canceled resolution succeeded")
-		}
+		require.Error(t, err, "canceled resolution succeeded")
 	case <-time.After(time.Second):
-		t.Fatal("in-flight DNS did not cancel")
+		require.FailNow(t, "in-flight DNS did not cancel")
 	}
-	if len(d.domainSlots) != 0 {
-		t.Fatal("resolution slots leaked")
-	}
+	require.Empty(t, d.domainSlots, "resolution slots leaked")
 }
 
 func TestCommitDomainStartsTTLAtReceipt(t *testing.T) {
@@ -478,22 +418,15 @@ func TestCommitDomainStartsTTLAtReceipt(t *testing.T) {
 			d.mu.Unlock()
 			<-done
 			records := cache.Snapshot([]string{"slow.test"})
-			if len(records) != 1 {
-				t.Fatalf("records = %d, want one attempt", len(records))
-			}
+			require.Len(t, records, 1, "want one attempt")
 			r := records[0]
-			if got := r.AnswerExpiresAt.Sub(received); got != time.Duration(tc.ttl)*time.Second {
-				t.Fatalf("answer expiry starts %v after receipt, want %v from the wire", got, time.Duration(tc.ttl)*time.Second)
-			}
+			require.Equal(t, time.Duration(tc.ttl)*time.Second, r.AnswerExpiresAt.Sub(received), "answer expiry from the wire")
 			if !tc.live {
-				if len(r.Addresses) != 0 {
-					t.Fatalf("published %d addresses after the reply expired behind the lock", len(r.Addresses))
-				}
+				require.Empty(t, r.Addresses, "published addresses after the reply expired behind the lock")
 				return
 			}
-			if len(r.Addresses) != 1 || r.Addresses[0].ExpiresAt.Sub(received) != time.Duration(tc.ttl)*time.Second {
-				t.Fatalf("addresses = %+v, want one with the receipt-based expiry", r.Addresses)
-			}
+			require.Len(t, r.Addresses, 1, "addresses = %+v", r.Addresses)
+			require.Equal(t, time.Duration(tc.ttl)*time.Second, r.Addresses[0].ExpiresAt.Sub(received), "addresses = %+v, want receipt-based expiry", r.Addresses)
 		})
 	}
 }
@@ -516,18 +449,15 @@ func TestPickSaturatedRefreshes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			picked, probed := pickSaturatedRefreshes(due, existing, tc.free, false, tc.probeDue)
-			if !slices.Equal(picked, tc.want) || probed != tc.wantProbe {
-				t.Fatalf("picked = %v, probed = %v, want %v, %v", picked, probed, tc.want, tc.wantProbe)
-			}
+			require.Equal(t, tc.want, picked, "picked")
+			require.Equal(t, tc.wantProbe, probed, "probed")
 		})
 	}
 }
 
 func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	var probeQueries, renewalQueries atomic.Int32
 	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
@@ -571,9 +501,7 @@ func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
 	// A retained short-TTL name must keep renewing even while admission of
 	// unknown names is paced.
 	d.domains.Observe(names[0], answer(names[0], 1), "resolved")
-	if d.domains.Size() != domaincache.MaxRecords {
-		t.Fatalf("seeded cache size = %d", d.domains.Size())
-	}
+	require.Equal(t, domaincache.MaxRecords, d.domains.Size(), "seeded cache size")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -582,24 +510,14 @@ func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
 	for time.Now().Before(deadline) && (probeQueries.Load() == 0 || renewalQueries.Load() == 0) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := probeQueries.Load(); got != 1 {
-		t.Fatalf("saturated cache probed %d unknown names, want exactly one", got)
-	}
-	if renewalQueries.Load() == 0 {
-		t.Fatal("retained short-TTL name was not renewed while the cache was full")
-	}
+	require.Equal(t, int32(1), probeQueries.Load(), "saturated cache probed unknown names, want exactly one")
+	require.NotZero(t, renewalQueries.Load(), "retained short-TTL name was not renewed while the cache was full")
 	// Completing the probe must not start an evict/resolve loop for the
 	// configured names that do not fit in the cache.
 	time.Sleep(300 * time.Millisecond)
-	if got := probeQueries.Load(); got != 1 {
-		t.Fatalf("saturated cache probed %d unknown names, want one", got)
-	}
-	if got := renewalQueries.Load(); got > 1 {
-		t.Fatalf("retained name renewed %d times, want one", got)
-	}
-	if got := d.domains.Size(); got != domaincache.MaxRecords {
-		t.Fatalf("cache size = %d after paced admission, want %d", got, domaincache.MaxRecords)
-	}
+	require.Equal(t, int32(1), probeQueries.Load(), "saturated cache probed unknown names, want one")
+	require.LessOrEqual(t, renewalQueries.Load(), int32(1), "retained name renewed more than once")
+	require.Equal(t, domaincache.MaxRecords, d.domains.Size(), "cache size after paced admission")
 
 	// The cached children still match the new suffix but were never observed:
 	// only the two explicitly configured names should compete for renewals.
@@ -618,7 +536,7 @@ func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("new configuration did not warm both names: %+v", d.domains.Snapshot(newNames))
+	require.FailNowf(t, "new configuration did not warm both names", "%+v", d.domains.Snapshot(newNames))
 }
 
 // dnsAnswer builds a successful A answer for name with one address.
@@ -641,7 +559,7 @@ func waitRuleSetIP(t *testing.T, path, ip string, within time.Duration) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	raw, err := os.ReadFile(path)
-	t.Fatalf("rule set %s did not contain %s within %v (read %q: %v)", path, ip, within, raw, err)
+	require.FailNowf(t, "rule set did not contain IP in time", "rule set %s did not contain %s within %v (read %q: %v)", path, ip, within, raw, err)
 }
 
 // A changed one-second device answer must reach the written rule set well
@@ -696,9 +614,9 @@ func TestShortTTLAnswerPublishesAddressPromotedByAnotherSnapshot(t *testing.T) {
 	// A status read may promote the reserve before the short reply reaches
 	// ObserveAt. This must not look like an already-published IP.
 	records := d.domains.Snapshot(nil)
-	if len(records) != 1 || len(records[0].Addresses) != 1 || records[0].Addresses[0].IP != "203.0.113.50" {
-		t.Fatalf("status snapshot did not promote the reserved IP: %+v", records)
-	}
+	require.Len(t, records, 1, "status snapshot did not promote the reserved IP: %+v", records)
+	require.Len(t, records[0].Addresses, 1, "status snapshot did not promote the reserved IP: %+v", records)
+	require.Equal(t, "203.0.113.50", records[0].Addresses[0].IP, "status snapshot did not promote the reserved IP: %+v", records)
 	d.observeDomain("short.test.", dnsAnswer("short.test.", 1, "203.0.113.50"), now)
 	waitRuleSetIP(t, path, "203.0.113.50", 800*time.Millisecond)
 }
@@ -718,18 +636,14 @@ func TestResolvedShortTTLAnswerPublishesRuleSetBeforePeriodicFlush(t *testing.T)
 	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
 	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
 	gen := d.domainGeneration.Load()
-	if gen == nil {
-		t.Fatal("missing domain generation")
-	}
+	require.NotNil(t, gen, "missing domain generation")
 	d.commitDomain(gen, d.domains, "short.test", dnsAnswer("short.test.", 1, "203.0.113.20"), "", time.Now())
 	waitRuleSetIP(t, path, "203.0.113.20", 800*time.Millisecond)
 }
 
 func TestAppliedRefreshPublishesShortTTLBeforeBatchCompletes(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	release := make(chan struct{})
 	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
@@ -767,7 +681,7 @@ func TestAppliedRefreshPublishesShortTTLBeforeBatchCompletes(t *testing.T) {
 	waitRuleSetIP(t, path, "203.0.113.40", 800*time.Millisecond)
 	select {
 	case err := <-done:
-		t.Fatalf("refresh batch ended before the slow reply was released: %v", err)
+		require.FailNowf(t, "refresh batch ended before the slow reply was released", "%v", err)
 	default:
 	}
 }
@@ -776,9 +690,7 @@ func TestAppliedRefreshPublishesShortTTLBeforeBatchCompletes(t *testing.T) {
 // replacement list: inactive records are reclaimed before admission is paced.
 func TestDomainSchedulerReclaimsInactiveCacheAtCapacity(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer socket.Close()
 	var queries atomic.Int32
 	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
@@ -806,9 +718,7 @@ func TestDomainSchedulerReclaimsInactiveCacheAtCapacity(t *testing.T) {
 		name := fmt.Sprintf("old%04d.stale.test", i)
 		d.domains.Observe(name, dnsAnswer(name+".", 300, "203.0.113.1"), "resolved")
 	}
-	if d.domains.Size() != domaincache.MaxRecords {
-		t.Fatalf("seeded cache size = %d, want %d", d.domains.Size(), domaincache.MaxRecords)
-	}
+	require.Equal(t, domaincache.MaxRecords, d.domains.Size(), "seeded cache size")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	go d.runDomains(ctx)
@@ -818,9 +728,7 @@ func TestDomainSchedulerReclaimsInactiveCacheAtCapacity(t *testing.T) {
 	}
 	// The old saturated path admitted exactly one probe per 30 seconds while
 	// stale records held every slot.
-	if got := queries.Load(); got < 2 {
-		t.Fatalf("scheduler admitted %d replacement names immediately, want at least two", got)
-	}
+	require.GreaterOrEqual(t, queries.Load(), int32(2), "scheduler admitted replacement names immediately, want at least two")
 }
 
 // Retention must decide eligibility from live records: a matching child
@@ -836,19 +744,13 @@ func TestRetainScheduledKeepsRecentlyObservedChildren(t *testing.T) {
 	d.domains.ObserveAt("live.parent.test", dnsAnswer("live.parent.test.", 3600, "203.0.113.6"), "observed", now.Add(-11*time.Minute))
 	d.domains.ObserveAt("stale.test", dnsAnswer("stale.test.", 60, "203.0.113.5"), "resolved", now)
 	gen := d.domainGeneration.Load()
-	if gen == nil {
-		t.Fatal("missing domain generation")
-	}
-	if !d.retainScheduled(gen, cfg) {
-		t.Fatal("retention skipped for the current generation")
-	}
+	require.NotNil(t, gen, "missing domain generation")
+	require.True(t, d.retainScheduled(gen, cfg), "retention skipped for the current generation")
 	var names []string
 	for _, r := range d.domains.Snapshot(nil) {
 		names = append(names, r.Name)
 	}
-	if want := []string{"child.parent.test", "live.parent.test"}; !slices.Equal(names, want) {
-		t.Fatalf("retained names = %v, want %v", names, want)
-	}
+	require.Equal(t, []string{"child.parent.test", "live.parent.test"}, names, "retained names")
 }
 
 // A device reply received before a newer resolved answer must keep that
@@ -861,21 +763,15 @@ func TestOlderObservedEmptyAnswerKeepsNewerResolvedAddress(t *testing.T) {
 	newer := time.Now().Add(-time.Second)
 	older := newer.Add(-time.Second)
 	gen := d.domainGeneration.Load()
-	if gen == nil {
-		t.Fatal("missing domain generation")
-	}
+	require.NotNil(t, gen, "missing domain generation")
 	d.commitDomain(gen, d.domains, "race.test", dnsAnswer("race.test.", 30, "203.0.113.9"), "", newer)
 	d.observeDomain("race.test.", new(dns.Msg), older)
 	records := d.domains.Snapshot([]string{"race.test"})
-	if len(records) != 1 || len(records[0].Addresses) != 1 || records[0].Addresses[0].IP != "203.0.113.9" {
-		t.Fatalf("older empty device reply replaced the newer resolved answer: %+v", records)
-	}
-	if !records[0].HadAddresses {
-		t.Fatal("older empty reply cleared the successful-answer state")
-	}
-	if !records[0].CheckedAt.Equal(newer) {
-		t.Fatalf("commit time = %v, want the newer receipt %v", records[0].CheckedAt, newer)
-	}
+	require.Len(t, records, 1, "older empty device reply replaced the newer resolved answer: %+v", records)
+	require.Len(t, records[0].Addresses, 1, "older empty device reply replaced the newer resolved answer: %+v", records)
+	require.Equal(t, "203.0.113.9", records[0].Addresses[0].IP, "older empty device reply replaced the newer resolved answer: %+v", records)
+	require.True(t, records[0].HadAddresses, "older empty reply cleared the successful-answer state")
+	require.True(t, records[0].CheckedAt.Equal(newer), "commit time = %v, want the newer receipt %v", records[0].CheckedAt, newer)
 }
 
 // A reserve address must reach the real rule file when an expiring visible
@@ -910,9 +806,7 @@ func TestReservedAddressPublishedWhenSlotOpens(t *testing.T) {
 	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
 	waitRuleSetIP(t, path, "198.51.100.1", 2*time.Second)
 	waitRuleSetIP(t, path, "203.0.113.77", time.Until(reserveExpiry))
-	if !time.Now().Before(reserveExpiry) {
-		t.Fatal("reserve address was published only after it expired")
-	}
+	require.True(t, time.Now().Before(reserveExpiry), "reserve address was published only after it expired")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		raw, err := os.ReadFile(path)
@@ -921,7 +815,7 @@ func TestReservedAddressPublishedWhenSlotOpens(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("expired reserve address stayed in the rule set")
+	require.FailNow(t, "expired reserve address stayed in the rule set")
 }
 
 // A long original TTL that route journaling left with under a second of life
@@ -949,9 +843,7 @@ func TestDelayedLongTTLReserveWakesPublication(t *testing.T) {
 	d.observeDomain("short.test.", dnsAnswer("short.test.", 300, "203.0.113.79"), reserveAt)
 	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
 	waitRuleSetIP(t, path, "203.0.113.79", time.Until(expiry))
-	if !time.Now().Before(expiry) {
-		t.Fatal("delayed reserve address was published after it expired")
-	}
+	require.True(t, time.Now().Before(expiry), "delayed reserve address was published after it expired")
 }
 
 // With one reclaimed name slot and several missing roots, only one background
@@ -959,9 +851,7 @@ func TestDelayedLongTTLReserveWakesPublication(t *testing.T) {
 // eleven minutes ago, must survive retention, admission and the commit.
 func TestBackgroundAdmissionFillsOneFreedSlot(t *testing.T) {
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var queries atomic.Int32
 	started := make(chan struct{}, 16)
 	release := make(chan struct{})
@@ -1000,27 +890,21 @@ func TestBackgroundAdmissionFillsOneFreedSlot(t *testing.T) {
 	}
 	d.domains.ObserveAt("stale.test", dnsAnswer("stale.test.", 300, "203.0.113.2"), "resolved", now)
 	d.domains.ObserveAt("child.parent.test", dnsAnswer("child.parent.test.", 3600, "203.0.113.77"), "observed", now.Add(-11*time.Minute))
-	if got := d.domains.Size(); got != domaincache.MaxRecords {
-		t.Fatalf("seeded cache size = %d, want %d", got, domaincache.MaxRecords)
-	}
+	require.Equal(t, domaincache.MaxRecords, d.domains.Size(), "seeded cache size")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	go d.runDomains(ctx)
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("scheduler did not dispatch the reclaimed slot")
+		require.FailNow(t, "scheduler did not dispatch the reclaimed slot")
 	}
-	if got := queries.Load(); got != 1 {
-		t.Fatalf("scheduler dispatched %d names for one freed slot", got)
-	}
+	require.Equal(t, int32(1), queries.Load(), "scheduler dispatched names for one freed slot")
 	for range 3 {
 		d.wakeDomains()
 		time.Sleep(30 * time.Millisecond)
 	}
-	if got := queries.Load(); got != 1 {
-		t.Fatalf("waking the scheduler dispatched additional probes: %d", got)
-	}
+	require.Equal(t, int32(1), queries.Load(), "waking the scheduler dispatched additional probes")
 	releaseAll()
 	admitted := ""
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
@@ -1034,24 +918,17 @@ func TestBackgroundAdmissionFillsOneFreedSlot(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if admitted == "" {
-		t.Fatal("the admitted query never committed")
-	}
-	if got := d.domains.Size(); got != domaincache.MaxRecords {
-		t.Fatalf("cache size after commit = %d, want %d", got, domaincache.MaxRecords)
-	}
+	require.NotEmpty(t, admitted, "the admitted query never committed")
+	require.Equal(t, domaincache.MaxRecords, d.domains.Size(), "cache size after commit")
 	child := d.domains.Snapshot([]string{"child.parent.test"})
-	if len(child) != 1 || len(child[0].Addresses) != 1 || child[0].Addresses[0].IP != "203.0.113.77" {
-		t.Fatalf("protected child route did not survive admission: %+v", child)
-	}
-	if len(d.domains.Snapshot([]string{"stale.test"})) != 0 {
-		t.Fatal("stale record survived retention")
-	}
+	require.Len(t, child, 1, "protected child route did not survive admission: %+v", child)
+	require.Len(t, child[0].Addresses, 1, "protected child route did not survive admission: %+v", child)
+	require.Equal(t, "203.0.113.77", child[0].Addresses[0].IP, "protected child route did not survive admission: %+v", child)
+	require.Empty(t, d.domains.Snapshot([]string{"stale.test"}), "stale record survived retention")
 	d.flushDomains()
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json"))
-	if err != nil || !strings.Contains(string(raw), "203.0.113.77") {
-		t.Fatalf("protected child route missing from the rule set: %q, %v", raw, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.77", "protected child route missing from the rule set")
 }
 
 // A failed opening write must not confirm the projection. The startup write
@@ -1090,12 +967,8 @@ func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
 	// Let the startup write succeed before breaking the directory, so the
 	// reported error can only belong to the opening write.
 	waitRuleSetIP(t, path, "198.51.100.1", 400*time.Millisecond)
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.RemoveAll(dir))
+	require.NoError(t, os.WriteFile(dir, []byte("not a directory"), 0o600))
 	deadline := start.Add(950 * time.Millisecond)
 	for {
 		d.domainMu.Lock()
@@ -1104,23 +977,15 @@ func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
 		if failed != "" {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("opening write failure was not reported")
-		}
+		require.False(t, time.Now().After(deadline), "opening write failure was not reported")
 		time.Sleep(5 * time.Millisecond)
 	}
 	// Repair only after the opening write has failed. The retry is paced by the
 	// 100 ms floor and must land before the reserve expires.
-	if err := os.Remove(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(dir))
+	require.NoError(t, os.Mkdir(dir, 0o700))
 	waitRuleSetIP(t, path, "203.0.113.78", time.Until(reserveExpiry))
-	if !time.Now().Before(reserveExpiry) {
-		t.Fatal("retry published the reserve only after it expired")
-	}
+	require.True(t, time.Now().Before(reserveExpiry), "retry published the reserve only after it expired")
 }
 
 // A routine long-TTL completion must not rebuild the rule files ahead of the
@@ -1139,23 +1004,15 @@ func TestLongSuccessCompletionWaitsForPeriodicPublication(t *testing.T) {
 	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
 	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
 	res, ok := d.domains.Reserve("long.test", false)
-	if !ok {
-		t.Fatal("existing name reservation refused")
-	}
+	require.True(t, ok, "existing name reservation refused")
 	gen := d.domainGeneration.Load()
-	if gen == nil {
-		t.Fatal("missing domain generation")
-	}
+	require.NotNil(t, gen, "missing domain generation")
 	d.commitScheduledDomain(gen, res, dnsAnswer("long.test.", 300, "203.0.113.2"), "", time.Now())
 	d.wakeDomains()
 	time.Sleep(200 * time.Millisecond)
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "203.0.113.2") {
-		t.Fatal("routine completion published before the periodic cadence")
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "203.0.113.2", "routine completion published before the periodic cadence")
 	waitRuleSetIP(t, path, "203.0.113.2", 2*time.Second)
 }
 
@@ -1171,14 +1028,13 @@ func TestLateManualDNSResult(t *testing.T) {
 
 	reply := dnsAnswer(name+".", 60, "203.0.113.9")
 	d.commitDomain(old, d.domains, name, reply, "", at)
-	if got := d.domains.Snapshot(nil); len(got) != 0 {
-		t.Fatalf("manual reply from the replaced generation was stored: %+v", got)
-	}
+	require.Empty(t, d.domains.Snapshot(nil), "manual reply from the replaced generation was stored")
 	d.commitDomain(current, d.domains, name, reply, "", at)
-	if got := d.domains.Snapshot(nil); len(got) != 1 || got[0].Name != name ||
-		len(got[0].Addresses) != 1 || got[0].Addresses[0].IP != "203.0.113.9" {
-		t.Fatalf("manual reply from the current generation was not stored: %+v", got)
-	}
+	got := d.domains.Snapshot(nil)
+	require.Len(t, got, 1, "manual reply from the current generation was not stored: %+v", got)
+	require.Equal(t, name, got[0].Name, "manual reply from the current generation was not stored: %+v", got)
+	require.Len(t, got[0].Addresses, 1, "manual reply from the current generation was not stored: %+v", got)
+	require.Equal(t, "203.0.113.9", got[0].Addresses[0].IP, "manual reply from the current generation was not stored: %+v", got)
 }
 
 func TestAbortedDNSCanReserveAgain(t *testing.T) {
@@ -1188,16 +1044,11 @@ func TestAbortedDNSCanReserveAgain(t *testing.T) {
 
 	const name = "cancel.test"
 	res, ok := d.domains.Reserve(name, false)
-	if !ok {
-		t.Fatal("initial reservation refused")
-	}
+	require.True(t, ok, "initial reservation refused")
 	d.commitScheduledDomain(gen, res, nil, "", time.Time{})
-	if got := d.domains.Snapshot(nil); len(got) != 0 {
-		t.Fatalf("canceled query stored a record: %+v", got)
-	}
-	if _, ok := d.domains.Reserve(name, false); !ok {
-		t.Fatal("canceled query blocked the next reservation")
-	}
+	require.Empty(t, d.domains.Snapshot(nil), "canceled query stored a record")
+	_, ok = d.domains.Reserve(name, false)
+	require.True(t, ok, "canceled query blocked the next reservation")
 }
 
 func TestFailedScheduledProbeIsPaced(t *testing.T) {
@@ -1209,20 +1060,14 @@ func TestFailedScheduledProbeIsPaced(t *testing.T) {
 	defer gen.cancel()
 
 	res, ok := d.domains.Reserve(name, false)
-	if !ok {
-		t.Fatal("initial reservation refused")
-	}
+	require.True(t, ok, "initial reservation refused")
 	d.commitScheduledDomain(gen, res, nil, failure, at)
 	records := d.domains.Snapshot([]string{name})
-	if len(records) != 1 || records[0].Error != failure || !records[0].AttemptedAt.Equal(at) {
-		t.Fatalf("scheduled DNS failure or attempt time was not stored: %+v", records)
-	}
-	if domainRefreshDue(records[0], at.Add(29*time.Second)) {
-		t.Fatal("failed probe became eligible before the 30-second retry floor")
-	}
-	if !domainRefreshDue(records[0], at.Add(30*time.Second)) {
-		t.Fatal("failed probe was not eligible at the 30-second retry floor")
-	}
+	require.Len(t, records, 1, "scheduled DNS failure or attempt time was not stored: %+v", records)
+	require.Equal(t, failure, records[0].Error, "scheduled DNS failure or attempt time was not stored: %+v", records)
+	require.True(t, records[0].AttemptedAt.Equal(at), "scheduled DNS failure or attempt time was not stored: %+v", records)
+	require.False(t, domainRefreshDue(records[0], at.Add(29*time.Second)), "failed probe became eligible before the 30-second retry floor")
+	require.True(t, domainRefreshDue(records[0], at.Add(30*time.Second)), "failed probe was not eligible at the 30-second retry floor")
 }
 
 // A result from a replaced configuration generation must release its promise
@@ -1233,21 +1078,14 @@ func TestStaleGenerationCommitReleasesReservation(t *testing.T) {
 	d.live.Store(cfg)
 	d.cfg = cfg
 	old := d.domainGeneration.Load()
-	if old == nil {
-		t.Fatal("missing domain generation")
-	}
+	require.NotNil(t, old, "missing domain generation")
 	res, ok := d.domains.Reserve("generation.test", false)
-	if !ok {
-		t.Fatal("reservation missing")
-	}
+	require.True(t, ok, "reservation missing")
 	d.resetDomainGeneration()
 	d.commitScheduledDomain(old, res, dnsAnswer("generation.test.", 60, "203.0.113.9"), "", time.Now())
-	if got := d.domains.Size(); got != 0 {
-		t.Fatalf("stale generation stored %d records", got)
-	}
-	if _, ok := d.domains.Reserve("generation.test", false); !ok {
-		t.Fatal("stale commit leaked the reservation")
-	}
+	require.Zero(t, d.domains.Size(), "stale generation stored records")
+	_, ok = d.domains.Reserve("generation.test", false)
+	require.True(t, ok, "stale commit leaked the reservation")
 }
 
 // A publication deadline inside the coalescing pause bypasses it; a later
@@ -1268,9 +1106,8 @@ func TestUrgentWriteAtBypassesCoalescingForShortWindow(t *testing.T) {
 		{"no previous flush", time.Time{}, t0.Add(5 * time.Second), now},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := urgentWriteAt(tc.lastFlush, tc.deadline, now); !got.Equal(tc.want) {
-				t.Fatalf("urgentWriteAt = %v, want %v", got, tc.want)
-			}
+			got := urgentWriteAt(tc.lastFlush, tc.deadline, now)
+			require.True(t, got.Equal(tc.want), "urgentWriteAt = %v, want %v", got, tc.want)
 		})
 	}
 }
@@ -1291,9 +1128,8 @@ func TestCapWriteAtRetryFloor(t *testing.T) {
 		{"no failed write", now, time.Time{}, now},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := capWriteAt(tc.at, tc.retryAt); !got.Equal(tc.want) {
-				t.Fatalf("capWriteAt = %v, want %v", got, tc.want)
-			}
+			got := capWriteAt(tc.at, tc.retryAt)
+			require.True(t, got.Equal(tc.want), "capWriteAt = %v, want %v", got, tc.want)
 		})
 	}
 }
@@ -1317,9 +1153,8 @@ func TestSelectOpeningRecomputesShorterWindow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at, until := selectOpening(tc.armedAt, tc.armedTill, tc.freshAt, tc.freshTill, t0, now)
-			if !at.Equal(tc.wantAt) || !until.Equal(tc.wantTill) {
-				t.Fatalf("selectOpening = %v until %v, want %v until %v", at, until, tc.wantAt, tc.wantTill)
-			}
+			require.True(t, at.Equal(tc.wantAt), "selectOpening = %v until %v, want %v until %v", at, until, tc.wantAt, tc.wantTill)
+			require.True(t, until.Equal(tc.wantTill), "selectOpening = %v until %v, want %v until %v", at, until, tc.wantAt, tc.wantTill)
 		})
 	}
 }
@@ -1342,9 +1177,8 @@ func TestOpeningFlushCoalescesWhileReserveLives(t *testing.T) {
 		{"no opening", t0, time.Time{}, time.Time{}, time.Time{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := openingFlushAt(tc.openingAt, tc.openingUntil, tc.lastFlush, now); !got.Equal(tc.want) {
-				t.Fatalf("openingFlushAt = %v, want %v", got, tc.want)
-			}
+			got := openingFlushAt(tc.openingAt, tc.openingUntil, tc.lastFlush, now)
+			require.True(t, got.Equal(tc.want), "openingFlushAt = %v, want %v", got, tc.want)
 		})
 	}
 }
@@ -1366,9 +1200,8 @@ func TestPromotionUrgencyOnlyWhenCadenceMissesDeadline(t *testing.T) {
 		{"no deadline", time.Time{}, time.Time{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := promotionUrgentAt(nextFlush, t0, tc.deadline, now); !got.Equal(tc.want) {
-				t.Fatalf("promotionUrgentAt = %v, want %v", got, tc.want)
-			}
+			got := promotionUrgentAt(nextFlush, t0, tc.deadline, now)
+			require.True(t, got.Equal(tc.want), "promotionUrgentAt = %v, want %v", got, tc.want)
 		})
 	}
 }
@@ -1387,9 +1220,8 @@ func TestObserveDomainCarriesPublicationDeadline(t *testing.T) {
 	deadline := d.domainUrgentAt
 	d.domainUrgentMu.Unlock()
 	want := received.Add(300 * time.Second)
-	if deadline.IsZero() || !deadline.Equal(want) {
-		t.Fatalf("publication deadline = %v, want %v", deadline, want)
-	}
+	require.False(t, deadline.IsZero(), "publication deadline = %v, want %v", deadline, want)
+	require.True(t, deadline.Equal(want), "publication deadline = %v, want %v", deadline, want)
 }
 
 func TestObservedReplyChecksLoadedTerminalAddresses(t *testing.T) {
@@ -1415,13 +1247,11 @@ func TestObservedReplyChecksLoadedTerminalAddresses(t *testing.T) {
 	load := func(records map[string][]string) {
 		t.Helper()
 		for file, data := range compile.DNSRuleSets(cfg, records) {
-			if err := writeFile(dir, file, data, 0o644); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, writeFile(dir, file, data, 0o644))
 		}
-		if restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), raw); !restarted || err != nil {
-			t.Fatalf("load engine: restarted=%v, error=%v", restarted, err)
-		}
+		restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), raw)
+		require.NoError(t, err, "load engine: restarted=%v", restarted)
+		require.True(t, restarted, "load engine: restarted=%v", restarted)
 	}
 	t.Cleanup(func() { _ = d.eng.Close() })
 	load(map[string][]string{"parent.test": {b}, name: {a}})
@@ -1429,24 +1259,23 @@ func TestObservedReplyChecksLoadedTerminalAddresses(t *testing.T) {
 	alias, _ := dns.NewRR(name + ". 300 IN CNAME " + edge)
 	reply.Answer = append(reply.Answer, alias, dnsAnswer(edge, 300, b).Answer[0])
 	route := d.observeDomainReply(name+".", reply, time.Now())
-	if route.Check == nil || route.Check() {
-		t.Fatal("cached IP missing from one active fallback set was admitted")
-	}
+	require.NotNil(t, route.Check, "cached IP missing from one active fallback set was admitted")
+	require.False(t, route.Check(), "cached IP missing from one active fallback set was admitted")
 	load(map[string][]string{name: {a, b}})
-	if route.Check() {
-		t.Fatal("a reply pinned to the old core used the replacement core")
-	}
-	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || !next.Check() {
-		t.Fatal("the current core covers both terminal IPs in both sets")
-	}
+	require.False(t, route.Check(), "a reply pinned to the old core used the replacement core")
+	next := d.observeDomainReply(name+".", reply, time.Now())
+	require.NotNil(t, next.Check, "the current core covers both terminal IPs in both sets")
+	require.True(t, next.Check(), "the current core covers both terminal IPs in both sets")
 	alias.Header().Ttl = 0
-	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || !next.Check() || next.Publish != nil {
-		t.Fatal("a noncacheable but already-covered answer was not ready without a wait")
-	}
+	next = d.observeDomainReply(name+".", reply, time.Now())
+	require.NotNil(t, next.Check, "a noncacheable but already-covered answer was not ready without a wait")
+	require.True(t, next.Check(), "a noncacheable but already-covered answer was not ready without a wait")
+	require.Nil(t, next.Publish, "a noncacheable but already-covered answer was not ready without a wait")
 	reply.Answer = append(reply.Answer, dnsAnswer(edge, 300, "198.51.100.3").Answer[0])
-	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || next.Check() || next.Publish != nil {
-		t.Fatal("an uncovered zero-TTL alias was admitted or would wait for publication")
-	}
+	next = d.observeDomainReply(name+".", reply, time.Now())
+	require.NotNil(t, next.Check, "an uncovered zero-TTL alias was admitted or would wait for publication")
+	require.False(t, next.Check(), "an uncovered zero-TTL alias was admitted or would wait for publication")
+	require.Nil(t, next.Publish, "an uncovered zero-TTL alias was admitted or would wait for publication")
 }
 
 func TestObservedReplyDoesNotWaitForOverLimitOrScope(t *testing.T) {
@@ -1463,10 +1292,10 @@ func TestObservedReplyDoesNotWaitForOverLimitOrScope(t *testing.T) {
 	for i := 1; i <= 33; i++ {
 		reply.Answer = append(reply.Answer, dnsAnswer("ordinary.test.", 300, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
 	}
-	if route := d.observeDomainReply("ordinary.test.", reply, time.Now()); route.Check == nil || route.Check() || route.Publish != nil {
-		t.Fatal("an over-limit answer was admitted or would wait for publication")
-	}
-	if route := d.observeDomainReply("isolated.test.", dnsAnswer("isolated.test.", 300, "198.51.100.1"), time.Now()); route.Check != nil {
-		t.Fatal("the dedicated scope name acquired an ordinary route check")
-	}
+	route := d.observeDomainReply("ordinary.test.", reply, time.Now())
+	require.NotNil(t, route.Check, "an over-limit answer was admitted or would wait for publication")
+	require.False(t, route.Check(), "an over-limit answer was admitted or would wait for publication")
+	require.Nil(t, route.Publish, "an over-limit answer was admitted or would wait for publication")
+	route = d.observeDomainReply("isolated.test.", dnsAnswer("isolated.test.", 300, "198.51.100.1"), time.Now())
+	require.Nil(t, route.Check, "the dedicated scope name acquired an ordinary route check")
 }

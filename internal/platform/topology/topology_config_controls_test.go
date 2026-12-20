@@ -3,6 +3,8 @@ package topology
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -29,9 +31,7 @@ func TestScopedDirectCarrierRequiresItsOwnTarget(t *testing.T) {
 					{ID: "scope-direct", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "scope-port"}},
 				},
 			}
-			if got := scopedDirectCarrier(cfg); got != tt.want {
-				t.Fatalf("scoped direct carrier = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, scopedDirectCarrier(cfg), "scoped direct carrier")
 		})
 	}
 }

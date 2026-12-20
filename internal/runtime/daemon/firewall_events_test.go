@@ -14,14 +14,13 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/require"
 )
 
 func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner) {
 	t.Helper()
 	arp := filepath.Join(t.TempDir(), "arp")
-	if err := os.WriteFile(arp, []byte("IP address HW type Flags HW address Mask Device\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(arp, []byte("IP address HW type Flags HW address Mask Device\n"), 0600))
 	runner := &watchdogRunner{missing: true, applyDelay: 5 * time.Millisecond}
 	d := New(Options{ARPPath: arp, RuleSetDir: t.TempDir(), WatchInterval: interval, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
 	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
@@ -50,15 +49,16 @@ func TestHealthyLegacyFirewallRecordsFW4Check(t *testing.T) {
 	d.cfg.Intercept.Mode = model.InterceptRedirect
 	d.plan.Mode = model.InterceptRedirect
 	runner.missing = false
-	if got := d.FirewallStatus(ctx); got.Backend != model.FirewallBackendIPTables || got.State != "active" || got.LastReconcile != nil {
-		t.Fatalf("expected healthy iptables rules before the first reconciliation: %+v", got)
-	}
+	got := d.FirewallStatus(ctx)
+	require.Equal(t, model.FirewallBackendIPTables, got.Backend, "expected healthy iptables rules before the first reconciliation: %+v", got)
+	require.Equal(t, "active", got.State, "expected healthy iptables rules before the first reconciliation: %+v", got)
+	require.Nil(t, got.LastReconcile, "expected healthy iptables rules before the first reconciliation: %+v", got)
 
 	notifyAndCheckFW4(t, d)
-	if got := d.FirewallStatus(ctx); got.State != "active" || got.LastReconcile == nil || runner.applyCalls != 0 {
-		t.Fatalf("healthy fw4 check should record a reconciliation without reinstalling: state=%s lastReconcile=%v restores=%d",
-			got.State, got.LastReconcile, runner.applyCalls)
-	}
+	got = d.FirewallStatus(ctx)
+	require.Equal(t, "active", got.State, "healthy fw4 check should record a reconciliation without reinstalling")
+	require.NotNil(t, got.LastReconcile, "healthy fw4 check should record a reconciliation without reinstalling")
+	require.Zero(t, runner.applyCalls, "healthy fw4 check should record a reconciliation without reinstalling")
 }
 
 // notifyAndCheckFW4 consumes the synchronous notification without a watchdog goroutine.
@@ -69,7 +69,7 @@ func notifyAndCheckFW4(t *testing.T, d *Daemon) {
 	case trigger := <-d.firewallWake:
 		d.checkFirewallEvent(t.Context(), trigger)
 	default:
-		t.Fatal("NotifyFW4Change did not queue a firewall check")
+		require.FailNow(t, "NotifyFW4Change did not queue a firewall check")
 	}
 }
 
@@ -90,14 +90,12 @@ func testFirewallEventRecovery(t *testing.T, notify func(*Daemon), trigger strin
 		d.mu.Unlock()
 		if restored == 1 {
 			assertFirewallTrigger(t, d, trigger)
-			if logs.Len() != 0 {
-				t.Fatalf("event recovery duplicated into system log: %s", logs.String())
-			}
+			require.Zero(t, logs.Len(), "event recovery duplicated into system log: %s", logs.String())
 			return
 		}
 		select {
 		case <-deadline:
-			t.Fatal("event did not repair firewall before polling")
+			require.FailNow(t, "event did not repair firewall before polling")
 		case <-time.After(time.Millisecond):
 		}
 	}
@@ -120,7 +118,7 @@ func TestWatchdogRecoversWithoutEventSource(t *testing.T) {
 		}
 		select {
 		case <-deadline:
-			t.Fatal("polling fallback did not repair firewall")
+			require.FailNow(t, "polling fallback did not repair firewall")
 		case <-time.After(time.Millisecond):
 		}
 	}
@@ -130,25 +128,19 @@ func TestWatchdogRecoversWithoutEventSource(t *testing.T) {
 func assertFirewallTrigger(t *testing.T, d *Daemon, want string) {
 	t.Helper()
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 {
-		t.Fatalf("expected one recovery event, got %+v", entries)
-	}
+	require.Len(t, entries, 1, "expected one recovery event, got %+v", entries)
 	raw, err := json.Marshal(entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var event struct {
 		Firewall struct {
 			Trigger    string `json:"trigger"`
 			DurationMS *int64 `json:"duration_ms"`
 		}
 	}
-	if err := json.Unmarshal(raw, &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.Firewall.Trigger != want || event.Firewall.DurationMS == nil || *event.Firewall.DurationMS < 5 {
-		t.Fatalf("missing trigger or measured recovery duration: %s", raw)
-	}
+	require.NoError(t, json.Unmarshal(raw, &event))
+	require.Equal(t, want, event.Firewall.Trigger, "missing trigger or measured recovery duration: %s", raw)
+	require.NotNil(t, event.Firewall.DurationMS, "missing trigger or measured recovery duration: %s", raw)
+	require.GreaterOrEqual(t, *event.Firewall.DurationMS, int64(5), "missing trigger or measured recovery duration: %s", raw)
 }
 
 func TestFirewallNotificationsDoNotBlockWithoutConsumer(t *testing.T) {
@@ -163,7 +155,7 @@ func TestFirewallNotificationsDoNotBlockWithoutConsumer(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("event producer blocked")
+		require.FailNow(t, "event producer blocked")
 	}
 }
 
@@ -173,16 +165,13 @@ func TestFirewallEventDoesNotInstallAfterCancellation(t *testing.T) {
 	cancel()
 	d.NotifyFirewallChange()
 	d.runWatchdog(ctx)
-	if d.restored != 0 {
-		t.Fatal("canceled daemon restored firewall")
-	}
+	require.Zero(t, d.restored, "canceled daemon restored firewall")
 }
 
 func TestFirewallEventLeavesStoppedInterceptionAlone(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
 	d.planOn = false
 	d.checkFirewallEvent(context.Background(), "netfilter_hook")
-	if d.restored != 0 || !runner.missing {
-		t.Fatal("event reinstalled stopped interception")
-	}
+	require.Zero(t, d.restored, "event reinstalled stopped interception")
+	require.True(t, runner.missing, "event reinstalled stopped interception")
 }

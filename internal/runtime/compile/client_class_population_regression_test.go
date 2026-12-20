@@ -2,8 +2,10 @@ package compile
 
 import (
 	"net/netip"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -41,9 +43,9 @@ func TestClientClassPopulation(t *testing.T) {
 		wantBases := map[string]string{
 			splitV4: "clients-split", profileV4: "clients-profile-1", profileDual: "clients-profile-1",
 		}
-		if err != nil || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotBases, wantBases) {
-			t.Errorf("inline classes = %+v, bases = %v, error = %v; want %+v, bases = %v", got, gotBases, err, want, wantBases)
-		}
+		assert.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.Equal(t, wantBases, gotBases)
 	})
 
 	t.Run("watched_classes_own_their_output", func(t *testing.T) {
@@ -66,14 +68,13 @@ func TestClientClassPopulation(t *testing.T) {
 			{tag: "clients-off", filename: "clients-off.json", sources: []string{"198.51.100.10/32", "198.51.100.30/32"}},
 			{tag: "clients-split", filename: "clients-split.json"},
 		}
-		if err != nil || !reflect.DeepEqual(got, want) || bases != nil {
-			t.Fatalf("watched classes = %+v, bases = %v, error = %v; want %+v, nil bases", got, bases, err, want)
-		}
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Nil(t, bases)
 		got[0].sources[0] = "198.51.100.99/32"
 		got[1].filename = "other.json"
-		if !reflect.DeepEqual(base, wantBase) || !reflect.DeepEqual(clients, wantClients) {
-			t.Errorf("caller inputs changed: base = %+v, clients = %+v", base, clients)
-		}
+		assert.Equal(t, wantBase, base, "caller inputs changed")
+		assert.Equal(t, wantClients, clients, "caller inputs changed")
 	})
 
 	t.Run("missing_base_rejects_all_output", func(t *testing.T) {
@@ -84,8 +85,8 @@ func TestClientClassPopulation(t *testing.T) {
 		}
 		d := &directRouting{}
 		got, bases, err := d.populateClientClasses(base, clients, true)
-		if got != nil || bases != nil || err == nil || err.Error() != "missing compiled client routing class" {
-			t.Errorf("missing base returned classes = %+v, bases = %v, error = %v; want no output and missing-class error", got, bases, err)
-		}
+		assert.Nil(t, got)
+		assert.Nil(t, bases)
+		assert.EqualError(t, err, "missing compiled client routing class")
 	})
 }

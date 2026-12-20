@@ -1,8 +1,9 @@
 package update
 
 import (
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestWorkerEnvOrdinaryInputs(t *testing.T) {
@@ -26,10 +27,7 @@ func TestWorkerEnvOrdinaryInputs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := workerEnv(base, tc.platform, tc.prefix)
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("workerEnv = %q; want %q", got, tc.want)
-			}
+			require.Equal(t, tc.want, workerEnv(base, tc.platform, tc.prefix), "workerEnv")
 		})
 	}
 }

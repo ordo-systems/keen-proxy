@@ -15,6 +15,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFailoverProbeResolutionAdmission(t *testing.T) {
@@ -82,19 +84,16 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			case tc.reuse:
 				want = retained
 			}
-			if got != want || dials != wantDials {
-				t.Errorf("address, dials = %+v, %d; want %+v, %d", got, dials, want, wantDials)
-			}
-			if tc.cancel && !tc.reuse && !errors.Is(err, cancelCause) {
-				t.Errorf("cancellation cause lost: %v", err)
+			assert.True(t, got == want, "address = %+v, want %+v", got, want)
+			assert.Equal(t, wantDials, dials, "dials")
+			if tc.cancel && !tc.reuse {
+				assert.ErrorIs(t, err, cancelCause, "cancellation cause lost")
 			}
 			assertProbeResolutionCause(t, err, host, tc.wantCause)
 			if tc.clear {
 				retained = probeAddress{}
 			}
-			if d.failover.probeAddr != retained {
-				t.Errorf("retained answer = %+v, want %+v", d.failover.probeAddr, retained)
-			}
+			assert.True(t, d.failover.probeAddr == retained, "retained answer = %+v, want %+v", d.failover.probeAddr, retained)
 		})
 	}
 }
@@ -158,7 +157,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 				case <-received:
 				case <-done:
 				case <-time.After(5 * time.Second):
-					t.Error("probe lookup did not stop")
+					assert.Fail(t, "probe lookup did not stop")
 				}
 			})
 			var routeTime time.Time
@@ -166,14 +165,12 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			case routeTime = <-arrived:
 			case got := <-done:
 				close(received)
-				t.Fatalf("lookup finished before delivering the in-memory reply: %+v, %v", got.addr, got.err)
+				require.FailNowf(t, "lookup finished before delivering the in-memory reply", "%+v, %v", got.addr, got.err)
 			case <-ctx.Done():
-				t.Fatal("lookup did not deliver an in-memory reply")
+				require.FailNow(t, "lookup did not deliver an in-memory reply")
 			}
 			if tc.changeGen || tc.changeDNS {
-				if !d.mu.TryLock() {
-					t.Fatal("protected DNS lookup retained the daemon lock")
-				}
+				require.True(t, d.mu.TryLock(), "protected DNS lookup retained the daemon lock")
 				if tc.changeGen {
 					d.failover.probeTargetGeneration++
 				}
@@ -191,7 +188,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 				select {
 				case <-timer.C:
 				case <-ctx.Done():
-					t.Fatal("route bookkeeping budget exhausted")
+					require.FailNow(t, "route bookkeeping budget exhausted")
 				}
 			}
 			close(release)
@@ -200,11 +197,11 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			case got = <-done:
 				close(received)
 			case <-time.After(5 * time.Second):
-				t.Fatal("lookup did not complete after releasing route bookkeeping")
+				require.FailNow(t, "lookup did not complete after releasing route bookkeeping")
 			}
 			assertProbeResolutionCause(t, got.err, host, tc.wantCause)
-			if tc.cancel && !tc.changeGen && !tc.changeDNS && !errors.Is(got.err, cancelCause) {
-				t.Errorf("cancellation cause lost: %v", got.err)
+			if tc.cancel && !tc.changeGen && !tc.changeDNS {
+				assert.ErrorIs(t, got.err, cancelCause, "cancellation cause lost")
 			}
 			want := probeAddress{resolver: resolver}
 			if tc.changeGen || tc.changeDNS {
@@ -213,30 +210,23 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			retained := d.failover.probeAddr
 			switch {
 			case !tc.wantRetain:
-				if retained != old {
-					t.Errorf("discarded reply changed retained answer to %+v, want %+v", retained, old)
-				}
+				assert.True(t, retained == old, "discarded reply changed retained answer: got %+v, want %+v", retained, old)
 			default:
-				if retained.name != name || retained.ip != resolvedIP || retained.resolver != resolver {
-					t.Errorf("retained answer = %+v; want new answer for %s at %s from current resolver", retained, name, resolvedIP)
-				}
+				assert.Equal(t, name, retained.name, "retained answer = %+v", retained)
+				assert.Equal(t, resolvedIP, retained.ip, "retained answer = %+v", retained)
+				assert.Same(t, resolver, retained.resolver, "retained answer = %+v", retained)
 				if tc.ttl == 0 {
-					if !retained.expires.IsZero() {
-						t.Errorf("zero TTL gained expiry %v", retained.expires)
-					}
+					assert.True(t, retained.expires.IsZero(), "zero TTL gained expiry %v", retained.expires)
 				} else {
 					lifetime := time.Duration(tc.ttl) * time.Second
-					if retained.expires.Before(start.Add(lifetime)) || retained.expires.After(routeTime.Add(lifetime)) {
-						t.Errorf("expiry %v is not from receipt within [%v, %v]", retained.expires, start.Add(lifetime), routeTime.Add(lifetime))
-					}
+					assert.False(t, retained.expires.Before(start.Add(lifetime)), "expiry %v is not from receipt within [%v, %v]", retained.expires, start.Add(lifetime), routeTime.Add(lifetime))
+					assert.False(t, retained.expires.After(routeTime.Add(lifetime)), "expiry %v is not from receipt within [%v, %v]", retained.expires, start.Add(lifetime), routeTime.Add(lifetime))
 				}
 				if tc.wantCause == "" {
 					want = retained
 				}
 			}
-			if got.addr != want {
-				t.Errorf("lookup address = %+v, want %+v", got.addr, want)
-			}
+			assert.True(t, got.addr == want, "lookup address = %+v, want %+v", got.addr, want)
 		})
 	}
 }
@@ -244,14 +234,13 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 func assertProbeResolutionCause(t *testing.T, err error, host, cause string) {
 	t.Helper()
 	if cause == "" {
-		if err != nil {
-			t.Errorf("expected a usable address, got %v", err)
-		}
+		assert.NoError(t, err, "expected a usable address")
 		return
 	}
 	var dnsErr *probeDNSError
-	if !errors.As(err, &dnsErr) || dnsErr.Host != host || dnsErr.Cause == nil || dnsErr.Cause.Error() != cause {
-		t.Errorf("resolution error = %v; want a DNS failure for %s caused by %q", err, host, cause)
+	if assert.ErrorAs(t, err, &dnsErr, "resolution error = %v; want a DNS failure for %s caused by %q", err, host, cause) {
+		assert.Equal(t, host, dnsErr.Host, "resolution error = %v", err)
+		assert.EqualError(t, dnsErr.Cause, cause, "resolution error = %v", err)
 	}
 }
 
@@ -284,7 +273,7 @@ func probeResolutionReply(t *testing.T, name string, ip netip.Addr, ttl uint32) 
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
-				t.Error("in-memory DNS exchange did not stop")
+				assert.Fail(t, "in-memory DNS exchange did not stop")
 			}
 		})
 		go func() {
@@ -296,12 +285,10 @@ func probeResolutionReply(t *testing.T, name string, ip netip.Addr, ttl uint32) 
 				return
 			}
 			q := new(dns.Msg)
-			if err := q.Unpack(buf[:n]); err != nil {
-				t.Errorf("in-memory query could not be decoded: %v", err)
+			if !assert.NoError(t, q.Unpack(buf[:n]), "in-memory query could not be decoded") {
 				return
 			}
-			if !slices.Equal(q.Question, []dns.Question{{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}}) {
-				t.Errorf("in-memory DNS question = %v, want A/IN for %s", q.Question, name)
+			if !assert.Equal(t, []dns.Question{{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}}, q.Question, "in-memory DNS question") {
 				return
 			}
 			r := new(dns.Msg).SetReply(q)
@@ -313,9 +300,7 @@ func probeResolutionReply(t *testing.T, name string, ip netip.Addr, ttl uint32) 
 			if err == nil {
 				_, err = server.Write(reply)
 			}
-			if err != nil {
-				t.Errorf("in-memory DNS reply failed: %v", err)
-			}
+			assert.NoError(t, err, "in-memory DNS reply failed")
 		}()
 		return client, nil
 	}
@@ -376,18 +361,14 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 			if tc.want != nil {
 				want.addr.ip, want.recovery = ip, true
 			}
-			if got != want || (members == nil) != (tc.want == nil) || !slices.Equal(members, tc.want) {
-				t.Errorf("recovery target, members = %+v, %v; want %+v, %v", got, members, want, tc.want)
-			}
-			if d.failover.probeAddr != retained {
-				t.Errorf("recovery changed retained answer to %+v, want %+v", d.failover.probeAddr, retained)
-			}
+			assert.True(t, got == want, "recovery target = %+v, want %+v", got, want)
+			assert.Equal(t, tc.want, members, "recovery members")
+			assert.True(t, d.failover.probeAddr == retained, "recovery changed retained answer: got %+v, want %+v", d.failover.probeAddr, retained)
 			for i := range members {
 				members[i] = "changed by probe cycle"
 			}
-			if !slices.Equal(input, tc.ids) || !slices.Equal(d.failover.chainsLocked()[0].Chain, order) {
-				t.Errorf("recovery members alias probed IDs %v or configured order %v", input, d.failover.chainsLocked()[0].Chain)
-			}
+			assert.Equal(t, tc.ids, input, "recovery members alias probed IDs")
+			assert.Equal(t, order, d.failover.chainsLocked()[0].Chain, "recovery members alias configured order")
 		})
 	}
 }

@@ -10,14 +10,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 // Keys are valid base64 encodings of 32 zero bytes; no real keys are needed.
@@ -51,15 +53,11 @@ clients:
 func compileWith(t *testing.T, phone string) Output {
 	t.Helper()
 	cfg, err := model.Parse([]byte(testYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy", Neighbors: devices.Neighbors{
 		Unique: map[string]devices.ARPBinding{"02:00:00:00:00:10": {IP: netip.MustParseAddr(phone)}},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return out
 }
 
@@ -67,27 +65,17 @@ func compileTest(t *testing.T) Output { return compileWith(t, "192.168.7.104") }
 
 func TestLocalPresetIsNotARoutingRule(t *testing.T) {
 	cfg, err := model.Parse([]byte(testYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	const name = "local-preset-only.example"
 	cfg.LocalPresets = []model.LocalPreset{{ID: "local-list", Name: "Local", Entries: []string{name}}}
 	in := Input{Config: cfg, RuleSetDir: "/var/keenproxy"}
 	local, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(local.SingBox), name) {
-		t.Fatal("an uninstalled local preset changed routing")
-	}
+	require.NoError(t, err)
+	assert.NotContains(t, string(local.SingBox), name, "an uninstalled local preset changed routing")
 	cfg.Groups = append(cfg.Groups, model.Group{Name: "Local", Target: model.TargetBlock, Entries: cfg.LocalPresets[0].Entries})
 	applied, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(applied.SingBox), name) {
-		t.Fatal("copying the preset into a group did not produce a routing rule")
-	}
+	require.NoError(t, err)
+	assert.Contains(t, string(applied.SingBox), name, "copying the preset into a group did not produce a routing rule")
 }
 
 // sing-box must accept the schema, tag references, and WireGuard keys.
@@ -95,20 +83,14 @@ func TestSingBoxAcceptsConfig(t *testing.T) {
 	out := compileTest(t)
 	dir := t.TempDir()
 	for name, raw := range out.RuleSets {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	config := []byte(strings.ReplaceAll(string(out.SingBox), "/var/keenproxy/", dir+"/"))
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, config)
-	if err != nil {
-		t.Fatalf("sing-box could not parse configuration: %v\n%s", err, out.SingBox)
-	}
+	require.NoError(t, err, "sing-box could not parse configuration:\n%s", out.SingBox)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatalf("sing-box rejected configuration: %v\n%s", err, out.SingBox)
-	}
+	require.NoError(t, err, "sing-box rejected configuration:\n%s", out.SingBox)
 	instance.Close()
 }
 
@@ -119,9 +101,7 @@ func TestRuleOrder(t *testing.T) {
 			Final string           `json:"final"`
 		} `json:"route"`
 	}
-	if err := json.Unmarshal(compileTest(t).SingBox, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(compileTest(t).SingBox, &cfg))
 	var got []string
 	for _, r := range cfg.Route.Rules {
 		raw, _ := json.Marshal(r)
@@ -155,12 +135,8 @@ func TestRuleOrder(t *testing.T) {
 		"192.168.7.0/24 group-2 → direct",
 		"192.168.7.0/24  → direct",
 	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("rule order:\n%s\nexpected:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	if cfg.Route.Final != "direct" {
-		t.Errorf("final = %q", cfg.Route.Final)
-	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, "direct", cfg.Route.Final)
 }
 
 func TestPlanFromModel(t *testing.T) {
@@ -169,39 +145,22 @@ func TestPlanFromModel(t *testing.T) {
 	for _, s := range p.Sources {
 		src = append(src, s.String())
 	}
-	if strings.Join(src, ",") != "192.168.7.104/32,192.168.7.0/24" {
-		t.Errorf("Sources = %v", src)
+	assert.Equal(t, "192.168.7.104/32,192.168.7.0/24", strings.Join(src, ","))
+	if assert.Len(t, p.Excluded, 1) {
+		assert.Equal(t, "192.168.7.88", p.Excluded[0].String())
 	}
-	if len(p.Excluded) != 1 || p.Excluded[0].String() != "192.168.7.88" {
-		t.Errorf("Excluded = %v", p.Excluded)
-	}
-	if p.DNSPort != 5354 || !slices.Equal(p.Interfaces, []string{"br0"}) {
-		t.Errorf("plan: %+v", p)
-	}
-	found := false
-	for _, b := range p.Bypass {
-		if b.String() == "203.0.113.10/32" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("WireGuard server address must be in Bypass")
-	}
+	assert.Equal(t, uint16(5354), p.DNSPort)
+	assert.Equal(t, []string{"br0"}, p.Interfaces)
+	assert.Contains(t, p.Bypass, netip.MustParsePrefix("203.0.113.10/32"), "WireGuard server address must be in Bypass")
 }
 
 func TestCompileMultipleIngressInterfaces(t *testing.T) {
 	yaml := strings.Replace(testYAML, "interface: br0", "interface: br0, additional_interfaces: [wg-home, br1]", 1)
 	cfg, err := model.Parse([]byte(yaml))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := out.Plan.Interfaces, []string{"br0", "wg-home", "br1"}; !slices.Equal(got, want) {
-		t.Errorf("Interfaces = %v, want %v", got, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"br0", "wg-home", "br1"}, out.Plan.Interfaces)
 }
 
 func TestCompileEligibleIngressScopesLearnedPolicies(t *testing.T) {
@@ -216,22 +175,12 @@ func TestCompileEligibleIngressScopesLearnedPolicies(t *testing.T) {
 	cfg.Defaults()
 	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors, IngressInterfaces: []string{"br0"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"br0"}; !slices.Equal(out.Plan.Interfaces, want) {
-		t.Fatalf("Interfaces = %v, want %v", out.Plan.Interfaces, want)
-	}
-	if len(out.Plan.SourcesIngress) != 0 {
-		t.Fatalf("learned policy on an ineligible ingress must not install: %+v", out.Plan.SourcesIngress)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"br0"}, out.Plan.Interfaces)
+	assert.Empty(t, out.Plan.SourcesIngress, "learned policy on an ineligible ingress must not install")
 	rules := out.Plan.Render()
-	if strings.Contains(rules, "-i br1 ") {
-		t.Fatalf("ineligible ingress received rules:\n%s", rules)
-	}
-	if !strings.Contains(rules, "-A "+netfilter.ChainDNS+" -i br0 -p udp") {
-		t.Fatalf("eligible ingress lost DNS interception:\n%s", rules)
-	}
+	assert.NotContains(t, rules, "-i br1 ", "ineligible ingress received rules")
+	assert.Contains(t, rules, "-A "+netfilter.ChainDNS+" -i br0 -p udp", "eligible ingress lost DNS interception")
 }
 
 func TestCompileNoEligibleIngressInstallsNothing(t *testing.T) {
@@ -241,17 +190,12 @@ func TestCompileNoEligibleIngressInstallsNothing(t *testing.T) {
 	}
 	cfg.Defaults()
 	out, err := Compile(Input{Config: cfg, IngressInterfaces: []string{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Plan.Interfaces) != 0 || out.Plan.SourceCount() == 0 {
-		t.Fatalf("plan must keep source policy but no ingress: %+v", out.Plan)
-	}
+	require.NoError(t, err)
+	assert.Empty(t, out.Plan.Interfaces, "plan must keep source policy but no ingress")
+	assert.NotZero(t, out.Plan.SourceCount(), "plan must keep source policy but no ingress")
 	rules := out.Plan.Render()
 	for _, forbidden := range []string{"-i ", "KEENPROXY_DNS -i", "REDIRECT --to-ports 7901", "TPROXY"} {
-		if strings.Contains(rules, forbidden) {
-			t.Fatalf("empty eligible ingress rendered %q:\n%s", forbidden, rules)
-		}
+		assert.NotContains(t, rules, forbidden, "empty eligible ingress rendered %q", forbidden)
 	}
 }
 
@@ -274,38 +218,26 @@ func TestCompileRejectsResolvedIngressRuleOverflow(t *testing.T) {
 		Clients:   []model.Client{{Name: "Off", MAC: mac, Mode: model.ModeOff}},
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("configuration must pass the preliminary budget: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "configuration must pass the preliminary budget")
 
 	// Multiple IPv4 addresses for one MAC on one interface stay within budget.
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors(5400)})
-	if err != nil {
-		t.Fatalf("plan within the budget must compile: %v", err)
-	}
-	if got := len(out.Plan.ExcludedIngress); got != 5400 {
-		t.Fatalf("resolved exclusions were truncated: %d", got)
-	}
+	require.NoError(t, err, "plan within the budget must compile")
+	assert.Len(t, out.Plan.ExcludedIngress, 5400, "resolved exclusions were truncated")
 
 	// The same configuration can expand past the budget after address resolution.
-	if _, err := Compile(Input{Config: cfg, Neighbors: neighbors(5500)}); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
-		t.Fatalf("resolved plan over the budget must be rejected: %v", err)
-	}
+	_, err = Compile(Input{Config: cfg, Neighbors: neighbors(5500)})
+	require.ErrorContains(t, err, "firewall rule budget", "resolved plan over the budget must be rejected")
 }
 
 func TestCompileProtectedPrefixes(t *testing.T) {
 	cfg, err := model.Parse([]byte(testYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	protected := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.80/32")}
 	out, err := Compile(Input{Config: cfg, ProtectedPrefixes: protected})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(out.Plan.ProtectedPrefixes, protected) || slices.Contains(out.Plan.Sources, protected[0]) {
-		t.Fatalf("protected destinations must be independent of source policies: %+v", out.Plan)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, protected, out.Plan.ProtectedPrefixes, "protected destinations must be independent of source policies")
+	assert.NotContains(t, out.Plan.Sources, protected[0], "protected destinations must be independent of source policies")
 }
 
 func TestCompileAmbiguousNeighbors(t *testing.T) {
@@ -354,19 +286,21 @@ func TestCompileAmbiguousNeighbors(t *testing.T) {
 			}
 			cfg.Defaults()
 			out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
-			if err != nil {
-				t.Fatal(err)
+			require.NoError(t, err)
+			if len(tc.exclude) == 0 {
+				assert.Empty(t, out.Plan.Excluded)
+			} else {
+				assert.Equal(t, tc.exclude, out.Plan.Excluded)
 			}
-			if !slices.Equal(out.Plan.Excluded, tc.exclude) || !slices.Equal(out.Plan.ExcludedIngress, tc.scoped) ||
-				!slices.Equal(out.Plan.Sources, tc.sources) {
-				t.Fatalf("Excluded=%v, ExcludedIngress=%v, Sources=%v; want %v, %v, %v",
-					out.Plan.Excluded, out.Plan.ExcludedIngress, out.Plan.Sources, tc.exclude, tc.scoped, tc.sources)
+			if len(tc.scoped) == 0 {
+				assert.Empty(t, out.Plan.ExcludedIngress)
+			} else {
+				assert.Equal(t, tc.scoped, out.Plan.ExcludedIngress)
 			}
+			assert.Equal(t, tc.sources, out.Plan.Sources)
 			rules := string(out.RuleSets[classOff+".json"])
 			for _, ip := range []netip.Addr{outsideIP, homeIP, guestIP, offIP, staticIP} {
-				if got := strings.Contains(rules, ip.String()+"/32"); got != slices.Contains(tc.exclude, ip) {
-					t.Errorf("off rule-set has unexpected membership for %v: %s", ip, rules)
-				}
+				assert.Equal(t, slices.Contains(tc.exclude, ip), strings.Contains(rules, ip.String()+"/32"), "off rule-set has unexpected membership for %v: %s", ip, rules)
 			}
 		})
 	}
@@ -390,32 +324,26 @@ func TestCompileAmbiguousOffKeepsOtherIngress(t *testing.T) {
 	cfg.Defaults()
 	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []netfilter.IngressSource{{IP: netip.MustParseAddr(shared), Interface: "br0"}}
-	if len(out.Plan.Excluded) != 0 || !slices.Equal(out.Plan.ExcludedIngress, want) {
-		t.Fatalf("want only %v excluded: %+v", want, out.Plan)
-	}
+	assert.Empty(t, out.Plan.Excluded)
+	assert.Equal(t, want, out.Plan.ExcludedIngress)
 	cidr := shared + "/32"
-	if strings.Contains(string(out.RuleSets[classOff+".json"]), cidr) || !strings.Contains(string(out.RuleSets[classSplit+".json"]), cidr) {
-		t.Fatal("scoped exclusion must not override the positive client class")
-	}
+	assert.NotContains(t, string(out.RuleSets[classOff+".json"]), cidr, "scoped exclusion must not override the positive client class")
+	assert.Contains(t, string(out.RuleSets[classSplit+".json"]), cidr, "scoped exclusion must not override the positive client class")
 	rules := out.Plan.Render()
 	for _, chain := range []string{netfilter.ChainTCP, netfilter.ChainUDP, netfilter.ChainQUIC} {
 		prefix := "-A " + chain
 		home := prefix + " -i br0 -s " + cidr
 		guest := prefix + " -i br1 -s " + cidr
 		bypass := strings.Index(rules, home+" -j RETURN")
-		if bypass < 0 || strings.Index(rules, home+" -p ") <= bypass ||
-			!strings.Contains(rules, guest+" -p ") || strings.Contains(rules, guest+" -j RETURN") ||
-			strings.Contains(rules, prefix+" -s "+cidr+" -j RETURN") {
-			t.Errorf("%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
-		}
+		assert.GreaterOrEqual(t, bypass, 0, "%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
+		assert.Greater(t, strings.Index(rules, home+" -p "), bypass, "%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
+		assert.Contains(t, rules, guest+" -p ", "%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
+		assert.NotContains(t, rules, guest+" -j RETURN", "%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
+		assert.NotContains(t, rules, prefix+" -s "+cidr+" -j RETURN", "%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
 	}
-	if strings.Contains(rules, "-A "+netfilter.ChainDNS+" -i br0 -s "+cidr) {
-		t.Errorf("scoped exclusion must not affect DNS interception:\n%s", rules)
-	}
+	assert.NotContains(t, rules, "-A "+netfilter.ChainDNS+" -i br0 -s "+cidr, "scoped exclusion must not affect DNS interception")
 }
 
 // TestCompilePinnedOffExcludesActiveScopedSource guards the global scope of a
@@ -461,28 +389,18 @@ func TestCompilePinnedOffExcludesActiveScopedSource(t *testing.T) {
 				splitMAC: {IP: pinned, Interface: "br0"},
 			}}
 			out, err := Compile(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members})
-			if err != nil {
-				t.Fatal(err)
+			require.NoError(t, err)
+			assert.Equal(t, []netip.Addr{pinned}, out.Plan.Excluded, "want pinned Off address")
+			assert.Empty(t, out.Plan.ExcludedIngress, "want global exclusion only")
+			if len(tc.sources) == 0 {
+				assert.Empty(t, out.Plan.Sources)
+			} else {
+				assert.Equal(t, tc.sources, out.Plan.Sources)
 			}
-			if !slices.Equal(out.Plan.Excluded, []netip.Addr{pinned}) {
-				t.Fatalf("Excluded = %v, want pinned Off address", out.Plan.Excluded)
-			}
-			if len(out.Plan.ExcludedIngress) != 0 {
-				t.Fatalf("ExcludedIngress = %v, want global exclusion only", out.Plan.ExcludedIngress)
-			}
-			if !slices.Equal(out.Plan.Sources, tc.sources) {
-				t.Fatalf("Sources = %v, want %v", out.Plan.Sources, tc.sources)
-			}
-			if !strings.Contains(string(out.RuleSets[classOff+".json"]), pinned.String()+"/32") {
-				t.Fatalf("Off class lacks %s", pinned)
-			}
+			assert.Contains(t, string(out.RuleSets[classOff+".json"]), pinned.String()+"/32", "Off class lacks %s", pinned)
 			rules := out.Plan.Render()
-			if !strings.Contains(rules, "-s "+pinned.String()+"/32 -j RETURN") {
-				t.Fatalf("firewall lacks global exclusion:\n%s", rules)
-			}
-			if strings.Contains(rules, "-i br0 -s "+pinned.String()+"/32 -j RETURN") {
-				t.Fatalf("scoped exclusion survived:\n%s", rules)
-			}
+			assert.Contains(t, rules, "-s "+pinned.String()+"/32 -j RETURN", "firewall lacks global exclusion")
+			assert.NotContains(t, rules, "-i br0 -s "+pinned.String()+"/32 -j RETURN", "scoped exclusion survived")
 		})
 	}
 }
@@ -499,12 +417,9 @@ func TestCompileConflictingLearnedIPv4DoesNotCreatePositiveOverride(t *testing.T
 	cfg.Defaults()
 	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.Plan.SourceCount() != 0 || strings.Contains(string(out.RuleSets[classSplit+".json"]), "192.0.2.10") {
-		t.Fatalf("conflicting address received a positive override: %+v", out.Plan)
-	}
+	require.NoError(t, err)
+	assert.Zero(t, out.Plan.SourceCount(), "conflicting address received a positive override: %+v", out.Plan)
+	assert.NotContains(t, string(out.RuleSets[classSplit+".json"]), "192.0.2.10", "conflicting address received a positive override")
 }
 
 func TestCompileLearnedPositiveUsesObservedIngress(t *testing.T) {
@@ -522,25 +437,17 @@ func TestCompileLearnedPositiveUsesObservedIngress(t *testing.T) {
 	cfg.Defaults()
 	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []netfilter.IngressSource{{IP: ip, Interface: "br0"}, {IP: ip, Interface: "br1"}}
-	if len(out.Plan.Sources) != 0 || !slices.Equal(out.Plan.SourcesIngress, want) {
-		t.Fatalf("want learned sources only on %v: %+v", want, out.Plan)
-	}
-	if !strings.Contains(string(out.RuleSets[classSplit+".json"]), cidr) {
-		t.Fatal("scoped firewall sources lost the client policy in the engine")
-	}
+	assert.Empty(t, out.Plan.Sources)
+	assert.Equal(t, want, out.Plan.SourcesIngress)
+	assert.Contains(t, string(out.RuleSets[classSplit+".json"]), cidr, "scoped firewall sources lost the client policy in the engine")
 	rules := out.Plan.Render()
 	for _, chain := range []string{netfilter.ChainTCP, netfilter.ChainUDP, netfilter.ChainQUIC} {
 		prefix := "-A " + chain + " -i "
-		hasSource := func(iface string) bool {
-			return strings.Contains(rules, prefix+iface+" -s "+cidr+" ")
-		}
-		if !hasSource("br0") || !hasSource("br1") || hasSource("wg-home") {
-			t.Errorf("%s: learned IPv4 must not intercept on the ARP-less ingress:\n%s", chain, rules)
-		}
+		assert.Contains(t, rules, prefix+"br0 -s "+cidr+" ", "%s: learned IPv4 must intercept on br0", chain)
+		assert.Contains(t, rules, prefix+"br1 -s "+cidr+" ", "%s: learned IPv4 must intercept on br1", chain)
+		assert.NotContains(t, rules, prefix+"wg-home -s "+cidr+" ", "%s: learned IPv4 must not intercept on the ARP-less ingress", chain)
 	}
 }
 
@@ -555,16 +462,10 @@ func TestWireGuardFirewallBypassUsesOnlyIPv4(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			yaml := strings.Replace(testYAML, "endpoint: 203.0.113.10:42820", `endpoint: "`+tc.endpoint+`"`, 1)
 			cfg, err := model.Parse([]byte(yaml))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := out.ServerHosts["fi"]; got != tc.host {
-				t.Errorf("ServerHosts[fi] = %q, want %q", got, tc.host)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.host, out.ServerHosts["fi"])
 			var sb struct {
 				Endpoints []struct {
 					Peers []struct {
@@ -572,23 +473,17 @@ func TestWireGuardFirewallBypassUsesOnlyIPv4(t *testing.T) {
 					} `json:"peers"`
 				} `json:"endpoints"`
 			}
-			if err := json.Unmarshal(out.SingBox, &sb); err != nil {
-				t.Fatal(err)
-			}
-			if len(sb.Endpoints) != 1 || len(sb.Endpoints[0].Peers) != 1 || sb.Endpoints[0].Peers[0].Address != tc.host {
-				t.Errorf("sing-box lost WireGuard peer %q: %+v", tc.host, sb.Endpoints)
+			require.NoError(t, json.Unmarshal(out.SingBox, &sb))
+			if assert.Len(t, sb.Endpoints, 1) && assert.Len(t, sb.Endpoints[0].Peers, 1) {
+				assert.Equal(t, tc.host, sb.Endpoints[0].Peers[0].Address)
 			}
 			for _, prefix := range out.Plan.Bypass {
-				if !prefix.Addr().Is4() {
-					t.Errorf("non-IPv4 prefix in IPv4 firewall bypass: %s", prefix)
-				}
+				assert.True(t, prefix.Addr().Is4(), "non-IPv4 prefix in IPv4 firewall bypass: %s", prefix)
 			}
 			rules := out.Plan.Render()
-			if !strings.Contains(rules, "-A KEENPROXY_TCP -i br0 -s 192.168.7.0/24 -p tcp -j REDIRECT") {
-				t.Fatal("fixture must render interception for the IPv4 network")
-			}
-			if tc.bypass != "" && !strings.Contains(rules, "-A KEENPROXY_TCP -d "+tc.bypass+" -j RETURN\n") {
-				t.Errorf("IPv4 firewall missing peer bypass for %s", tc.bypass)
+			require.Contains(t, rules, "-A KEENPROXY_TCP -i br0 -s 192.168.7.0/24 -p tcp -j REDIRECT", "fixture must render interception for the IPv4 network")
+			if tc.bypass != "" {
+				assert.Contains(t, rules, "-A KEENPROXY_TCP -d "+tc.bypass+" -j RETURN\n", "IPv4 firewall missing peer bypass for %s", tc.bypass)
 			}
 		})
 	}
@@ -596,20 +491,12 @@ func TestWireGuardFirewallBypassUsesOnlyIPv4(t *testing.T) {
 
 func TestPlanFromModelDNSBypassSources(t *testing.T) {
 	cfg, err := model.Parse([]byte("dns: {bypass_sources: [192.168.31.53, 192.168.31.54, 192.168.31.53]}"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := out.Plan.DNSBypassSources
-	if len(got) != 2 || got[0] != netip.MustParseAddr("192.168.31.53") || got[1] != netip.MustParseAddr("192.168.31.54") {
-		t.Fatalf("DNSBypassSources = %v", got)
-	}
-	if out.Plan.SourceCount() != 0 || len(out.Plan.Excluded) != 0 {
-		t.Fatal("DNS bypass must not change participation or device exclusion")
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.31.53"), netip.MustParseAddr("192.168.31.54")}, out.Plan.DNSBypassSources)
+	assert.Zero(t, out.Plan.SourceCount(), "DNS bypass must not change participation or device exclusion")
+	assert.Empty(t, out.Plan.Excluded, "DNS bypass must not change participation or device exclusion")
 }
 
 func joinField(v any) string {
@@ -624,15 +511,10 @@ func joinField(v any) string {
 // Client address changes update rule-set files without changing sing-box configuration.
 func TestAddressChangeKeepsConfig(t *testing.T) {
 	a, b := compileWith(t, "192.168.7.104"), compileWith(t, "192.168.7.120")
-	if string(a.SingBox) != string(b.SingBox) {
-		t.Error("sing-box configuration must not depend on device address")
-	}
+	assert.Equal(t, string(a.SingBox), string(b.SingBox), "sing-box configuration must not depend on device address")
 	name := FullClientRuleSetFilename("fi")
 	full := string(b.RuleSets[name])
-	if !strings.Contains(full, "192.168.7.120/32") || strings.Contains(full, "192.168.7.104") {
-		t.Errorf("%s:\n%s", name, full)
-	}
-	if split := string(b.RuleSets["clients-split.json"]); !strings.Contains(split, noSource) {
-		t.Errorf("empty class must contain a placeholder:\n%s", split)
-	}
+	assert.Contains(t, full, "192.168.7.120/32", "%s", name)
+	assert.NotContains(t, full, "192.168.7.104", "%s", name)
+	assert.Contains(t, string(b.RuleSets["clients-split.json"]), noSource, "empty class must contain a placeholder")
 }

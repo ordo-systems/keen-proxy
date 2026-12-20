@@ -12,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAppliedConfigPublicationRegression(t *testing.T) {
@@ -112,16 +114,20 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
 			t.Cleanup(func() { cancel(context.Canceled) })
 			attempt := &geoUpdate{ctx: ctx, cancel: func(err error) {
-				if got := d.live.Load(); got != next || got.Revision != "fixture:2" ||
-					d.clientName(ip) != "new client" || d.apply.recoveryConfigStale || d.apply.startupBlocked != nil ||
-					!debugLog.Enabled(t.Context(), slog.LevelDebug) || len(d.geoWake)+len(d.subscriptions.subWake) != 0 {
-					t.Error("download cancellation ran outside the committed snapshot or after worker notification")
+				got := d.live.Load()
+				if assert.Same(t, next, got, "download cancellation ran outside the committed snapshot or after worker notification") {
+					assert.Equal(t, "fixture:2", got.Revision, "download cancellation ran outside the committed snapshot or after worker notification")
 				}
+				assert.Equal(t, "new client", d.clientName(ip), "download cancellation ran outside the committed snapshot or after worker notification")
+				assert.False(t, d.apply.recoveryConfigStale, "download cancellation ran outside the committed snapshot or after worker notification")
+				assert.Nil(t, d.apply.startupBlocked, "download cancellation ran outside the committed snapshot or after worker notification")
+				assert.True(t, debugLog.Enabled(t.Context(), slog.LevelDebug), "download cancellation ran outside the committed snapshot or after worker notification")
+				assert.Zero(t, len(d.geoWake)+len(d.subscriptions.subWake), "download cancellation ran outside the committed snapshot or after worker notification")
 				if activation != nil {
 					select {
 					case <-activation:
 					default:
-						t.Error("download cancellation preceded activation notification")
+						assert.Fail(t, "download cancellation preceded activation notification")
 					}
 				}
 				cancel(err)
@@ -131,49 +137,57 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			d.mu.Lock()
 			d.publishAppliedConfigLocked(prev, next, activation, saveErr)
 			d.mu.Unlock()
-			if got := d.live.Load(); got != next || got.Revision != "fixture:2" ||
-				d.Config().Revision != "fixture:2" || d.clientName(ip) != "new client" || d.apply.recoveryConfigStale {
-				t.Error("committed config, revision, or client identity was not published")
+			got := d.live.Load()
+			if assert.Same(t, next, got, "committed config, revision, or client identity was not published") {
+				assert.Equal(t, "fixture:2", got.Revision, "committed config, revision, or client identity was not published")
 			}
-			if tc.first == d.apply.retiredTags["retired"] || d.apply.retiredTags["kept"] ||
-				d.nativeSRSState["new"].ID != "new" || d.nativeSRSState["old"].ID != "" {
-				t.Error("rule-set source or removed connection ownership disagrees with the committed config")
-			}
-			var wantUnsaved *model.Config
+			assert.Equal(t, "fixture:2", d.Config().Revision, "committed config, revision, or client identity was not published")
+			assert.Equal(t, "new client", d.clientName(ip), "committed config, revision, or client identity was not published")
+			assert.False(t, d.apply.recoveryConfigStale, "committed config, revision, or client identity was not published")
+			assert.Equal(t, !tc.first, d.apply.retiredTags["retired"], "rule-set source or removed connection ownership disagrees with the committed config")
+			assert.False(t, d.apply.retiredTags["kept"], "rule-set source or removed connection ownership disagrees with the committed config")
+			assert.Equal(t, "new", d.nativeSRSState["new"].ID, "rule-set source or removed connection ownership disagrees with the committed config")
+			assert.Empty(t, d.nativeSRSState["old"].ID, "rule-set source or removed connection ownership disagrees with the committed config")
 			if tc.saveFailed {
-				wantUnsaved = next
+				assert.Same(t, next, d.apply.unsaved, "deferred persistence or journal level did not follow the committed config")
+			} else {
+				assert.Nil(t, d.apply.unsaved, "deferred persistence or journal level did not follow the committed config")
 			}
-			if d.apply.unsaved != wantUnsaved || !debugLog.Enabled(t.Context(), slog.LevelDebug) {
-				t.Error("deferred persistence or journal level did not follow the committed config")
-			}
+			assert.True(t, debugLog.Enabled(t.Context(), slog.LevelDebug), "deferred persistence or journal level did not follow the committed config")
 			if tc.discardProbe {
-				if d.failover.probeGenerationLocked() != 8 || d.failover.probeAddr != (probeAddress{}) || d.failover.dnsRecovery != (dnsRecovery{}) {
-					t.Error("probe address or recovery evidence survived a change of authority")
-				}
-			} else if d.failover.probeGenerationLocked() != 7 || d.failover.probeAddr != probe || d.failover.dnsRecovery != recovery {
-				t.Error("unchanged probe authority lost its evidence")
+				assert.Equal(t, uint64(8), d.failover.probeGenerationLocked(), "probe address or recovery evidence survived a change of authority")
+				assert.True(t, d.failover.probeAddr == (probeAddress{}), "probe address or recovery evidence survived a change of authority: %+v", d.failover.probeAddr)
+				assert.Equal(t, dnsRecovery{}, d.failover.dnsRecovery, "probe address or recovery evidence survived a change of authority")
+			} else {
+				assert.Equal(t, uint64(7), d.failover.probeGenerationLocked(), "unchanged probe authority lost its evidence")
+				assert.True(t, d.failover.probeAddr == probe, "unchanged probe authority lost its evidence: got %+v, want %+v", d.failover.probeAddr, probe)
+				assert.Equal(t, recovery, d.failover.dnsRecovery, "unchanged probe authority lost its evidence")
 			}
 			if tc.discardHealth {
-				if len(d.failover.health) != 0 || len(d.failover.allDown) != 0 {
-					t.Error("a changed probe target retained old health")
-				}
-			} else if d.failover.healthLocked("kept") != memberHealth || !d.failover.allDown["kept"] {
-				t.Error("unchanged probe target lost its health")
+				assert.Empty(t, d.failover.health, "a changed probe target retained old health")
+				assert.Empty(t, d.failover.allDown, "a changed probe target retained old health")
+			} else {
+				assert.Same(t, memberHealth, d.failover.healthLocked("kept"), "unchanged probe target lost its health")
+				assert.True(t, d.failover.allDown["kept"], "unchanged probe target lost its health")
 			}
-			if d.apply.startupBlocked != nil || d.apply.startupNativeSRSRecovery || d.apply.startupGeoRecovery ||
-				d.geo.activationFailures != 0 || !d.geo.activationNext.IsZero() {
-				t.Error("startup recovery ownership survived publication")
-			}
+			assert.Nil(t, d.apply.startupBlocked, "startup recovery ownership survived publication")
+			assert.False(t, d.apply.startupNativeSRSRecovery, "startup recovery ownership survived publication")
+			assert.False(t, d.apply.startupGeoRecovery, "startup recovery ownership survived publication")
+			assert.Zero(t, d.geo.activationFailures, "startup recovery ownership survived publication")
+			assert.True(t, d.geo.activationNext.IsZero(), "startup recovery ownership survived publication")
 			if tc.cancelDownload {
-				if !errors.Is(context.Cause(ctx), errGeoSuperseded) || d.geoUpdate != nil {
-					t.Error("the obsolete download reservation was not superseded")
-				}
-			} else if context.Cause(ctx) != nil || d.geoUpdate != attempt {
-				t.Error("an unchanged download source lost its in-flight reservation")
+				assert.ErrorIs(t, context.Cause(ctx), errGeoSuperseded, "the obsolete download reservation was not superseded")
+				assert.Nil(t, d.geoUpdate, "the obsolete download reservation was not superseded")
+			} else {
+				assert.NoError(t, context.Cause(ctx), "an unchanged download source lost its in-flight reservation")
+				assert.Same(t, attempt, d.geoUpdate, "an unchanged download source lost its in-flight reservation")
 			}
-			if (len(d.geoWake) == 1) != tc.wakeGeo || len(d.subscriptions.subWake) != 1 {
-				t.Errorf("worker signals = geo:%d subscriptions:%d, want geo wake=%t and one subscription wake", len(d.geoWake), len(d.subscriptions.subWake), tc.wakeGeo)
+			wantGeoWake := 0
+			if tc.wakeGeo {
+				wantGeoWake = 1
 			}
+			assert.Len(t, d.geoWake, wantGeoWake, "worker signals = geo:%d subscriptions:%d, want geo wake=%t and one subscription wake", len(d.geoWake), len(d.subscriptions.subWake), tc.wakeGeo)
+			assert.Len(t, d.subscriptions.subWake, 1, "worker signals = geo:%d subscriptions:%d, want geo wake=%t and one subscription wake", len(d.geoWake), len(d.subscriptions.subWake), tc.wakeGeo)
 
 			// With no configured server hosts there is no resolver call.
 			// Observe the refresh result under its owning mutex before exiting.
@@ -191,7 +205,7 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 				select {
 				case <-tick.C:
 				case <-deadline.C:
-					t.Fatal("connection country refresh did not discard obsolete data")
+					require.FailNow(t, "connection country refresh did not discard obsolete data")
 				}
 			}
 		})

@@ -2,9 +2,10 @@ package model
 
 import (
 	"maps"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestRouterCarrierInterfaceIdentity(t *testing.T) {
@@ -48,12 +49,8 @@ func TestRouterCarrierInterfaceIdentity(t *testing.T) {
 				c.Outbound, c.Endpoint = maps.Clone(c.Outbound), maps.Clone(c.Endpoint)
 				before = &c
 			}
-			if got := carrier.RouterCarrierInterface(); got != tt.want {
-				t.Errorf("carrier interface = %q; want %q", got, tt.want)
-			}
-			if !reflect.DeepEqual(carrier, before) {
-				t.Errorf("carrier changed: %#v; want %#v", carrier, before)
-			}
+			assert.Equal(t, tt.want, carrier.RouterCarrierInterface(), "carrier interface")
+			assert.Equal(t, before, carrier, "carrier changed")
 		})
 	}
 }

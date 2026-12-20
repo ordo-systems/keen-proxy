@@ -5,6 +5,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoJournalsSurviveMalformedFirewallFixture(t *testing.T) {
@@ -14,17 +15,12 @@ func TestDemoJournalsSurviveMalformedFirewallFixture(t *testing.T) {
 	d.startJournals([]byte("{"))
 
 	audit := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(audit) == 0 {
-		t.Fatal("other demo audit entries were not seeded")
-	}
+	require.NotEmpty(t, audit, "other demo audit entries were not seeded")
 	for _, e := range audit {
-		if e.Target == "firewall" {
-			t.Fatalf("malformed fixture produced a firewall entry: %+v", e)
-		}
+		require.NotEqual(t, "firewall", e.Target, "malformed fixture produced a firewall entry: %+v", e)
 	}
 
 	warnings := d.Journal(journal.System).Find(journal.Query{Text: "invalid embedded firewall demo"}, nil).Entries
-	if len(warnings) != 1 || warnings[0].Level != "WARN" {
-		t.Fatalf("expected one fixture warning: %+v", warnings)
-	}
+	require.Len(t, warnings, 1, "expected one fixture warning: %+v", warnings)
+	require.Equal(t, "WARN", warnings[0].Level, "expected one fixture warning: %+v", warnings)
 }

@@ -2,15 +2,14 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/stretchr/testify/require"
 )
 
 type previewResponseDaemon struct {
@@ -81,13 +80,8 @@ func TestSubscriptionPreviewResponseRegression(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.subscriptionPreview(w, r)
 
-			var got, want any
-			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
-				t.Fatal(err)
-			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != tc.status || !reflect.DeepEqual(got, want) {
-				t.Fatalf("preview = status %d, body %s (decode: %v); want status %d, body %s", w.Code, w.Body, err, tc.status, tc.want)
-			}
+			require.Equal(t, tc.status, w.Code, "preview body: %s", w.Body)
+			require.JSONEq(t, tc.want, w.Body.String())
 		})
 	}
 }

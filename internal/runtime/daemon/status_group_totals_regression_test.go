@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStatusCountsEntriesAcrossGroups(t *testing.T) {
@@ -16,7 +17,6 @@ func TestStatusCountsEntriesAcrossGroups(t *testing.T) {
 	// Use only the snapshot, not the fixture's placeholder listener handles.
 	d := &Daemon{cfg: cfg}
 	got := d.Status(t.Context())
-	if got.Groups != 2 || got.Entries != 3 {
-		t.Fatalf("status groups = %d, entries = %d; want 2 groups and 3 entries", got.Groups, got.Entries)
-	}
+	require.Equal(t, 2, got.Groups)
+	require.Equal(t, 3, got.Entries)
 }

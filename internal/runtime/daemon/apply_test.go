@@ -2,13 +2,12 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyBlockedRouterTransportValidationErrors(t *testing.T) {
@@ -29,15 +28,11 @@ func TestApplyBlockedRouterTransportValidationErrors(t *testing.T) {
 		},
 	}}
 	const want = "core rejected connection parameters: check type, required fields, and keys"
-	if err := d.Apply(t.Context(), cfg); err == nil || err.Error() != want {
-		t.Fatalf("Apply returned %v, want %q", err, want)
-	}
+	require.EqualError(t, d.Apply(t.Context(), cfg), want)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.Apply(ctx, cfg); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled Apply returned %v, want %v", err, context.Canceled)
-	}
+	require.ErrorIs(t, d.Apply(ctx, cfg), context.Canceled)
 }
 
 // Apply marks only failures from sing-box object construction, which can quote
@@ -47,13 +42,9 @@ func TestApplyMarksOnlyEngineConstructionErrors(t *testing.T) {
 	holdMemoryLimit(t)
 	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(t.Context(), quietConfig(t)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), quietConfig(t)))
 	certificate := filepath.Join(t.TempDir(), "certificate")
-	if err := os.WriteFile(certificate, []byte("not a certificate"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(certificate, []byte("not a certificate"), 0o600))
 	for _, tc := range []struct {
 		name       string
 		connection []model.Connection
@@ -74,8 +65,14 @@ func TestApplyMarksOnlyEngineConstructionErrors(t *testing.T) {
 			draft.Revision = ""
 			draft.Connections = tc.connection
 			err := d.Apply(t.Context(), draft)
-			if err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, ErrEngineApply) != tc.engine {
-				t.Fatalf("Apply returned %v; want %q, engine construction %t", err, tc.want, tc.engine)
+			require.Error(t, err, "want %q, engine construction %t", tc.want, tc.engine)
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+			}
+			if tc.engine {
+				require.ErrorIs(t, err, ErrEngineApply)
+			} else {
+				require.NotErrorIs(t, err, ErrEngineApply)
 			}
 		})
 	}

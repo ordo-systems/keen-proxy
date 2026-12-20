@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type dnsApplyRunner struct {
@@ -47,15 +49,15 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 			t.Cleanup(d.shutdown)
 			assertDNS := func(code int) {
 				t.Helper()
-				if d.dns == nil {
-					t.Error("DNS listener absent")
+				if !assert.NotNil(t, d.dns, "DNS listener absent") {
 					return
 				}
 				for _, network := range []string{"udp", "tcp"} {
 					c := &dns.Client{Net: network, Timeout: time.Second}
 					r, _, err := c.Exchange(new(dns.Msg).SetQuestion("use-application-dns.net.", dns.TypeAAAA), d.dns.Addr())
-					if err != nil || r.Rcode != code || len(r.Answer) != 0 {
-						t.Errorf("%s: wanted empty %s, got %v (%v)", network, dns.RcodeToString[code], r, err)
+					if assert.NoError(t, err, "%s: wanted empty %s", network, dns.RcodeToString[code]) {
+						assert.Equal(t, code, r.Rcode, "%s: wanted empty %s, got %v", network, dns.RcodeToString[code], r)
+						assert.Empty(t, r.Answer, "%s: wanted empty %s, got %v", network, dns.RcodeToString[code], r)
 					}
 				}
 			}
@@ -63,9 +65,8 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 			d.mu.Lock()
 			blocked, err := d.startLocked(d.runCtx, d.applyLocked)
 			d.mu.Unlock()
-			if err != nil || blocked != nil {
-				t.Fatalf("startup blocked=%t error=%v", blocked != nil, err)
-			}
+			require.NoError(t, err, "startup error")
+			require.Nil(t, blocked, "startup blocked")
 			assertDNS(dns.RcodeNameError)
 			if tc.failure {
 				runner.applyErr, runner.applyErrAt = errors.New("synthetic firewall failure"), tc.failAt
@@ -75,9 +76,7 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 			ruleSetDir := d.opt.RuleSetDir
 			if tc.failRollbackCompile {
 				badDir := filepath.Join(t.TempDir(), "not-a-directory")
-				if err := os.WriteFile(badDir, nil, 0600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(badDir, nil, 0600))
 				runner.beforeRestore = func() {
 					assertDNS(dns.RcodeServerFailure)
 					if runner.applyCalls == 1 {
@@ -85,17 +84,16 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 					}
 				}
 			}
-			if err := d.Apply(t.Context(), next); (err != nil) != tc.failure {
-				t.Fatalf("Apply returned %v", err)
+			err = d.Apply(t.Context(), next)
+			if tc.failure {
+				require.Error(t, err, "Apply")
+			} else {
+				require.NoError(t, err, "Apply")
 			}
 			d.opt.RuleSetDir = ruleSetDir
-			if runner.applyCalls != tc.wantAttempts {
-				t.Fatalf("restore attempts: got %d want %d", runner.applyCalls, tc.wantAttempts)
-			}
+			require.Equal(t, tc.wantAttempts, runner.applyCalls, "restore attempts")
 			if tc.failRollbackCompile {
-				if d.dns != nil {
-					t.Fatal("failed dependency publication left draft DNS listening")
-				}
+				require.Nil(t, d.dns, "failed dependency publication left draft DNS listening")
 				// Full rollback retry now gets the previous sockets up but fails
 				// at firewall installation. Firewall-only recovery must reopen DNS.
 				runner.applyErrAt = 3
@@ -103,9 +101,7 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 				assertDNS(dns.RcodeServerFailure)
 				runner.applyErr = nil
 				d.checkFirewallEvent(t.Context(), "netfilter_hook")
-				if runner.applyCalls != 4 {
-					t.Fatalf("restore attempts: got %d want 4", runner.applyCalls)
-				}
+				require.Equal(t, 4, runner.applyCalls, "restore attempts")
 				assertDNS(dns.RcodeNameError)
 				return
 			} else {
@@ -115,9 +111,7 @@ func TestApplyAdmitsDNSOnlyAfterReadyFirewall(t *testing.T) {
 				runner.applyErr = nil
 				// Reapply the saved policy, not the draft. A failed rollback may
 				// already have assigned cfg without restoring the actual listener.
-				if err := d.Apply(t.Context(), cfg); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, d.Apply(t.Context(), cfg))
 				assertDNS(dns.RcodeNameError)
 			}
 		})

@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +17,8 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func scopedDNSStartFixture(upstream string) *Daemon {
@@ -33,18 +34,15 @@ func scopedDNSStartFixture(upstream string) *Daemon {
 
 func startScopedDNSLoopbackCore(t *testing.T, d *Daemon) {
 	t.Helper()
-	if _, err := d.eng.Apply([]byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"scoped-peer"}]}`)); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply([]byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"scoped-peer"}]}`))
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = d.eng.Close() })
 }
 
 func startScopedDNSUDPFixture(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = pc.Close() })
 	ready := make(chan struct{})
 	s := &dns.Server{PacketConn: pc, Handler: handler, NotifyStartedFunc: func() { close(ready) }}
@@ -54,7 +52,7 @@ func startScopedDNSUDPFixture(t *testing.T, handler dns.HandlerFunc) string {
 	case <-ready:
 		t.Cleanup(func() { _ = s.Shutdown() })
 	case err := <-done:
-		t.Fatalf("start loopback DNS upstream: %v", err)
+		require.FailNowf(t, "start loopback DNS upstream", "%v", err)
 	}
 	return pc.LocalAddr().String()
 }
@@ -63,9 +61,8 @@ func scopedDNSExchange(t *testing.T, addr, transport, name string, qtype uint16,
 	t.Helper()
 	q := new(dns.Msg).SetQuestion(name, qtype)
 	r, _, err := (&dns.Client{Net: transport, Timeout: 2 * time.Second}).ExchangeContext(t.Context(), q, addr)
-	if err != nil || r.Rcode != rcode {
-		t.Fatalf("%s %s: want %s, got %v (%v)", transport, name, dns.RcodeToString[rcode], r, err)
-	}
+	require.NoError(t, err, "%s %s", transport, name)
+	require.Equal(t, rcode, r.Rcode, "%s %s: want %s, got %v", transport, name, dns.RcodeToString[rcode], r)
 	return r
 }
 
@@ -79,8 +76,7 @@ func TestScopedDNSStartRoutesAndPreservesOrdinaryPolicy(t *testing.T) {
 				record = name + " 300 IN HTTPS 1 . alpn=h2 ech=AAE= ipv4hint=" + ip
 			}
 			rr, err := dns.NewRR(record)
-			if err != nil {
-				t.Error(err)
+			if !assert.NoError(t, err) {
 				return
 			}
 			r.Answer = []dns.RR{rr}
@@ -104,16 +100,12 @@ func TestScopedDNSStartRoutesAndPreservesOrdinaryPolicy(t *testing.T) {
 			return dnsfront.AnswerRoute{}
 		},
 	}
-	if err := d.startScopedDNS(cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.startScopedDNS(cfg))
 	t.Cleanup(d.closeScopedDNSLocked)
 	addr := d.dnsScoped.Addr()
 	const scopedName = "api.work.test."
 	r := scopedDNSExchange(t, addr, "udp", scopedName, dns.TypeA, dns.RcodeServerFailure)
-	if len(r.Answer) != 0 {
-		t.Fatalf("suspended admission returned answers: %v", r)
-	}
+	require.Empty(t, r.Answer, "suspended admission returned answers")
 	d.dnsAdmission.Resume()
 	for _, transport := range []string{"udp", "tcp"} {
 		for _, tc := range []struct{ name, ip string }{
@@ -122,20 +114,16 @@ func TestScopedDNSStartRoutesAndPreservesOrdinaryPolicy(t *testing.T) {
 			{"blocked.work.test.", "0.0.0.0"},
 		} {
 			r := scopedDNSExchange(t, addr, transport, tc.name, dns.TypeA, dns.RcodeSuccess)
-			if len(r.Answer) != 1 {
-				t.Fatalf("%s %s: want one A record, got %v", transport, tc.name, r.Answer)
-			}
-			if a, ok := r.Answer[0].(*dns.A); !ok || a.A.String() != tc.ip {
-				t.Fatalf("%s %s: want A %s, got %v", transport, tc.name, tc.ip, r.Answer[0])
-			}
+			require.Len(t, r.Answer, 1, "%s %s: want one A record", transport, tc.name)
+			a, ok := r.Answer[0].(*dns.A)
+			require.True(t, ok, "%s %s: want A %s, got %v", transport, tc.name, tc.ip, r.Answer[0])
+			require.Equal(t, tc.ip, a.A.String(), "%s %s", transport, tc.name)
 		}
 	}
 	observationsMu.Lock()
 	got := slices.Clone(observed)
 	observationsMu.Unlock()
-	if want := []string{"notwork.test.", "notwork.test."}; !slices.Equal(got, want) {
-		t.Errorf("ordinary observer saw %v, want %v", got, want)
-	}
+	assert.Equal(t, []string{"notwork.test.", "notwork.test."}, got, "ordinary observer")
 	for _, tc := range []struct {
 		name    string
 		wantECH bool
@@ -145,18 +133,13 @@ func TestScopedDNSStartRoutesAndPreservesOrdinaryPolicy(t *testing.T) {
 		{"notwork.test.", true},
 	} {
 		r := scopedDNSExchange(t, addr, "tcp", tc.name, dns.TypeHTTPS, dns.RcodeSuccess)
-		if len(r.Answer) != 1 {
-			t.Fatalf("%s: want one HTTPS record, got %v", tc.name, r.Answer)
-		}
+		require.Len(t, r.Answer, 1, "%s: want one HTTPS record", tc.name)
 		https, ok := r.Answer[0].(*dns.HTTPS)
-		if !ok {
-			t.Fatalf("%s: want HTTPS, got %v", tc.name, r.Answer[0])
-		}
+		require.True(t, ok, "%s: want HTTPS, got %v", tc.name, r.Answer[0])
 		hasECH := slices.ContainsFunc(https.Value, func(p dns.SVCBKeyValue) bool { return p.Key() == dns.SVCB_ECHCONFIG })
 		hasALPN := slices.ContainsFunc(https.Value, func(p dns.SVCBKeyValue) bool { return p.Key() == dns.SVCB_ALPN })
-		if hasECH != tc.wantECH || !hasALPN {
-			t.Errorf("%s: want ECH=%t with ALPN retained, got %v", tc.name, tc.wantECH, https.Value)
-		}
+		assert.Equal(t, tc.wantECH, hasECH, "%s: ECH presence in %v", tc.name, https.Value)
+		assert.True(t, hasALPN, "%s: ALPN should be retained in %v", tc.name, https.Value)
 	}
 }
 
@@ -164,43 +147,34 @@ func TestScopedDNSStartBindConflictAndRecovery(t *testing.T) {
 	cfg := dnsfront.Config{DropAAAA: true}
 	t.Run("no scope", func(t *testing.T) {
 		d := &Daemon{cfg: &model.Config{}}
-		if err := d.startScopedDNS(cfg); err != nil || d.dnsScoped != nil || d.dnsScopeResolver != nil {
-			t.Fatalf("unconfigured scope started DNS: %v", err)
-		}
+		require.NoError(t, d.startScopedDNS(cfg))
+		require.Nil(t, d.dnsScoped, "unconfigured scope started DNS")
+		require.Nil(t, d.dnsScopeResolver, "unconfigured scope started DNS resolver")
 	})
 	t.Run("TCP conflict releases UDP and allows retry", func(t *testing.T) {
 		packet, stream := listenDNSPair(t)
 		defer stream.Close()
-		if err := packet.Close(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, packet.Close())
 		addr := stream.Addr().String()
 		d := scopedDNSStartFixture("udp://127.0.0.1:1")
 		d.cfg.OpenWrtScope.DNSListen = addr
 		err := d.startScopedDNS(cfg)
 		var op *net.OpError
-		if !errors.Is(err, errScopedDNSListener) || !isScopedBindConflict(err, d.cfg.OpenWrtScope) ||
-			!errors.As(err, &op) || op.Net != "tcp4" {
-			t.Fatalf("expected a classified TCP bind conflict, got %v", err)
-		}
-		if d.dnsScoped != nil || d.dnsScopeResolver != nil {
-			t.Fatal("failed start published a partial DNS scope")
-		}
+		require.ErrorIs(t, err, errScopedDNSListener, "expected a classified TCP bind conflict")
+		require.True(t, isScopedBindConflict(err, d.cfg.OpenWrtScope), "expected a classified TCP bind conflict, got %v", err)
+		require.ErrorAs(t, err, &op)
+		require.Equal(t, "tcp4", op.Net)
+		require.Nil(t, d.dnsScoped, "failed start published a partial DNS scope")
+		require.Nil(t, d.dnsScopeResolver, "failed start published a partial DNS scope")
 		check, err := net.ListenPacket("udp4", addr)
-		if err != nil {
-			t.Fatalf("TCP bind failure left UDP occupied: %v", err)
-		}
+		require.NoError(t, err, "TCP bind failure left UDP occupied")
 		_ = check.Close()
 		_ = stream.Close()
-		if err := d.startScopedDNS(cfg); err != nil {
-			t.Fatalf("retry after port was released: %v", err)
-		}
+		require.NoError(t, d.startScopedDNS(cfg), "retry after port was released")
 		t.Cleanup(d.closeScopedDNSLocked)
 		for _, transport := range []string{"udp", "tcp"} {
 			r := scopedDNSExchange(t, addr, transport, "work.test.", dns.TypeAAAA, dns.RcodeSuccess)
-			if len(r.Answer) != 0 {
-				t.Errorf("%s: expected AAAA suppression after retry, got %v", transport, r)
-			}
+			assert.Empty(t, r.Answer, "%s: expected AAAA suppression after retry", transport)
 		}
 	})
 }
@@ -210,17 +184,13 @@ func TestScopedDNSStartPreventsFallbackToOrdinaryListener(t *testing.T) {
 	nonTLS := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(nonTLS.Close)
 	encrypted, err := model.ParseUpstream("tls://" + strings.TrimPrefix(nonTLS.URL, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, path := range []string{"cold open", "already bound"} {
 		t.Run(path, func(t *testing.T) {
 			ordinary := dnsfront.New(dnsfront.Config{
 				Listen: "127.0.0.1:0", Blocked: func(string) bool { return true },
 			})
-			if err := ordinary.Start(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, ordinary.Start())
 			t.Cleanup(func() { _ = ordinary.Close() })
 			d := scopedDNSStartFixture("udp://127.0.0.1:1")
 			var plaintextAttempts atomic.Int32
@@ -236,14 +206,11 @@ func TestScopedDNSStartPreventsFallbackToOrdinaryListener(t *testing.T) {
 				d.dns = ordinary
 				cfg.Listen = "127.0.0.1:0"
 			}
-			if err := d.startScopedDNS(cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.startScopedDNS(cfg))
 			t.Cleanup(d.closeScopedDNSLocked)
 			r := scopedDNSExchange(t, d.dnsScoped.Addr(), "udp", "outside.test.", dns.TypeA, dns.RcodeServerFailure)
-			if len(r.Answer) != 0 || plaintextAttempts.Load() != 0 {
-				t.Fatalf("scoped frontend sent plaintext DNS back to the ordinary frontend: %v", r)
-			}
+			require.Empty(t, r.Answer, "scoped frontend sent plaintext DNS back to the ordinary frontend")
+			require.Zero(t, plaintextAttempts.Load(), "scoped frontend sent plaintext DNS back to the ordinary frontend")
 		})
 	}
 }
@@ -262,14 +229,10 @@ func TestScopedDNSStartCloseCancelsPendingQuery(t *testing.T) {
 	cfg := dnsfront.Config{Listen: "127.0.0.1:0", Admission: &d.dnsAdmission, DropAAAA: true}
 	d.dnsAdmission.Resume()
 	d.dns = dnsfront.New(cfg)
-	if err := d.dns.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.dns.Start())
 	ordinaryAddr := d.dns.Addr()
 	t.Cleanup(d.closeDNSLocked)
-	if err := d.startScopedDNS(cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.startScopedDNS(cfg))
 	addr := d.dnsScoped.Addr()
 	result := make(chan *dns.Msg, 1)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -287,36 +250,30 @@ func TestScopedDNSStartCloseCancelsPendingQuery(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(cancelBudget):
-		t.Fatal("scoped query did not reach the selected upstream")
+		require.FailNow(t, "scoped query did not reach the selected upstream")
 	}
 	shutdownStarted := time.Now()
-	if elapsed := shutdownStarted.Sub(queryStarted); elapsed >= cancelBudget {
-		t.Fatalf("scoped query reached the upstream too late to test cancellation: %s", elapsed)
-	}
+	require.Less(t, shutdownStarted.Sub(queryStarted), cancelBudget, "scoped query reached the upstream too late to test cancellation")
 	d.closeScopedDNSLocked()
-	if elapsed := time.Since(queryStarted); elapsed >= cancelBudget {
-		t.Errorf("scoped shutdown did not cancel the pending query within %s of query start (%s total, %s before shutdown)",
-			cancelBudget, elapsed, shutdownStarted.Sub(queryStarted))
-	}
+	assert.Less(t, time.Since(queryStarted), cancelBudget,
+		"scoped shutdown did not cancel the pending query within %s of query start (%s before shutdown)",
+		cancelBudget, shutdownStarted.Sub(queryStarted))
 	select {
 	case r := <-result:
 		// Retirement can close the stream or report SERVFAIL before closing it.
-		if r != nil && (r.Rcode != dns.RcodeServerFailure || len(r.Answer) != 0) {
-			t.Errorf("retired scoped stream returned more than an empty SERVFAIL: %v", r)
+		if r != nil {
+			assert.Equal(t, dns.RcodeServerFailure, r.Rcode, "retired scoped stream returned unexpected rcode: %v", r)
+			assert.Empty(t, r.Answer, "retired scoped stream returned answers: %v", r)
 		}
 	case <-time.After(2 * time.Second):
-		t.Error("retired scoped stream remained open")
+		assert.Fail(t, "retired scoped stream remained open")
 	}
 	d.cfg.OpenWrtScope.DNSListen = addr
-	if err := d.startScopedDNS(cfg); err != nil {
-		t.Fatalf("reopen scoped listener: %v", err)
-	}
+	require.NoError(t, d.startScopedDNS(cfg), "reopen scoped listener")
 	for _, transport := range []string{"udp", "tcp"} {
 		for _, listen := range []string{ordinaryAddr, addr} {
 			r := scopedDNSExchange(t, listen, transport, "work.test.", dns.TypeAAAA, dns.RcodeSuccess)
-			if len(r.Answer) != 0 {
-				t.Errorf("%s at %s: want empty AAAA response, got %v", transport, listen, r)
-			}
+			assert.Empty(t, r.Answer, "%s at %s: want empty AAAA response", transport, listen)
 		}
 	}
 }

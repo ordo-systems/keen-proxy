@@ -11,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTVerifyWithChangingNeighbors(t *testing.T) {
@@ -20,9 +21,7 @@ func TestNFTVerifyWithChangingNeighbors(t *testing.T) {
 	inventoryPath, livePath := filepath.Join(dir, "inventory.json"), filepath.Join(dir, "live.json")
 	write := func(t *testing.T, path, raw string, mode os.FileMode) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(raw), mode); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(path, []byte(raw), mode))
 	}
 	const config = `firewall: {backend: nftables}
 lan: {interface: br-lan}
@@ -84,8 +83,10 @@ esac
 			write(t, inventoryPath, tc.inventory, 0o600)
 			write(t, livePath, tc.live, 0o600)
 			err := inspectNFT(t.Context(), path, tc.arp, rules, true, readTopology)
-			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
-				t.Fatalf("verify-nft with synthetic live snapshot: error = %v, want %q", err, tc.wantError)
+			if tc.wantError == "" {
+				require.NoError(t, err, "verify-nft with synthetic live snapshot")
+			} else {
+				require.ErrorContains(t, err, tc.wantError, "verify-nft with synthetic live snapshot")
 			}
 			assertUntouched(t, path, config)
 			assertAbsent(t, rules)
@@ -94,9 +95,7 @@ esac
 
 	t.Run("preflight uses current neighbor", func(t *testing.T) {
 		write(t, inventoryPath, inventory, 0o600)
-		if err := inspectNFT(t.Context(), path, currentARP, rules, false, readTopology); err != nil {
-			t.Fatalf("check-nft did not dry-run the current ARP plan: %v", err)
-		}
+		require.NoError(t, inspectNFT(t.Context(), path, currentARP, rules, false, readTopology), "check-nft did not dry-run the current ARP plan")
 		assertAbsent(t, rules)
 	})
 
@@ -104,17 +103,15 @@ esac
 		write(t, inventoryPath, inventory, 0o600)
 		write(t, livePath, live, 0o600)
 		accepted, err := dryRunOutput(path, installedARP, rules, false, readTopology)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		fw := netfilter.NewFirewall()
-		if failure := fw.Check(t.Context(), accepted.Plan); failure != nil {
-			t.Fatalf("installed snapshot does not match the accepted plan: %+v", failure)
-		}
+		failure := fw.Check(t.Context(), accepted.Plan)
+		require.Nil(t, failure, "installed snapshot does not match the accepted plan")
 		write(t, livePath, strings.Replace(live, `"right":"192.0.2.10"`, `"right":"192.0.2.20"`, 1), 0o600)
-		if failure := fw.Check(t.Context(), accepted.Plan); failure == nil || failure.Reason != "nft_hook_drift" || failure.Chain != "tcp_redirect" {
-			t.Fatalf("daemon check of same-count source drift: %+v", failure)
-		}
+		failure = fw.Check(t.Context(), accepted.Plan)
+		require.NotNil(t, failure, "daemon check of same-count source drift")
+		require.Equal(t, "nft_hook_drift", failure.Reason, "daemon check of same-count source drift: %+v", failure)
+		require.Equal(t, "tcp_redirect", failure.Chain, "daemon check of same-count source drift: %+v", failure)
 	})
 }
 

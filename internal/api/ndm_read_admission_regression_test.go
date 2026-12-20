@@ -4,9 +4,11 @@ import (
 	"context"
 	"io"
 	"os/exec"
-	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReadNDMAdmission(t *testing.T) {
@@ -36,31 +38,24 @@ func TestReadNDMAdmission(t *testing.T) {
 			var commandCtx context.Context
 			calls := 0
 			got := readNDM(ctx, tc.command, func(child context.Context, program string, args ...string) *exec.Cmd {
-				if !tc.dispatch {
-					t.Fatalf("rejected request reached dispatch: %q %v", program, args)
-				}
+				require.True(t, tc.dispatch, "rejected request reached dispatch: %q %v", program, args)
 				calls++
 				commandCtx = child
-				if program != "/bin/ndmc" || !slices.Equal(args, []string{"-c", tc.command}) {
-					t.Errorf("unexpected dispatch: %q %v", program, args)
-				}
-				if gotDeadline, ok := child.Deadline(); !ok || !gotDeadline.Equal(deadline) || child.Err() != nil {
-					t.Errorf("dispatch lost the active request deadline: deadline=%v err=%v", gotDeadline, child.Err())
-				}
+				assert.Equal(t, "/bin/ndmc", program, "unexpected dispatch: %q %v", program, args)
+				assert.Equal(t, []string{"-c", tc.command}, args, "unexpected dispatch: %q %v", program, args)
+				gotDeadline, ok := child.Deadline()
+				assert.True(t, ok, "dispatch lost the active request deadline: deadline=%v err=%v", gotDeadline, child.Err())
+				assert.True(t, gotDeadline.Equal(deadline), "dispatch lost the active request deadline: deadline=%v err=%v", gotDeadline, child.Err())
+				assert.NoError(t, child.Err(), "dispatch lost the active request deadline: deadline=%v", gotDeadline)
 				// Preassigned output makes StdoutPipe reject before creating a
 				// descriptor. The fake has no executable and never starts.
 				return &exec.Cmd{Stdout: io.Discard}
 			})
-			if got != nil {
-				t.Errorf("unavailable output = %q, want nil", got)
-			}
+			assert.Nil(t, got, "unavailable output = %q", got)
 			if tc.dispatch {
-				if calls != 1 {
-					t.Fatalf("dispatch calls = %d, want 1", calls)
-				}
-				if commandCtx.Err() != context.Canceled || ctx.Err() != nil {
-					t.Errorf("command scope must end without canceling the request: child=%v parent=%v", commandCtx.Err(), ctx.Err())
-				}
+				require.Equal(t, 1, calls, "dispatch calls")
+				assert.Same(t, context.Canceled, commandCtx.Err(), "command scope must end without canceling the request")
+				assert.NoError(t, ctx.Err(), "command scope must end without canceling the request")
 			}
 		})
 	}

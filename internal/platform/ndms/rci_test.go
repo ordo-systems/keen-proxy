@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -72,40 +74,36 @@ func TestReadSnapshot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
-					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-				}
+				assert.Equal(t, http.MethodGet, r.Method, "unexpected request: %s %s", r.Method, r.URL)
+				assert.Empty(t, r.URL.RawQuery, "unexpected request: %s %s", r.Method, r.URL)
+				assert.Empty(t, r.Header.Get("Authorization"), "unexpected request: %s %s", r.Method, r.URL)
 				switch r.URL.Path {
 				case CatalogPath:
 					_, _ = w.Write([]byte(tc.catalog))
 				case HotspotPath:
 					_, _ = w.Write([]byte(tc.hotspot))
 				default:
-					t.Errorf("unexpected RCI path: %s", r.URL.Path)
+					assert.Failf(t, "unexpected RCI path", "%s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
 				}
 			}))
 			defer server.Close()
 
 			snapshot, reason := ReadSnapshot(context.Background(), NewHTTPClient(), server.URL)
-			if reason != tc.reason {
-				t.Fatalf("reason = %q, want %q", reason, tc.reason)
-			}
+			require.Equal(t, tc.reason, reason)
 			if tc.name == "known" {
 				wantPolicies := []Policy{{ID: "Policy0", Name: "Selected"}, {ID: "Policy1", Name: "Other"}}
-				if !reflect.DeepEqual(snapshot.Policies, wantPolicies) {
-					t.Fatalf("policies = %+v, want %+v", snapshot.Policies, wantPolicies)
-				}
+				require.Equal(t, wantPolicies, snapshot.Policies)
 				wantHosts := map[string]string{
 					"02:00:00:00:00:01": "Policy0",
 					"02:00:00:00:00:02": "",
 				}
-				if !reflect.DeepEqual(snapshot.Hosts, wantHosts) {
-					t.Fatalf("hosts = %+v, want %+v", snapshot.Hosts, wantHosts)
-				}
+				require.Equal(t, wantHosts, snapshot.Hosts)
 			}
-			if tc.name == "empty" && (snapshot.Policies == nil || len(snapshot.Policies) != 0 || len(snapshot.Hosts) != 0) {
-				t.Fatalf("empty snapshot = %+v", snapshot)
+			if tc.name == "empty" {
+				require.NotNil(t, snapshot.Policies, "empty snapshot = %+v", snapshot)
+				require.Empty(t, snapshot.Policies, "empty snapshot = %+v", snapshot)
+				require.Empty(t, snapshot.Hosts, "empty snapshot = %+v", snapshot)
 			}
 		})
 	}
@@ -120,9 +118,7 @@ func TestReadSnapshotSharedDeadlineAndCancellation(t *testing.T) {
 	var bodies []*trackingBody
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		deadline, ok := req.Context().Deadline()
-		if !ok {
-			t.Fatal("request missing snapshot deadline")
-		}
+		require.True(t, ok, "request missing snapshot deadline")
 		deadlines = append(deadlines, deadline)
 		reqCtxs = append(reqCtxs, req.Context())
 		if len(deadlines) == 1 {
@@ -139,30 +135,23 @@ func TestReadSnapshotSharedDeadlineAndCancellation(t *testing.T) {
 	})}
 
 	got, reason := ReadSnapshot(ctx, client, "http://snapshot.invalid")
-	if reason != ReasonRead || got.Policies != nil || got.Hosts != nil {
-		t.Fatalf("got = (%+v, %q), want empty snapshot with %q", got, reason, ReasonRead)
-	}
-	if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
-		t.Fatalf("requests did not share one deadline: %v", deadlines)
-	}
+	require.Equal(t, ReasonRead, reason, "got = (%+v, %q)", got, reason)
+	require.Nil(t, got.Policies, "got = (%+v, %q)", got, reason)
+	require.Nil(t, got.Hosts, "got = (%+v, %q)", got, reason)
+	require.Len(t, deadlines, 2, "requests did not share one deadline: %v", deadlines)
+	require.True(t, deadlines[0].Equal(deadlines[1]), "requests did not share one deadline: %v", deadlines)
 	for i, c := range reqCtxs {
-		if c.Err() != context.Canceled {
-			t.Errorf("request %d context err = %v, want canceled", i+1, c.Err())
-		}
+		assert.Same(t, context.Canceled, c.Err(), "request %d context err", i+1)
 	}
 	for i, b := range bodies {
-		if b.closes != 1 {
-			t.Errorf("body %d closes = %d, want 1", i+1, b.closes)
-		}
+		assert.Equal(t, 1, b.closes, "body %d closes", i+1)
 	}
 }
 
 func TestNewHTTPClientNoProxyOrRedirect(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	client := NewHTTPClient()
-	if client.Transport.(*http.Transport).Proxy != nil {
-		t.Fatal("transport must not consult environment proxies")
-	}
+	require.Nil(t, client.Transport.(*http.Transport).Proxy, "transport must not consult environment proxies")
 	for _, tc := range []struct {
 		status int
 		reason string
@@ -176,17 +165,13 @@ func TestNewHTTPClientNoProxyOrRedirect(t *testing.T) {
 	} {
 		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != CatalogPath {
-					t.Errorf("followed redirect or read after failure: %s", r.URL.Path)
-				}
+				assert.Equal(t, CatalogPath, r.URL.Path, "followed redirect or read after failure")
 				w.Header().Set("Location", "/redirect")
 				w.WriteHeader(tc.status)
 			}))
 			defer server.Close()
 			_, reason := ReadSnapshot(context.Background(), client, server.URL)
-			if reason != tc.reason {
-				t.Errorf("HTTP %d: reason = %q, want %q", tc.status, reason, tc.reason)
-			}
+			assert.Equal(t, tc.reason, reason, "HTTP %d", tc.status)
 		})
 	}
 }
@@ -210,11 +195,11 @@ func TestReadObjectSizeAndEnvelopes(t *testing.T) {
 					return &http.Response{StatusCode: http.StatusOK, ContentLength: tc.length, Body: body}, nil
 				})}
 				obj, reason := ReadObject(context.Background(), client, "http://ndms.invalid/rci/show/example")
-				if reason != tc.reason || body.bytes != tc.wantBytes || body.closes != 1 {
-					t.Fatalf("got reason=%q bytes=%d closes=%d; want reason=%q bytes=%d closes=1", reason, body.bytes, body.closes, tc.reason, tc.wantBytes)
-				}
-				if tc.reason == "" && !reflect.DeepEqual(obj, map[string]json.RawMessage{}) {
-					t.Fatalf("obj = %v, want empty map", obj)
+				require.Equal(t, tc.reason, reason)
+				require.Equal(t, tc.wantBytes, body.bytes)
+				require.Equal(t, 1, body.closes)
+				if tc.reason == "" {
+					require.Equal(t, map[string]json.RawMessage{}, obj)
 				}
 			})
 		}
@@ -237,9 +222,9 @@ func TestReadObjectSizeAndEnvelopes(t *testing.T) {
 					return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(tc.body)), Body: body}, nil
 				})}
 				obj, reason := ReadObject(context.Background(), client, "http://ndms.invalid/rci/show/example")
-				if obj != nil || reason != tc.reason || body.closes != 1 {
-					t.Fatalf("got (%v, %q, closes=%d), want (nil, %q, closes=1)", obj, reason, body.closes, tc.reason)
-				}
+				require.Nil(t, obj)
+				require.Equal(t, tc.reason, reason)
+				require.Equal(t, 1, body.closes)
 			})
 		}
 	})
@@ -247,23 +232,23 @@ func TestReadObjectSizeAndEnvelopes(t *testing.T) {
 
 func TestDecodeObjectAndString(t *testing.T) {
 	fields, ok := DecodeObject([]byte(`{"Name":"\u0041","\u006eame":1}`))
-	if !ok || string(fields["Name"]) != `"\u0041"` || string(fields["name"]) != `1` {
-		t.Fatalf("DecodeObject valid = (%v, %t)", fields, ok)
-	}
-	if _, ok := DecodeObject([]byte(`{"item":null,"\u0069tem":false}`)); ok {
-		t.Fatal("DecodeObject accepted duplicate escaped key")
-	}
-	first, ok := DecodeObject([]byte(`{"a":1} {"b":2}`))
-	if ok || string(first["a"]) != `1` {
-		t.Fatalf("DecodeObject trailing = (%v, %t), want first object with ok=false", first, ok)
-	}
+	require.True(t, ok, "DecodeObject valid = (%v, %t)", fields, ok)
+	require.Equal(t, `"\u0041"`, string(fields["Name"]))
+	require.Equal(t, `1`, string(fields["name"]))
 
-	if v, ok := DecodeString(json.RawMessage(`"hello"`)); !ok || v != "hello" {
-		t.Fatalf("DecodeString valid = (%q, %t)", v, ok)
-	}
+	_, ok = DecodeObject([]byte(`{"item":null,"\u0069tem":false}`))
+	require.False(t, ok, "DecodeObject accepted duplicate escaped key")
+
+	first, ok := DecodeObject([]byte(`{"a":1} {"b":2}`))
+	require.False(t, ok, "DecodeObject trailing = (%v, %t)", first, ok)
+	require.Equal(t, `1`, string(first["a"]))
+
+	v, ok := DecodeString(json.RawMessage(`"hello"`))
+	require.True(t, ok, "DecodeString valid = (%q, %t)", v, ok)
+	require.Equal(t, "hello", v)
+
 	for _, raw := range []string{"", "null", "123", "true", `{"a":"b"}`} {
-		if _, ok := DecodeString(json.RawMessage(raw)); ok {
-			t.Errorf("DecodeString(%s) accepted non-string", raw)
-		}
+		_, ok := DecodeString(json.RawMessage(raw))
+		assert.False(t, ok, "DecodeString(%s) accepted non-string", raw)
 	}
 }

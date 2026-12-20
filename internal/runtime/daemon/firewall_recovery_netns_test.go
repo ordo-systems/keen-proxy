@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
@@ -24,9 +27,7 @@ func (r *chainRemovalRunner) Run(ctx context.Context, input, name string, args .
 	run := netfilter.ExecRunner{}.Run
 	if r.restored && r.removals > 0 && name == "iptables-legacy" && strings.Join(args, " ") == "-w -t filter -I FORWARD 1 -j KEENPROXY_QUIC" {
 		r.removals--
-		if err := run(ctx, "", name, "-w", "-t", "filter", "-X", netfilter.ChainQUIC); err != nil {
-			r.t.Fatalf("remove chain between restore and insert: %v", err)
-		}
+		require.NoError(r.t, run(ctx, "", name, "-w", "-t", "filter", "-X", netfilter.ChainQUIC), "remove chain between restore and insert")
 		r.insertError = run(ctx, input, name, args...)
 		return r.insertError
 	}
@@ -52,9 +53,7 @@ func TestFirewallRecoversWhenChainDisappearsBeforeInsert(t *testing.T) {
 			fw := &netfilter.Firewall{Run: runner, IPTables: "iptables-legacy", Restore: "iptables-legacy-restore"}
 			plan := netfilter.Plan{Mode: model.InterceptTProxy}
 			t.Cleanup(func() {
-				if err := fw.Remove(context.Background(), plan); err != nil {
-					t.Errorf("clean up test firewall: %v", err)
-				}
+				assert.NoError(t, fw.Remove(context.Background(), plan), "clean up test firewall")
 			})
 			d := New(Options{Firewall: fw})
 			d.plan, d.planOn = plan, true
@@ -63,27 +62,27 @@ func TestFirewallRecoversWhenChainDisappearsBeforeInsert(t *testing.T) {
 			d.checkFirewall(ctx, "netfilter_hook")
 			d.mu.Unlock()
 
-			if runner.insertError == nil || !strings.Contains(runner.insertError.Error(), "Couldn't load target `KEENPROXY_QUIC'") {
-				t.Fatalf("did not reproduce missing-chain error: %v", runner.insertError)
-			}
+			require.Error(t, runner.insertError, "did not reproduce missing-chain error")
+			require.ErrorContains(t, runner.insertError, "Couldn't load target `KEENPROXY_QUIC'", "did not reproduce missing-chain error: %v", runner.insertError)
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-			if len(entries) != 1 || entries[0].Firewall == nil || entries[0].Firewall.Outcome != tc.outcome {
-				t.Fatalf("wanted outcome %s after real insertion failure %v: %+v", tc.outcome, runner.insertError, entries)
-			}
+			require.Len(t, entries, 1, "wanted outcome %s after real insertion failure %v: %+v", tc.outcome, runner.insertError, entries)
+			require.NotNil(t, entries[0].Firewall, "wanted outcome %s after real insertion failure %v: %+v", tc.outcome, runner.insertError, entries)
+			require.Equal(t, tc.outcome, entries[0].Firewall.Outcome, "wanted outcome %s after real insertion failure %v: %+v", tc.outcome, runner.insertError, entries)
 			event := entries[0].Firewall
 			if tc.outcome == "apply_failed" {
 				want := journal.FirewallCheck{Table: "filter", Chain: "FORWARD", Target: netfilter.ChainQUIC, ExitCode: 2, Reason: netfilter.MissingJumpTarget}
-				if runner.removals != 1 || event.Insert == nil || *event.Insert != want || event.Before == nil || event.Before.Target != netfilter.ChainTCP || event.After != nil {
-					t.Fatalf("expected one retry and separate insertion evidence: removals left=%d, event=%+v", runner.removals, event)
-				}
+				require.Equal(t, 1, runner.removals, "expected one retry and separate insertion evidence: removals left=%d, event=%+v", runner.removals, event)
+				require.NotNil(t, event.Insert, "event=%+v", event)
+				require.Equal(t, want, *event.Insert, "event=%+v", event)
+				require.NotNil(t, event.Before, "event=%+v", event)
+				require.Equal(t, netfilter.ChainTCP, event.Before.Target, "event=%+v", event)
+				require.Nil(t, event.After, "event=%+v", event)
 				return
 			}
-			if event.Insert != nil || event.ApplyError != "" || event.Restore != nil {
-				t.Fatalf("successful retry retained stale failure evidence: %+v", event)
-			}
-			if failed := fw.Check(ctx, plan); failed != nil {
-				t.Fatalf("missing jump after recovery: %v", failed)
-			}
+			require.Nil(t, event.Insert, "successful retry retained stale failure evidence: %+v", event)
+			require.Empty(t, event.ApplyError, "successful retry retained stale failure evidence: %+v", event)
+			require.Nil(t, event.Restore, "successful retry retained stale failure evidence: %+v", event)
+			require.Nil(t, fw.Check(ctx, plan), "missing jump after recovery")
 		})
 	}
 }

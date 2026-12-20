@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	mdnetlink "github.com/mdlayher/netlink"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -16,9 +18,7 @@ import (
 func mustIPNet(t *testing.T, cidr string) *net.IPNet {
 	t.Helper()
 	_, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		t.Fatalf("ParseCIDR(%q): %v", cidr, err)
-	}
+	require.NoError(t, err, "ParseCIDR(%q)", cidr)
 	return ipNet
 }
 
@@ -46,9 +46,10 @@ func TestLoadLocalDeliveryFromRoutes(t *testing.T) {
 	}
 
 	snap, err := loadLocalDeliveryFromRoutes(func(family int, filter *netlink.Route, mask uint64, visit func(netlink.Route) bool) error {
-		if filter == nil || filter.Table != unix.RT_TABLE_LOCAL || mask != netlink.RT_FILTER_TABLE {
-			t.Errorf("unexpected filter=%+v mask=%#x", filter, mask)
+		if assert.NotNil(t, filter, "unexpected filter=%+v mask=%#x", filter, mask) {
+			assert.Equal(t, unix.RT_TABLE_LOCAL, filter.Table, "unexpected filter=%+v mask=%#x", filter, mask)
 		}
+		assert.Equal(t, uint64(netlink.RT_FILTER_TABLE), mask, "unexpected filter=%+v mask=%#x", filter, mask)
 		var list []netlink.Route
 		switch family {
 		case netlink.FAMILY_V4:
@@ -63,9 +64,7 @@ func TestLoadLocalDeliveryFromRoutes(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("loadLocalDeliveryFromRoutes: %v", err)
-	}
+	require.NoError(t, err, "loadLocalDeliveryFromRoutes")
 
 	tests := []struct {
 		addr string
@@ -87,9 +86,7 @@ func TestLoadLocalDeliveryFromRoutes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.addr, func(t *testing.T) {
-			if got := snap.receives(netip.MustParseAddr(tt.addr)); got != tt.want {
-				t.Errorf("receives(%s) = %v, want %v", tt.addr, got, tt.want)
-			}
+			assert.Equal(t, tt.want, snap.receives(netip.MustParseAddr(tt.addr)), "receives(%s)", tt.addr)
 		})
 	}
 }
@@ -103,20 +100,16 @@ func TestLoadLocalDeliveryFromRoutesIPv6DisabledAndErrors(t *testing.T) {
 			visit(netlink.Route{Dst: mustIPNet(t, "192.168.77.1/32"), Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_LOCAL})
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("unexpected error when IPv6 is disabled: %v", err)
-		}
-		if !snap.receives(netip.MustParseAddr("192.168.77.1")) || snap.receives(netip.MustParseAddr("198.51.100.2")) {
-			t.Fatal("unexpected classification on IPv4-only snapshot")
-		}
+		require.NoError(t, err, "unexpected error when IPv6 is disabled")
+		require.True(t, snap.receives(netip.MustParseAddr("192.168.77.1")), "unexpected classification on IPv4-only snapshot")
+		require.False(t, snap.receives(netip.MustParseAddr("198.51.100.2")), "unexpected classification on IPv4-only snapshot")
 	})
 
 	t.Run("IPv4 error fails closed", func(t *testing.T) {
-		if _, err := loadLocalDeliveryFromRoutes(func(family int, _ *netlink.Route, _ uint64, _ func(netlink.Route) bool) error {
+		_, err := loadLocalDeliveryFromRoutes(func(family int, _ *netlink.Route, _ uint64, _ func(netlink.Route) bool) error {
 			return errors.New("netlink failed")
-		}); err == nil {
-			t.Fatal("expected error on netlink failure")
-		}
+		})
+		require.Error(t, err, "expected error on netlink failure")
 	})
 }
 
@@ -142,9 +135,7 @@ func TestIsLocalDeliveryChange(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isLocalDeliveryChange(tt.msg); got != tt.want {
-				t.Errorf("isLocalDeliveryChange = %v, want %v", got, tt.want)
-			}
+			assert.Equal(t, tt.want, isLocalDeliveryChange(tt.msg), "isLocalDeliveryChange")
 		})
 	}
 }
@@ -179,10 +170,7 @@ func TestReceiveLocalDeliveryChanges(t *testing.T) {
 	}, func() {
 		losses++
 	})
-	if err == nil || err.Error() != "closed" {
-		t.Fatalf("receiveLocalDeliveryChanges err = %v, want closed", err)
-	}
-	if losses != 1 || changes != 1 {
-		t.Fatalf("losses=%d changes=%d, want 1 and 1", losses, changes)
-	}
+	require.EqualError(t, err, "closed", "receiveLocalDeliveryChanges")
+	require.Equal(t, 1, losses, "losses")
+	require.Equal(t, 1, changes, "changes")
 }

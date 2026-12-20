@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -50,9 +52,7 @@ func TestDoHClientIPUsesSocketPeerOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 	upstream, err := model.ParseUpstream(srv.URL + "/local/dns-query")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
 	for _, enabled := range []bool{false, true} {
@@ -67,38 +67,29 @@ func TestDoHClientIPUsesSocketPeerOnly(t *testing.T) {
 		for _, network := range []string{"udp", "tcp"} {
 			client := &dns.Client{Net: network, Timeout: time.Second}
 			r, _, err := client.Exchange(q, s.Addr())
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want := "192.0.2.1"
 			if enabled {
 				want = "0.0.0.0"
 			}
-			if got := firstA(r); got != want {
-				t.Errorf("forwarding=%v transport=%s: %q, want %q", enabled, network, got, want)
-			}
+			assert.Equal(t, want, firstA(r), "forwarding=%v transport=%s", enabled, network)
 		}
 		peer := netip.MustParseAddrPort("127.0.0.1:12345")
 		real, err := s.ResolveFakeIP(t.Context(), q, peer, func(addr netip.Addr) bool { return addr.IsGlobalUnicast() })
-		if enabled && err == nil {
-			t.Fatalf("recovery ignored per-device filtering: %v", real)
-		}
-		if !enabled && (err != nil || firstA(real) != "192.0.2.1") {
-			t.Fatalf("recovery sent identity without opt-in: %v (%v)", real, err)
+		if enabled {
+			require.Error(t, err, "recovery ignored per-device filtering: %v", real)
+		} else {
+			require.NoError(t, err, "recovery sent identity without opt-in: %v", real)
+			require.Equal(t, "192.0.2.1", firstA(real), "recovery sent identity without opt-in: %v", real)
 		}
 		r, _ := s.ResolveRaw(context.Background(), q)
-		if got := firstA(r); got != "192.0.2.1" {
-			t.Errorf("internal query got %q; peer identity leaked", got)
-		}
+		assert.Equal(t, "192.0.2.1", firstA(r), "internal query leaked peer identity")
 	}
 
 	// Even a redirect on the same origin cannot send identity to another handler.
 	redirect, err := model.ParseUpstream(srv.URL + "/redirect")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s := startServer(t, Config{Upstreams: []model.Upstream{redirect}, TLSRoots: roots, Route: "direct", ClientIPUpstream: &redirect})
-	if got := query(t, s.Addr(), "udp", "example.test", dns.TypeA).Rcode; got != dns.RcodeServerFailure {
-		t.Errorf("redirect returned %s, want SERVFAIL", dns.RcodeToString[got])
-	}
+	got := query(t, s.Addr(), "udp", "example.test", dns.TypeA).Rcode
+	assert.Equal(t, dns.RcodeServerFailure, got, "redirect returned %s, want SERVFAIL", dns.RcodeToString[got])
 }

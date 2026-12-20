@@ -4,16 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
@@ -80,35 +80,25 @@ networks:
 
 func TestAllConnectionTypesAccepted(t *testing.T) {
 	cfg, err := model.Parse([]byte(allConnectionsYAML()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for name, raw := range out.RuleSets {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatalf("sing-box could not parse configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box could not parse configuration")
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatalf("sing-box rejected configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box rejected configuration")
 	instance.Close()
 
 	var parsed struct {
 		Outbounds []map[string]any `json:"outbounds"`
 		Endpoints []map[string]any `json:"endpoints"`
 	}
-	json.Unmarshal(out.SingBox, &parsed)
+	require.NoError(t, json.Unmarshal(out.SingBox, &parsed))
 	types := map[string]string{}
 	for _, o := range append(parsed.Outbounds, parsed.Endpoints...) {
 		types[o["tag"].(string)] = o["type"].(string)
@@ -118,43 +108,37 @@ func TestAllConnectionTypesAccepted(t *testing.T) {
 		"tuic": "tuic", "anytls": "anytls", "socks": "socks", "raw-socks": "socks", "raw-http": "http",
 		"raw-wg": "wireguard", "tt": "trusttunnel", "xhttp": "vless",
 	} {
-		if types[tag] != want {
-			t.Errorf("%s: type %q, expected %q", tag, types[tag], want)
-		}
+		assert.Equal(t, want, types[tag], "%s", tag)
 	}
 	for _, o := range parsed.Outbounds {
 		if o["tag"] != "tt" {
 			continue
 		}
 		tlsOpts, _ := o["tls"].(map[string]any)
-		if o["server"] != "203.0.113.50" || o["server_port"] != float64(443) ||
-			tlsOpts["server_name"] != "vpn.example.com" || tlsOpts["enabled"] != true || tlsOpts["insecure"] == true {
-			t.Errorf("TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
-		}
+		assert.Equal(t, "203.0.113.50", o["server"], "TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
+		assert.Equal(t, float64(443), o["server_port"], "TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
+		assert.Equal(t, "vpn.example.com", tlsOpts["server_name"], "TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
+		assert.Equal(t, true, tlsOpts["enabled"], "TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
+		assert.NotEqual(t, true, tlsOpts["insecure"], "TrustTunnel outbound weakened TLS or endpoint routing: %#v", o)
 	}
 	for _, o := range parsed.Outbounds {
 		if o["tag"] != "xhttp" {
 			continue
 		}
 		transport, _ := o["transport"].(map[string]any)
-		if transport["type"] != "xhttp" || transport["mode"] != "packet-up" {
-			t.Errorf("XHTTP transport was dropped: %#v", o["transport"])
-		}
+		assert.Equal(t, "xhttp", transport["type"], "XHTTP transport was dropped: %#v", o["transport"])
+		assert.Equal(t, "packet-up", transport["mode"], "XHTTP transport was dropped: %#v", o["transport"])
 	}
 	bypass := map[string]bool{}
 	for _, b := range out.Plan.Bypass {
 		bypass[b.String()] = true
 	}
 	for _, ip := range []string{"203.0.113.1/32", "203.0.113.11/32", "203.0.113.12/32", "203.0.113.50/32"} {
-		if !bypass[ip] {
-			t.Errorf("server address %s must be in Bypass", ip)
-		}
+		assert.True(t, bypass[ip], "server address %s must be in Bypass", ip)
 	}
 	for id, ip := range map[string]string{"socks": "203.0.113.9", "raw-socks": "203.0.113.13"} {
-		if bypass[ip+"/32"] || out.ServerHosts[id] != ip {
-			t.Errorf("%s: expected a routable LAN destination and preserved server metadata; bypass=%t, host=%q",
-				id, bypass[ip+"/32"], out.ServerHosts[id])
-		}
+		assert.False(t, bypass[ip+"/32"], "%s: expected a routable LAN destination", id)
+		assert.Equal(t, ip, out.ServerHosts[id], "%s: preserved server metadata", id)
 	}
 }
 
@@ -168,9 +152,7 @@ func TestBadConnections(t *testing.T) {
 		`{id: x, type: link, link: "socks5://h:1", outbound: {type: http}}`: "multiple",
 	} {
 		_, err := model.Parse([]byte("connections:\n  - " + conn + "\n"))
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v, expected %q", conn, err, want)
-		}
+		assert.ErrorContains(t, err, want, "%s", conn)
 	}
 }
 
@@ -186,16 +168,13 @@ func TestSavedInvalidWireGuardPeerIsNotActivated(t *testing.T) {
 			}}
 			_, err := connections(&model.Config{Connections: []model.Connection{peer}})
 			rejected := (*WireGuardError)(nil)
-			if !errors.As(err, &rejected) || RejectedSavedConnection(err) == nil || !strings.Contains(err.Error(), `connection "wg": wireguard peer.endpoint`) {
-				t.Fatalf("connections() error = %v, want a WireGuardError for peer.endpoint", err)
-			}
-			if strings.Contains(err.Error(), "203.0.113.10") {
-				t.Fatalf("error repeats the endpoint: %v", err)
-			}
+			require.ErrorAs(t, err, &rejected, "want a WireGuardError for peer.endpoint")
+			require.NotNil(t, RejectedSavedConnection(err))
+			require.ErrorContains(t, err, `connection "wg": wireguard peer.endpoint`)
+			assert.NotContains(t, err.Error(), "203.0.113.10", "error repeats the endpoint")
 			peer.Disabled = true
-			if _, err := connections(&model.Config{Connections: []model.Connection{peer}}); err != nil {
-				t.Fatalf("a disabled saved peer must be skipped: %v", err)
-			}
+			_, err = connections(&model.Config{Connections: []model.Connection{peer}})
+			require.NoError(t, err, "a disabled saved peer must be skipped")
 		})
 	}
 }

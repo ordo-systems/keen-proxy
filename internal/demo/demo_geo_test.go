@@ -7,6 +7,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 // A category-only group still yields a describable rule-set union.
@@ -14,13 +15,9 @@ func TestDemoRuleTagsIncludeCategories(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Defaults()
 	g := model.Group{Name: "Blocked", Categories: []string{"RU-BLOCKED"}, Except: true}
-	if got := tagsOf(g); got != "geocat-ru-blocked" {
-		t.Fatalf("tags: %s", got)
-	}
+	require.Equal(t, "geocat-ru-blocked", tagsOf(g), "tags")
 	g.Countries = []string{"RU"}
-	if got := tagsOf(g); got != "[geoip-ru geocat-ru-blocked]" {
-		t.Fatalf("tags: %s", got)
-	}
+	require.Equal(t, "[geoip-ru geocat-ru-blocked]", tagsOf(g), "tags")
 	journal.DescribeRule(cfg, "source_ip_cidr=192.168.7.0/24 && !(rule_set="+tagsOf(g)+")")
 }
 
@@ -33,11 +30,14 @@ func TestDemoGeoCategoriesOnly(t *testing.T) {
 		cfg.GeoIP.Databases[i].Enabled = db.IsCategory()
 	}
 	d := New(cfg)
-	if st := d.Status(context.Background()).GeoIP; st.Loaded || st.Active != 0 || st.Categories != 2 || st.Error == "" {
-		t.Fatalf("status: %+v", st)
-	}
+	st := d.Status(context.Background()).GeoIP
+	require.False(t, st.Loaded, "status: %+v", st)
+	require.Equal(t, 0, st.Active, "status: %+v", st)
+	require.Equal(t, 2, st.Categories, "status: %+v", st)
+	require.NotEmpty(t, st.Error, "status: %+v", st)
 	res, err := d.LookupGeo(netip.MustParseAddr("185.199.108.1"), "")
-	if err != nil || len(res.Results) != 2 || len(res.Categories) != 1 || res.Categories[0] != "RU-BLOCKED" || res.Country != "" {
-		t.Fatalf("lookup: %+v %v", res, err)
-	}
+	require.NoError(t, err, "lookup")
+	require.Len(t, res.Results, 2, "lookup: %+v", res)
+	require.Equal(t, []string{"RU-BLOCKED"}, res.Categories, "lookup: %+v", res)
+	require.Empty(t, res.Country, "lookup: %+v", res)
 }

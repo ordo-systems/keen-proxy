@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -43,16 +45,15 @@ func TestTopologyIngressProtectionReasonPrecedence(t *testing.T) {
 	check := func(t *testing.T, links []netlink.Link, routes []netlink.Route, wantReasons map[string]string, wantIngress []string) {
 		t.Helper()
 		got, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !maps.Equal(got.ProtectedInterfaces, wantReasons) || !slices.Equal(got.Ingress.Interfaces, wantIngress) {
-			t.Fatalf("want reasons %v and ingress %v, got %+v", wantReasons, wantIngress, got)
+		require.NoError(t, err)
+		require.Equal(t, wantReasons, got.ProtectedInterfaces, "got %+v", got)
+		if len(wantIngress) == 0 {
+			require.Empty(t, got.Ingress.Interfaces, "got %+v", got)
+		} else {
+			require.Equal(t, wantIngress, got.Ingress.Interfaces, "got %+v", got)
 		}
 		for name, reason := range wantReasons {
-			if got.Ingress.Reason(name) != reason {
-				t.Errorf("ingress reason for %s = %q, want %q", name, got.Ingress.Reason(name), reason)
-			}
+			assert.Equal(t, reason, got.Ingress.Reason(name), "ingress reason for %s", name)
 		}
 	}
 	t.Run("complete snapshot", func(t *testing.T) {

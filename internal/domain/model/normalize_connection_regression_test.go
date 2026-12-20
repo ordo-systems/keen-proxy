@@ -1,8 +1,9 @@
 package model
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestNormalizeConnectionLegacyPayloads(t *testing.T) {
@@ -177,12 +178,8 @@ func TestNormalizeConnectionLegacyPayloads(t *testing.T) {
 			}
 			cfg := Config{Connections: []Connection{got}}
 			for pass := 1; pass <= 2; pass++ {
-				if errs := cfg.normalizeConnections(); !reflect.DeepEqual(errs, wantErrs) {
-					t.Errorf("pass %d: diagnostics = %q, want %q", pass, errs, wantErrs)
-				}
-				if actual := cfg.Connections[0]; !reflect.DeepEqual(actual, want) {
-					t.Errorf("pass %d: connection = %+v, want %+v", pass, actual, want)
-				}
+				assert.Equal(t, wantErrs, cfg.normalizeConnections(), "pass %d diagnostics", pass)
+				assert.Equal(t, want, cfg.Connections[0], "pass %d connection", pass)
 			}
 		})
 	}
@@ -211,9 +208,7 @@ func TestNormalizeConnectionDefaultsAndValidation(t *testing.T) {
 		cfg := Config{Connections: fixture()}
 		for pass := 1; pass <= 2; pass++ {
 			cfg.Defaults()
-			if !reflect.DeepEqual(cfg.Connections, want) {
-				t.Errorf("Defaults pass %d: connections = %+v, want %+v", pass, cfg.Connections, want)
-			}
+			assert.Equal(t, want, cfg.Connections, "Defaults pass %d", pass)
 		}
 	})
 	t.Run("Validate", func(t *testing.T) {
@@ -222,12 +217,8 @@ func TestNormalizeConnectionDefaultsAndValidation(t *testing.T) {
 		cfg.Connections = fixture()
 		cfg.SchemaVersion = 2
 		for pass := 1; pass <= 2; pass++ {
-			if err := cfg.Validate(); err == nil || err.Error() != wantErr {
-				t.Errorf("Validate pass %d: diagnostics =\n%v\nwant:\n%s", pass, err, wantErr)
-			}
-			if !reflect.DeepEqual(cfg.Connections, want) {
-				t.Errorf("Validate pass %d: connections = %+v, want %+v", pass, cfg.Connections, want)
-			}
+			assert.EqualError(t, cfg.Validate(), wantErr, "Validate pass %d", pass)
+			assert.Equal(t, want, cfg.Connections, "Validate pass %d", pass)
 		}
 	})
 }

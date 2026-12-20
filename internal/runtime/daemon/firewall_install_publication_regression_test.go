@@ -9,6 +9,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFirewallInstallPublicationRegression(t *testing.T) {
@@ -77,11 +79,11 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 				cancel()
 			}
 			d.checkTProxyRoute = func(netfilter.TProxyRoute) (bool, error) {
-				t.Fatal("route inspection reached the in-memory callback unexpectedly")
+				require.FailNow(t, "route inspection reached the in-memory callback unexpectedly")
 				return false, rejected
 			}
 			d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
-				t.Fatal("route acquisition reached the in-memory callback unexpectedly")
+				require.FailNow(t, "route acquisition reached the in-memory callback unexpectedly")
 				return nil, rejected
 			}
 
@@ -91,22 +93,21 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 			record := func(ctx context.Context, op string) {
 				t.Helper()
 				calls = append(calls, op)
-				if d.ingressInstalled || d.fakeIP.Load() != nil ||
-					d.firewallRun.generation != 2 || d.firewallRun.lastError != "prior_error" {
-					t.Errorf("%s: ingress or reconciliation published before firewall work completed", op)
-				}
+				assert.False(t, d.ingressInstalled, "%s: ingress published before firewall work completed", op)
+				assert.Nil(t, d.fakeIP.Load(), "%s: FakeIP published before firewall work completed", op)
+				assert.Equal(t, uint64(2), d.firewallRun.generation, "%s: reconciliation published before firewall work completed", op)
+				assert.Equal(t, "prior_error", d.firewallRun.lastError, "%s: reconciliation published before firewall work completed", op)
 				if !tt.native {
-					if ctx != parent {
-						t.Errorf("%s: legacy callback did not receive caller context", op)
-					}
+					assert.True(t, ctx == parent, "%s: legacy callback did not receive caller context", op)
 					return
 				}
 				deadline, ok := ctx.Deadline()
-				if !ok || deadline.Before(start) || deadline.After(time.Now().Add(10*time.Second)) || ctx.Err() != nil {
-					t.Errorf("%s: native callback did not receive a live bounded context", op)
-				}
-				if nativeCtx != nil && ctx != nativeCtx {
-					t.Errorf("%s: native callbacks did not share one budget", op)
+				assert.True(t, ok, "%s: native callback did not receive a live bounded context", op)
+				assert.False(t, deadline.Before(start), "%s: native callback did not receive a live bounded context", op)
+				assert.False(t, deadline.After(time.Now().Add(10*time.Second)), "%s: native callback did not receive a live bounded context", op)
+				assert.NoError(t, ctx.Err(), "%s: native callback did not receive a live bounded context", op)
+				if nativeCtx != nil {
+					assert.True(t, ctx == nativeCtx, "%s: native callbacks did not share one budget", op)
 				}
 				nativeCtx = ctx
 			}
@@ -119,9 +120,7 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 						switch {
 						case name == "fake-restore" && input != "" && slices.Equal(args, []string{"-w", "--noflush"}):
 							record(ctx, "restore")
-							if !d.planOn {
-								t.Error("partially committed rules would not be owned for cleanup")
-							}
+							assert.True(t, d.planOn, "partially committed rules would not be owned for cleanup")
 							if tt.applyError {
 								return rejected
 							}
@@ -145,12 +144,10 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 							record(ctx, "validate")
 						case name == "nft" && input != "" && slices.Equal(args, []string{"-f", "-"}):
 							record(ctx, "commit")
-							if !d.planOn {
-								t.Error("partially committed rules would not be owned for cleanup")
-							}
+							assert.True(t, d.planOn, "partially committed rules would not be owned for cleanup")
 							committed = true
 						default:
-							t.Fatalf("unexpected in-memory firewall operation: %q %v", name, args)
+							require.FailNowf(t, "unexpected in-memory firewall operation", "%q %v", name, args)
 						}
 						return nil
 					},
@@ -171,7 +168,7 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 							record(ctx, "verify hooks")
 							return []byte(nftLifecycleInstalled), nil
 						}
-						t.Fatalf("unexpected in-memory firewall query: %q %v", name, args)
+						require.FailNowf(t, "unexpected in-memory firewall query", "%q %v", name, args)
 						return nil, rejected
 					},
 				},
@@ -180,27 +177,20 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 			err := d.installFirewall(parent)
 			switch {
 			case tt.canceled:
-				if !errors.Is(err, context.Canceled) {
-					t.Errorf("canceled installation returned %v", err)
-				}
+				assert.ErrorIs(t, err, context.Canceled, "canceled installation")
 			case tt.applyError:
-				if !errors.Is(err, rejected) {
-					t.Errorf("failed commit lost its cause: %v", err)
-				}
+				assert.ErrorIs(t, err, rejected, "failed commit lost its cause")
 			case tt.verifyError:
-				if err == nil || err.Error() != tt.wantDiagnostic {
-					t.Errorf("verification error = %v, want %q", err, tt.wantDiagnostic)
-				}
+				assert.EqualError(t, err, tt.wantDiagnostic, "verification error")
 			default:
-				if err != nil {
-					t.Errorf("installation ended with %v", err)
+				assert.NoError(t, err, "installation failed")
+			}
+			assert.Equal(t, tt.wantCalls, calls, "firewall operations")
+			if tt.native && !tt.canceled {
+				if assert.NotNil(t, nativeCtx, "native install did not cancel its own budget at return") {
+					assert.Same(t, context.Canceled, nativeCtx.Err(), "native install did not cancel its own budget at return")
 				}
-			}
-			if !slices.Equal(calls, tt.wantCalls) {
-				t.Errorf("firewall operations = %v, want %v", calls, tt.wantCalls)
-			}
-			if tt.native && !tt.canceled && (nativeCtx == nil || nativeCtx.Err() != context.Canceled || parent.Err() != nil) {
-				t.Error("native install did not cancel its own budget at return")
+				assert.NoError(t, parent.Err(), "native install canceled parent context")
 			}
 
 			var status FirewallStatus
@@ -209,21 +199,25 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 			if wantIngress {
 				wantGeneration = "test:fw:3"
 			}
-			if status.Generation == nil || *status.Generation != wantGeneration ||
-				status.LastReconcile == nil || !status.LastReconcile.After(previous) {
-				t.Errorf("wrong reconciliation generation or time: generation=%v time=%v", status.Generation, status.LastReconcile)
+			if assert.NotNil(t, status.Generation, "missing reconciliation generation") {
+				assert.Equal(t, wantGeneration, *status.Generation, "wrong reconciliation generation")
 			}
-			if (tt.wantCode == "" && status.LastError != nil) ||
-				(tt.wantCode != "" && (status.LastError == nil || *status.LastError != tt.wantCode)) {
-				t.Errorf("last reconciliation diagnostic = %v, want %q", status.LastError, tt.wantCode)
+			if assert.NotNil(t, status.LastReconcile, "missing reconciliation time") {
+				assert.True(t, status.LastReconcile.After(previous), "wrong reconciliation time: %v", status.LastReconcile)
 			}
-			if d.ingressInstalled != wantIngress || d.planPending == wantIngress || d.planOn == tt.canceled || d.fakeIP.Load() != nil {
-				t.Errorf("installation lifecycle: ingress=%t pending=%t on=%t active FakeIP=%t",
-					d.ingressInstalled, d.planPending, d.planOn, d.fakeIP.Load() != nil)
+			if tt.wantCode == "" {
+				assert.Nil(t, status.LastError, "unexpected reconciliation diagnostic")
+			} else if assert.NotNil(t, status.LastError, "missing reconciliation diagnostic") {
+				assert.Equal(t, tt.wantCode, *status.LastError, "last reconciliation diagnostic")
 			}
+			assert.Equal(t, wantIngress, d.ingressInstalled, "installation lifecycle: ingress")
+			assert.Equal(t, !wantIngress, d.planPending, "installation lifecycle: pending")
+			assert.Equal(t, !tt.canceled, d.planOn, "installation lifecycle: on")
+			assert.Nil(t, d.fakeIP.Load(), "installation lifecycle: active FakeIP")
 			_, ingress, published, _ := d.AppliedIngress()
-			if published != (wantIngress && !tt.fakeIP) || (published && !slices.Equal(ingress.Interfaces, []string{"br-lan"})) {
-				t.Errorf("applied ingress = %+v, published=%t", ingress, published)
+			assert.Equal(t, wantIngress && !tt.fakeIP, published, "applied ingress = %+v", ingress)
+			if published {
+				assert.Equal(t, []string{"br-lan"}, ingress.Interfaces, "applied ingress = %+v", ingress)
 			}
 		})
 	}

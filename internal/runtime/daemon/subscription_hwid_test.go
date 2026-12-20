@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"encoding/hex"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
@@ -30,46 +30,35 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 	d := New(options)
 	fetch := func(d *Daemon, sendHWID bool) {
 		t.Helper()
-		if _, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID, "", subscription.AllowLocalLiteral); err != nil {
-			t.Fatal(err)
-		}
+		_, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID, "", subscription.AllowLocalLiteral)
+		require.NoError(t, err)
 	}
 	fetch(d, false)
-	if received != "" {
-		t.Fatal("ordinary download sent the installation ID")
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("ordinary download created an identity file: %v", err)
-	}
+	require.Empty(t, received, "ordinary download sent the installation ID")
+	_, err := os.Stat(path)
+	require.True(t, os.IsNotExist(err), "ordinary download created an identity file: %v", err)
 	fetch(d, true)
 	first := received
-	if raw, err := hex.DecodeString(first); err != nil || len(raw) != 16 {
-		t.Fatal("opted-in download did not send a valid 128-bit identity")
-	}
+	raw, err := hex.DecodeString(first)
+	require.NoError(t, err, "opted-in download did not send a valid 128-bit identity")
+	require.Len(t, raw, 16, "opted-in download did not send a valid 128-bit identity")
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 || info.Size() != 32 {
-		t.Fatalf("identity file not private: %v, %v", info, err)
-	}
+	require.NoError(t, err, "identity file not private")
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "identity file not private")
+	require.Equal(t, int64(32), info.Size(), "identity file not private")
 
 	restarted := New(options)
 	cfg := stageConfig()
 	cfg.Subscriptions[0].URL, cfg.Subscriptions[0].SendHWID = feed.URL, true
 	restarted.cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
-	if err := restarted.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatal(err)
-	}
-	if received != first {
-		t.Fatal("refresh after restart did not reuse the preview identity")
-	}
+	require.NoError(t, restarted.RefreshSubscription(t.Context(), "feed"))
+	require.Equal(t, first, received, "refresh after restart did not reuse the preview identity")
 
-	if err := os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("corrupt"), 0o600))
 	received = "not contacted"
-	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true, "", subscription.AllowLocalLiteral); err == nil ||
-		err.Error() != "installation secret file must contain exactly 32 bytes" || received != "not contacted" {
-		t.Fatalf("malformed secret did not produce a safe size error without fetching: %v", err)
-	}
+	_, _, err = New(options).FetchSubscription(t.Context(), feed.URL, true, "", subscription.AllowLocalLiteral)
+	require.EqualError(t, err, "installation secret file must contain exactly 32 bytes")
+	require.Equal(t, "not contacted", received, "malformed secret should not fetch")
 }
 
 func TestSubscriptionHWIDRevocationCancelsRefresh(t *testing.T) {
@@ -97,51 +86,38 @@ func TestSubscriptionHWIDRevocationCancelsRefresh(t *testing.T) {
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, SendHWID: true}}
 	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	originalMember := cfg.ActiveSubscriptionMembers("feed")[0]
 	result := make(chan error, 1)
 	go func() { result <- d.RefreshSubscription(t.Context(), "feed") }()
 	select {
 	case sent := <-requests:
-		if !sent {
-			t.Fatal("opted-in refresh did not send the installation ID")
-		}
+		require.True(t, sent, "opted-in refresh did not send the installation ID")
 	case err := <-result:
-		t.Fatalf("refresh never reached provider: %v", err)
+		require.FailNowf(t, "refresh never reached provider", "%v", err)
 	case <-time.After(2 * time.Second):
-		t.Fatal("refresh never reached provider")
+		require.FailNow(t, "refresh never reached provider")
 	}
 
 	next := d.Config()
 	next.Subscriptions[0].SendHWID = false
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 	select {
 	case <-canceled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("provider did not observe cancellation after Apply")
+		require.FailNow(t, "provider did not observe cancellation after Apply")
 	}
 	select {
 	case err := <-result:
-		if !errors.Is(err, ErrStaleRevision) {
-			t.Fatalf("canceled refresh did not report a stale revision: %v", err)
-		}
+		require.ErrorIs(t, err, ErrStaleRevision, "canceled refresh did not report a stale revision")
 	case <-time.After(2 * time.Second):
-		t.Fatal("canceled refresh did not return")
+		require.FailNow(t, "canceled refresh did not return")
 	}
-	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatal(err)
-	}
-	if <-requests {
-		t.Fatal("refresh after revocation still sent the installation ID")
-	}
-	members := d.Config().ActiveSubscriptionMembers("feed")
-	if len(members) != 1 || members[0] != originalMember {
-		t.Fatal("changing the identity policy replaced the active server")
-	}
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed"))
+	require.False(t, <-requests, "refresh after revocation still sent the installation ID")
+	activeMembers := d.Config().ActiveSubscriptionMembers("feed")
+	require.Len(t, activeMembers, 1, "changing the identity policy replaced the active server")
+	require.Equal(t, originalMember, activeMembers[0], "changing the identity policy replaced the active server")
 }
 
 func TestInstallationSecretRejectsUnsafeStorage(t *testing.T) {
@@ -158,29 +134,18 @@ func TestInstallationSecretRejectsUnsafeStorage(t *testing.T) {
 			switch tc.kind {
 			case "symlink":
 				target := filepath.Join(dir, "target")
-				if err := os.WriteFile(target, make([]byte, 32), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(target, path); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(target, make([]byte, 32), 0o600))
+				require.NoError(t, os.Symlink(target, path))
 			case "insecure mode":
-				if err := os.WriteFile(path, make([]byte, 32), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chmod(path, 0o644); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(path, make([]byte, 32), 0o644))
+				require.NoError(t, os.Chmod(path, 0o644))
 			case "writable directory":
-				if err := os.Chmod(dir, 0o770); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Chmod(dir, 0o770))
 			case "missing directory":
 				config = filepath.Join(dir, "missing", "config.yaml")
 			}
-			if _, err := New(Options{ConfigPath: config}).loadInstallationSecret(); err == nil || err.Error() != tc.want {
-				t.Fatalf("got %v, want %q", err, tc.want)
-			}
+			_, err := New(Options{ConfigPath: config}).loadInstallationSecret()
+			require.EqualError(t, err, tc.want)
 		})
 	}
 }
@@ -203,11 +168,11 @@ func TestInstallationSecretConcurrentFirstUse(t *testing.T) {
 	}
 	close(start)
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil {
-		t.Fatalf("concurrent secret initialization failed: %v, %v", a.err, b.err)
-	}
+	require.NoError(t, a.err, "concurrent secret initialization failed")
+	require.NoError(t, b.err, "concurrent secret initialization failed")
 	persisted, err := New(opt).loadInstallationSecret()
-	if err != nil || len(a.secret) != 32 || a.secret != b.secret || a.secret != persisted {
-		t.Fatal("concurrent first use did not agree on the persisted secret")
-	}
+	require.NoError(t, err, "concurrent first use did not agree on the persisted secret")
+	require.Len(t, a.secret, 32, "concurrent first use did not agree on the persisted secret")
+	require.Equal(t, a.secret, b.secret, "concurrent first use did not agree on the persisted secret")
+	require.Equal(t, persisted, a.secret, "concurrent first use did not agree on the persisted secret")
 }

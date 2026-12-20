@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 )
 
@@ -36,12 +38,9 @@ func TestValidateClashSubscriptionProfiles(t *testing.T) {
 			}
 			body := "proxies:\n  - {name: Test, type: " + tc.kind + ", server: proxy.example, port: 443" + tc.options + "}\n"
 			servers, err := subscription.Parse([]byte(body))
-			if err != nil || len(servers) != 1 {
-				t.Fatalf("expected one proxy, got %d: %v", len(servers), err)
-			}
-			if err := Validate(context.Background(), outboundConfig(t, servers[0].Outbound)); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			require.Len(t, servers, 1, "expected one proxy")
+			require.NoError(t, Validate(context.Background(), outboundConfig(t, servers[0].Outbound)))
 		})
 	}
 }

@@ -3,8 +3,9 @@ package netfilter
 import (
 	"context"
 	"fmt"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 type firewallCheckExit struct {
@@ -82,12 +83,10 @@ func TestFirewallCheckDiagnosticOrder(t *testing.T) {
 			f := &Firewall{Run: r, IPTables: "iptables"}
 			p := testScopePlan()
 			p.FakeIP = true
-			if got := f.Check(t.Context(), p); got == nil || *got != tc.want {
-				t.Fatalf("Check = %+v; want %+v", got, tc.want)
-			}
-			if want := calls[:tc.count]; !slices.Equal(r.calls, want) {
-				t.Fatalf("check calls = %v; want %v", r.calls, want)
-			}
+			got := f.Check(t.Context(), p)
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, *got)
+			require.Equal(t, calls[:tc.count], r.calls)
 		})
 	}
 }

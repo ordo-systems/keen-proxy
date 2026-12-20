@@ -10,22 +10,18 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
 func writePrereqFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+	require.NoError(t, os.WriteFile(path, []byte(content), mode))
 }
 
 func newEntwarePrereqManagerWithLog(t *testing.T, platform, arch string, log *slog.Logger) (*Manager, string) {
@@ -39,9 +35,7 @@ func newEntwarePrereqManagerWithLog(t *testing.T, platform, arch string, log *sl
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	m := NewAt(meta, dir, prefix, "/bin/sh", arch, platform, log)
-	if m == nil {
-		t.Fatal("NewAt returned nil")
-	}
+	require.NotNil(t, m, "NewAt returned nil")
 	return m, prefix
 }
 
@@ -60,12 +54,17 @@ func TestEntwarePrereqsNonApplicable(t *testing.T) {
 
 	var nilMgr *Manager
 	got := nilMgr.EntwarePrereqs(ctx)
-	if got.Applicable || got.Ready || got.CanInstall || got.OpkgAvailable || got.ConfigUnreadable || got.Packages == nil || len(got.Packages) != 0 || got.ConfigIssues == nil || len(got.ConfigIssues) != 0 {
-		t.Fatalf("nil manager: unexpected status %+v", got)
-	}
-	if _, err := nilMgr.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrEntwarePrereqsUnavailable) {
-		t.Fatalf("nil manager install: got %v, want ErrEntwarePrereqsUnavailable", err)
-	}
+	require.False(t, got.Applicable, "nil manager: unexpected status %+v", got)
+	require.False(t, got.Ready, "nil manager: unexpected status %+v", got)
+	require.False(t, got.CanInstall, "nil manager: unexpected status %+v", got)
+	require.False(t, got.OpkgAvailable, "nil manager: unexpected status %+v", got)
+	require.False(t, got.ConfigUnreadable, "nil manager: unexpected status %+v", got)
+	require.NotNil(t, got.Packages, "nil manager: unexpected status %+v", got)
+	require.Empty(t, got.Packages, "nil manager: unexpected status %+v", got)
+	require.NotNil(t, got.ConfigIssues, "nil manager: unexpected status %+v", got)
+	require.Empty(t, got.ConfigIssues, "nil manager: unexpected status %+v", got)
+	_, err := nilMgr.InstallEntwarePrereqs(ctx)
+	require.ErrorIs(t, err, ErrEntwarePrereqsUnavailable, "nil manager install")
 
 	for _, tc := range []struct {
 		name, platform, arch string
@@ -76,12 +75,13 @@ func TestEntwarePrereqsNonApplicable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _ := newEntwarePrereqManager(t, tc.platform, tc.arch)
 			status := m.EntwarePrereqs(ctx)
-			if status.Applicable || status.Packages == nil || len(status.Packages) != 0 || status.ConfigIssues == nil || len(status.ConfigIssues) != 0 {
-				t.Fatalf("unexpected status: %+v", status)
-			}
-			if _, err := m.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrEntwarePrereqsUnavailable) {
-				t.Fatalf("install: got %v, want ErrEntwarePrereqsUnavailable", err)
-			}
+			require.False(t, status.Applicable, "unexpected status: %+v", status)
+			require.NotNil(t, status.Packages, "unexpected status: %+v", status)
+			require.Empty(t, status.Packages, "unexpected status: %+v", status)
+			require.NotNil(t, status.ConfigIssues, "unexpected status: %+v", status)
+			require.Empty(t, status.ConfigIssues, "unexpected status: %+v", status)
+			_, err := m.InstallEntwarePrereqs(ctx)
+			require.ErrorIs(t, err, ErrEntwarePrereqsUnavailable, "install")
 		})
 	}
 }
@@ -92,17 +92,16 @@ func TestEntwarePrereqsProbeStates(t *testing.T) {
 
 	// Nothing installed, no opkg, missing opkg.conf.
 	status := m.EntwarePrereqs(ctx)
-	if !status.Applicable || status.Ready || status.CanInstall || status.OpkgAvailable || !status.ConfigUnreadable {
-		t.Fatalf("empty prefix: unexpected status %+v", status)
-	}
+	require.True(t, status.Applicable, "empty prefix: unexpected status %+v", status)
+	require.False(t, status.Ready, "empty prefix: unexpected status %+v", status)
+	require.False(t, status.CanInstall, "empty prefix: unexpected status %+v", status)
+	require.False(t, status.OpkgAvailable, "empty prefix: unexpected status %+v", status)
+	require.True(t, status.ConfigUnreadable, "empty prefix: unexpected status %+v", status)
 	wantNames := []string{"openssl-util", "wget-ssl", "ca-bundle", "curl"}
-	if len(status.Packages) != len(wantNames) {
-		t.Fatalf("expected %d packages, got %+v", len(wantNames), status.Packages)
-	}
+	require.Len(t, status.Packages, len(wantNames), "packages: %+v", status.Packages)
 	for i, name := range wantNames {
-		if status.Packages[i].Name != name || status.Packages[i].Installed {
-			t.Fatalf("package %d: got %+v, want %s uninstalled", i, status.Packages[i], name)
-		}
+		require.Equal(t, name, status.Packages[i].Name, "package %d: %+v", i, status.Packages[i])
+		require.False(t, status.Packages[i].Installed, "package %d: %+v", i, status.Packages[i])
 	}
 
 	// Add opkg, clean opkg.conf, wget-nossl (no +https), symlink ca-bundle, non-executable curl.
@@ -111,40 +110,33 @@ func TestEntwarePrereqsProbeStates(t *testing.T) {
 	writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho 'GNU Wget 1.21 built on linux-gnu.'\necho '-https +ipv6'\n", 0755)
 	realCA := filepath.Join(prefix, "etc/ssl/certs/real.crt")
 	writePrereqFile(t, realCA, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", 0644)
-	if err := os.Symlink(realCA, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(realCA, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")))
 	writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\n", 0644)
 
 	status = m.EntwarePrereqs(ctx)
-	if !status.OpkgAvailable || status.ConfigUnreadable || status.Ready || !status.CanInstall {
-		t.Fatalf("partial prefix: unexpected status %+v", status)
-	}
+	require.True(t, status.OpkgAvailable, "partial prefix: unexpected status %+v", status)
+	require.False(t, status.ConfigUnreadable, "partial prefix: unexpected status %+v", status)
+	require.False(t, status.Ready, "partial prefix: unexpected status %+v", status)
+	require.True(t, status.CanInstall, "partial prefix: unexpected status %+v", status)
 	for _, pkg := range status.Packages {
-		if pkg.Installed {
-			t.Fatalf("expected %s to be rejected, got installed: %+v", pkg.Name, status.Packages)
-		}
+		require.False(t, pkg.Installed, "expected %s to be rejected, got installed: %+v", pkg.Name, status.Packages)
 	}
 
 	// Replace with valid openssl, wget-ssl (+https), regular non-empty ca-bundle, executable curl.
 	writePrereqFile(t, filepath.Join(prefix, "bin/openssl"), "#!/bin/sh\nexit 0\n", 0755)
 	writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho 'GNU Wget 1.21 built on linux-gnu.'\necho '+digest +https +ipv6'\n", 0755)
-	if err := os.Remove(filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")))
 	writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", 0644)
-	if err := os.Chmod(filepath.Join(prefix, "bin/curl"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Chmod(filepath.Join(prefix, "bin/curl"), 0755))
 
 	status = m.EntwarePrereqs(ctx)
-	if !status.Applicable || !status.OpkgAvailable || status.ConfigUnreadable || !status.Ready || status.CanInstall {
-		t.Fatalf("ready prefix: unexpected status %+v", status)
-	}
+	require.True(t, status.Applicable, "ready prefix: unexpected status %+v", status)
+	require.True(t, status.OpkgAvailable, "ready prefix: unexpected status %+v", status)
+	require.False(t, status.ConfigUnreadable, "ready prefix: unexpected status %+v", status)
+	require.True(t, status.Ready, "ready prefix: unexpected status %+v", status)
+	require.False(t, status.CanInstall, "ready prefix: unexpected status %+v", status)
 	for _, pkg := range status.Packages {
-		if !pkg.Installed {
-			t.Fatalf("expected %s installed, got %+v", pkg.Name, status.Packages)
-		}
+		require.True(t, pkg.Installed, "expected %s installed, got %+v", pkg.Name, status.Packages)
 	}
 }
 
@@ -169,15 +161,12 @@ func TestEntwarePrereqsConfigIssuesAndUnreadable(t *testing.T) {
 
 		status := m.EntwarePrereqs(ctx)
 		want := []string{"force_checksum", "no_check_certificate", "offline_root"}
-		if !reflect.DeepEqual(status.ConfigIssues, want) {
-			t.Fatalf("got config issues %v, want %v", status.ConfigIssues, want)
-		}
-		if status.ConfigUnreadable || status.Ready || status.CanInstall {
-			t.Fatalf("config issues must block ready and can_install: %+v", status)
-		}
-		if _, err := m.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrEntwarePrereqsUnavailable) {
-			t.Fatalf("install with config issues: got %v, want ErrEntwarePrereqsUnavailable", err)
-		}
+		require.Equal(t, want, status.ConfigIssues)
+		require.False(t, status.ConfigUnreadable, "config issues must block ready and can_install: %+v", status)
+		require.False(t, status.Ready, "config issues must block ready and can_install: %+v", status)
+		require.False(t, status.CanInstall, "config issues must block ready and can_install: %+v", status)
+		_, err := m.InstallEntwarePrereqs(ctx)
+		require.ErrorIs(t, err, ErrEntwarePrereqsUnavailable, "install with config issues")
 	})
 
 	for _, tc := range []struct {
@@ -193,12 +182,8 @@ func TestEntwarePrereqsConfigIssuesAndUnreadable(t *testing.T) {
 			setup: func(t *testing.T, prefix string) {
 				target := filepath.Join(prefix, "tmp/real-opkg.conf")
 				writePrereqFile(t, target, "dest root /\n", 0644)
-				if err := os.MkdirAll(filepath.Join(prefix, "etc"), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(target, filepath.Join(prefix, "etc/opkg.conf")); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(filepath.Join(prefix, "etc"), 0755))
+				require.NoError(t, os.Symlink(target, filepath.Join(prefix, "etc/opkg.conf")))
 			},
 		},
 		{
@@ -212,12 +197,8 @@ func TestEntwarePrereqsConfigIssuesAndUnreadable(t *testing.T) {
 			setup: func(t *testing.T, prefix string) {
 				writeCleanOpkgConf(t, prefix)
 				targetDir := filepath.Join(prefix, "tmp/opkg-dir")
-				if err := os.MkdirAll(targetDir, 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(targetDir, filepath.Join(prefix, "etc/opkg")); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(targetDir, 0755))
+				require.NoError(t, os.Symlink(targetDir, filepath.Join(prefix, "etc/opkg")))
 			},
 		},
 		{
@@ -226,12 +207,8 @@ func TestEntwarePrereqsConfigIssuesAndUnreadable(t *testing.T) {
 				writeCleanOpkgConf(t, prefix)
 				target := filepath.Join(prefix, "tmp/evil.conf")
 				writePrereqFile(t, target, "dest root /\n", 0644)
-				if err := os.MkdirAll(filepath.Join(prefix, "etc/opkg"), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(target, filepath.Join(prefix, "etc/opkg/symlink.conf")); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(filepath.Join(prefix, "etc/opkg"), 0755))
+				require.NoError(t, os.Symlink(target, filepath.Join(prefix, "etc/opkg/symlink.conf")))
 			},
 		},
 	} {
@@ -244,12 +221,11 @@ func TestEntwarePrereqsConfigIssuesAndUnreadable(t *testing.T) {
 			tc.setup(t, prefix)
 
 			status := m.EntwarePrereqs(ctx)
-			if !status.ConfigUnreadable || status.Ready || status.CanInstall {
-				t.Fatalf("expected ConfigUnreadable=true, Ready=false, CanInstall=false; got %+v", status)
-			}
-			if _, err := m.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrEntwarePrereqsUnavailable) {
-				t.Fatalf("install with unreadable config: got %v, want ErrEntwarePrereqsUnavailable", err)
-			}
+			require.True(t, status.ConfigUnreadable, "expected ConfigUnreadable=true, Ready=false, CanInstall=false; got %+v", status)
+			require.False(t, status.Ready, "expected ConfigUnreadable=true, Ready=false, CanInstall=false; got %+v", status)
+			require.False(t, status.CanInstall, "expected ConfigUnreadable=true, Ready=false, CanInstall=false; got %+v", status)
+			_, err := m.InstallEntwarePrereqs(ctx)
+			require.ErrorIs(t, err, ErrEntwarePrereqsUnavailable, "install with unreadable config")
 		})
 	}
 }
@@ -262,14 +238,11 @@ func TestEntwarePrereqsInstallBusyAndIdempotent(t *testing.T) {
 		writeCleanOpkgConf(t, prefix)
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\nexit 0\n", 0755)
 		lock, err := m.lock(unix.LOCK_EX)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		defer lock.Close()
 
-		if _, err := m.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrBusy) {
-			t.Fatalf("locked install: got %v, want ErrBusy", err)
-		}
+		_, err = m.InstallEntwarePrereqs(ctx)
+		require.ErrorIs(t, err, ErrBusy, "locked install")
 	})
 
 	t.Run("pending transaction returns ErrBusy", func(t *testing.T) {
@@ -278,9 +251,8 @@ func TestEntwarePrereqsInstallBusyAndIdempotent(t *testing.T) {
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\nexit 0\n", 0755)
 		writePrereqFile(t, filepath.Join(filepath.Dir(m.metadata), "package-install-in-progress"), "pending\n", 0600)
 
-		if _, err := m.InstallEntwarePrereqs(ctx); !errors.Is(err, ErrBusy) {
-			t.Fatalf("pending transaction install: got %v, want ErrBusy", err)
-		}
+		_, err := m.InstallEntwarePrereqs(ctx)
+		require.ErrorIs(t, err, ErrBusy, "pending transaction install")
 	})
 
 	t.Run("idempotent no-op when all packages installed", func(t *testing.T) {
@@ -294,15 +266,11 @@ func TestEntwarePrereqsInstallBusyAndIdempotent(t *testing.T) {
 		writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
 
 		status, err := m.InstallEntwarePrereqs(ctx)
-		if err != nil {
-			t.Fatalf("idempotent install returned error: %v", err)
-		}
-		if !status.Ready || status.CanInstall {
-			t.Fatalf("unexpected status: %+v", status)
-		}
-		if _, err := os.Stat(calledMarker); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("opkg should not have been called when all prerequisites are present")
-		}
+		require.NoError(t, err, "idempotent install returned error")
+		require.True(t, status.Ready, "unexpected status: %+v", status)
+		require.False(t, status.CanInstall, "unexpected status: %+v", status)
+		_, err = os.Stat(calledMarker)
+		require.ErrorIs(t, err, os.ErrNotExist, "opkg should not have been called when all prerequisites are present")
 	})
 }
 
@@ -342,35 +310,24 @@ exit 0
 	writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
 
 	status, err := m.InstallEntwarePrereqs(ctx)
-	if err != nil {
-		t.Fatalf("install failed: %v", err)
-	}
-	if !status.Ready || status.CanInstall {
-		t.Fatalf("expected ready after install, got %+v", status)
-	}
+	require.NoError(t, err, "install failed")
+	require.True(t, status.Ready, "expected ready after install, got %+v", status)
+	require.False(t, status.CanInstall, "expected ready after install, got %+v", status)
 
 	rawLog, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	gotLines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
 	wantLines := []string{"update", "install openssl-util wget-ssl"}
-	if !reflect.DeepEqual(gotLines, wantLines) {
-		t.Fatalf("opkg invocations = %q, want %q", gotLines, wantLines)
-	}
+	require.Equal(t, wantLines, gotLines, "opkg invocations")
 
 	rawEnv, err := os.ReadFile(envFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	envText := string(rawEnv)
-	if strings.Contains(envText, "OPKG_CONF_DIR=") || strings.Contains(envText, "OFFLINE_ROOT=") {
-		t.Fatalf("poisoned env leaked into opkg: %s", envText)
-	}
+	require.NotContains(t, envText, "OPKG_CONF_DIR=", "poisoned env leaked into opkg")
+	require.NotContains(t, envText, "OFFLINE_ROOT=", "poisoned env leaked into opkg")
 	wantPathPrefix := "PATH=" + filepath.Join(prefix, "bin") + ":" + filepath.Join(prefix, "sbin") + ":"
-	if !strings.Contains(envText, wantPathPrefix) || !strings.Contains(envText, "LC_ALL=C") {
-		t.Fatalf("unexpected opkg env: %s", envText)
-	}
+	require.Contains(t, envText, wantPathPrefix, "unexpected opkg env")
+	require.Contains(t, envText, "LC_ALL=C", "unexpected opkg env")
 }
 
 func TestEntwarePrereqsOpkgUpdateSignatureFailureAfterNoise(t *testing.T) {
@@ -396,12 +353,9 @@ exit 0
 	writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
 
 	_, err := m.InstallEntwarePrereqs(ctx)
-	if err == nil || err.Error() != "opkg update reported a signature verification failure" {
-		t.Fatalf("got err=%v, want signature verification failure", err)
-	}
-	if _, statErr := os.Stat(installCalled); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatal("opkg install must not run after opkg update signature failure")
-	}
+	require.EqualError(t, err, "opkg update reported a signature verification failure")
+	_, statErr := os.Stat(installCalled)
+	require.ErrorIs(t, statErr, os.ErrNotExist, "opkg install must not run after opkg update signature failure")
 }
 
 func TestEntwarePrereqsInstallOpkgFailureClassifiedWithoutLeakingOutput(t *testing.T) {
@@ -415,19 +369,11 @@ func TestEntwarePrereqsInstallOpkgFailureClassifiedWithoutLeakingOutput(t *testi
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\necho 'Downloading https://user:TOP_SECRET_TOKEN@private-feed.example/Packages.gz' >&2\nexit 1\n", 0755)
 
 		status, err := m.InstallEntwarePrereqs(ctx)
-		if err == nil {
-			t.Fatal("expected error from failing opkg update")
-		}
-		if status.Ready {
-			t.Fatalf("status must not be ready: %+v", status)
-		}
-		if err.Error() != "opkg update failed (exit 1)" {
-			t.Fatalf("got err=%q, want %q", err.Error(), "opkg update failed (exit 1)")
-		}
+		require.EqualError(t, err, "opkg update failed (exit 1)")
+		require.False(t, status.Ready, "status must not be ready: %+v", status)
 		combined := err.Error() + "\n" + logBuf.String()
-		if strings.Contains(combined, "TOP_SECRET_TOKEN") || strings.Contains(combined, "private-feed.example") {
-			t.Fatalf("private feed details leaked: %s", combined)
-		}
+		require.NotContains(t, combined, "TOP_SECRET_TOKEN", "private feed details leaked")
+		require.NotContains(t, combined, "private-feed.example", "private feed details leaked")
 	})
 
 	t.Run("opkg lock conflict classified", func(t *testing.T) {
@@ -436,9 +382,7 @@ func TestEntwarePrereqsInstallOpkgFailureClassifiedWithoutLeakingOutput(t *testi
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\necho 'Collected errors:\n * opkg_lock: Could not lock /opt/var/lock/opkg.lock: Resource temporarily unavailable.' >&2\nexit 255\n", 0755)
 
 		_, err := m.InstallEntwarePrereqs(ctx)
-		if err == nil || err.Error() != "opkg is locked by another process" {
-			t.Fatalf("got err=%v, want lock error", err)
-		}
+		require.EqualError(t, err, "opkg is locked by another process")
 	})
 
 	t.Run("opkg install exit code classified", func(t *testing.T) {
@@ -447,9 +391,7 @@ func TestEntwarePrereqsInstallOpkgFailureClassifiedWithoutLeakingOutput(t *testi
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\nif [ \"$1\" = \"update\" ]; then exit 0; fi\necho 'Cannot install https://user:TOP_SECRET_TOKEN@private-feed.example/pkg.ipk' >&2\nexit 2\n", 0755)
 
 		_, err := m.InstallEntwarePrereqs(ctx)
-		if err == nil || err.Error() != "opkg install failed (exit 2)" {
-			t.Fatalf("got err=%v, want 'opkg install failed (exit 2)'", err)
-		}
+		require.EqualError(t, err, "opkg install failed (exit 2)")
 	})
 }
 
@@ -470,18 +412,12 @@ wait
 	start := time.Now()
 	_, err := m.InstallEntwarePrereqs(ctx)
 	elapsed := time.Since(start)
-	if err == nil || err.Error() != "opkg update timed out" {
-		t.Fatalf("got err=%v, want 'opkg update timed out'", err)
-	}
-	if elapsed > 3*time.Second {
-		t.Fatalf("timeout did not promptly terminate process group: elapsed=%v", elapsed)
-	}
+	require.EqualError(t, err, "opkg update timed out")
+	require.LessOrEqual(t, elapsed, 3*time.Second, "timeout did not promptly terminate process group")
 
 	// Exclusive job lock must be released immediately after timeout.
 	lock, lockErr := m.lock(unix.LOCK_EX)
-	if lockErr != nil {
-		t.Fatalf("job.lock remained held after timeout: %v", lockErr)
-	}
+	require.NoError(t, lockErr, "job.lock remained held after timeout")
 	_ = lock.Close()
 }
 
@@ -501,20 +437,14 @@ func withOpkgTimeouts(t *testing.T, updateTimeout, installTimeout, termGrace tim
 func assertProcNotLive(t *testing.T, pidFile string) {
 	t.Helper()
 	rawPID, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("read child pid file %s: %v", pidFile, err)
-	}
+	require.NoError(t, err, "read child pid file %s", pidFile)
 	pid := strings.TrimSpace(string(rawPID))
-	if !isASCIIUnsigned(pid) {
-		t.Fatalf("invalid child pid %q", pid)
-	}
+	require.True(t, isASCIIUnsigned(pid), "invalid child pid %q", pid)
 	stat, err := os.ReadFile("/proc/" + pid + "/stat")
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	if err != nil {
-		t.Fatalf("read /proc/%s/stat: %v", pid, err)
-	}
+	require.NoError(t, err, "read /proc/%s/stat", pid)
 	idx := bytes.LastIndexByte(stat, ')')
 	if idx >= 0 && idx+1 < len(stat) {
 		fields := strings.Fields(string(stat[idx+1:]))
@@ -522,7 +452,7 @@ func assertProcNotLive(t *testing.T, pidFile string) {
 			return
 		}
 	}
-	t.Fatalf("child pid %s remained live after timeout cleanup: %s", pid, strings.TrimSpace(string(stat)))
+	require.FailNowf(t, "child remained live", "child pid %s remained live after timeout cleanup: %s", pid, strings.TrimSpace(string(stat)))
 }
 
 func TestStatLineLiveInPGRP(t *testing.T) {
@@ -539,9 +469,7 @@ func TestStatLineLiveInPGRP(t *testing.T) {
 		{name: "malformed line ignored", line: "42 no-parens S 1 100\n", pgrp: "100", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := statLineLiveInPGRP([]byte(tc.line), tc.pgrp); got != tc.want {
-				t.Fatalf("statLineLiveInPGRP(%q, %q) = %v, want %v", tc.line, tc.pgrp, got, tc.want)
-			}
+			require.Equal(t, tc.want, statLineLiveInPGRP([]byte(tc.line), tc.pgrp), "statLineLiveInPGRP(%q, %q)", tc.line, tc.pgrp)
 		})
 	}
 }
@@ -574,12 +502,9 @@ exit 1
 		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
 
 		status, err := m.InstallEntwarePrereqs(context.Background())
-		if err != nil {
-			t.Fatalf("install failed despite independent larger budget: %v", err)
-		}
-		if !status.Ready || status.CanInstall {
-			t.Fatalf("expected ready after install, got %+v", status)
-		}
+		require.NoError(t, err, "install failed despite independent larger budget")
+		require.True(t, status.Ready, "expected ready after install, got %+v", status)
+		require.False(t, status.CanInstall, "expected ready after install, got %+v", status)
 	})
 
 	t.Run("install timeout is classified and releases lock", func(t *testing.T) {
@@ -599,16 +524,10 @@ wait
 		start := time.Now()
 		_, err := m.InstallEntwarePrereqs(context.Background())
 		elapsed := time.Since(start)
-		if err == nil || err.Error() != "opkg install timed out" {
-			t.Fatalf("got err=%v, want 'opkg install timed out'", err)
-		}
-		if elapsed > 1200*time.Millisecond {
-			t.Fatalf("install timeout did not promptly terminate under install budget: elapsed=%v", elapsed)
-		}
+		require.EqualError(t, err, "opkg install timed out")
+		require.LessOrEqual(t, elapsed, 1200*time.Millisecond, "install timeout did not promptly terminate under install budget")
 		lock, lockErr := m.lock(unix.LOCK_EX)
-		if lockErr != nil {
-			t.Fatalf("job.lock remained held after install timeout: %v", lockErr)
-		}
+		require.NoError(t, lockErr, "job.lock remained held after install timeout")
 		_ = lock.Close()
 	})
 }
@@ -630,20 +549,13 @@ wait
 		start := time.Now()
 		_, err := m.InstallEntwarePrereqs(context.Background())
 		elapsed := time.Since(start)
-		if err == nil || err.Error() != "opkg update timed out" {
-			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
-		}
+		require.EqualError(t, err, "opkg update timed out")
 		raw, readErr := os.ReadFile(marker)
-		if readErr != nil || string(raw) != "term" {
-			t.Fatalf("expected SIGTERM trap to write marker before SIGKILL; read=%q err=%v", string(raw), readErr)
-		}
-		if elapsed >= 1800*time.Millisecond {
-			t.Fatalf("expected graceful SIGTERM exit before grace expired, elapsed=%v", elapsed)
-		}
+		require.NoError(t, readErr, "expected SIGTERM trap to write marker before SIGKILL")
+		require.Equal(t, "term", string(raw), "expected SIGTERM trap to write marker before SIGKILL")
+		require.Less(t, elapsed, 1800*time.Millisecond, "expected graceful SIGTERM exit before grace expired")
 		lock, lockErr := m.lock(unix.LOCK_EX)
-		if lockErr != nil {
-			t.Fatalf("job.lock remained held after SIGTERM timeout: %v", lockErr)
-		}
+		require.NoError(t, lockErr, "job.lock remained held after SIGTERM timeout")
 		_ = lock.Close()
 	})
 
@@ -664,20 +576,12 @@ wait
 		start := time.Now()
 		_, err := m.InstallEntwarePrereqs(context.Background())
 		elapsed := time.Since(start)
-		if err == nil || err.Error() != "opkg update timed out" {
-			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
-		}
-		if elapsed < 500*time.Millisecond {
-			t.Fatalf("killed before timeout+grace elapsed: elapsed=%v", elapsed)
-		}
-		if elapsed > 2500*time.Millisecond {
-			t.Fatalf("SIGKILL escalation did not promptly reap stubborn process group: elapsed=%v", elapsed)
-		}
+		require.EqualError(t, err, "opkg update timed out")
+		require.GreaterOrEqual(t, elapsed, 500*time.Millisecond, "killed before timeout+grace elapsed")
+		require.LessOrEqual(t, elapsed, 2500*time.Millisecond, "SIGKILL escalation did not promptly reap stubborn process group")
 		assertProcNotLive(t, childPIDFile)
 		lock, lockErr := m.lock(unix.LOCK_EX)
-		if lockErr != nil {
-			t.Fatalf("job.lock remained held after SIGKILL escalation: %v", lockErr)
-		}
+		require.NoError(t, lockErr, "job.lock remained held after SIGKILL escalation")
 		_ = lock.Close()
 	})
 
@@ -702,20 +606,12 @@ wait
 		start := time.Now()
 		_, err := m.InstallEntwarePrereqs(context.Background())
 		elapsed := time.Since(start)
-		if err == nil || err.Error() != "opkg update timed out" {
-			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
-		}
-		if elapsed < 500*time.Millisecond {
-			t.Fatalf("returned before grace+SIGKILL for surviving detached child: elapsed=%v", elapsed)
-		}
-		if elapsed > 2500*time.Millisecond {
-			t.Fatalf("SIGKILL escalation did not promptly kill detached child: elapsed=%v", elapsed)
-		}
+		require.EqualError(t, err, "opkg update timed out")
+		require.GreaterOrEqual(t, elapsed, 500*time.Millisecond, "returned before grace+SIGKILL for surviving detached child")
+		require.LessOrEqual(t, elapsed, 2500*time.Millisecond, "SIGKILL escalation did not promptly kill detached child")
 		assertProcNotLive(t, childPIDFile)
 		lock, lockErr := m.lock(unix.LOCK_EX)
-		if lockErr != nil {
-			t.Fatalf("job.lock remained held after detached child cleanup: %v", lockErr)
-		}
+		require.NoError(t, lockErr, "job.lock remained held after detached child cleanup")
 		_ = lock.Close()
 	})
 
@@ -738,20 +634,12 @@ exit 0
 		start := time.Now()
 		_, err := m.InstallEntwarePrereqs(context.Background())
 		elapsed := time.Since(start)
-		if err == nil || err.Error() != "opkg update timed out" {
-			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
-		}
-		if elapsed < 500*time.Millisecond {
-			t.Fatalf("returned before phase timeout+grace elapsed: elapsed=%v", elapsed)
-		}
-		if elapsed > 2500*time.Millisecond {
-			t.Fatalf("SIGKILL escalation did not promptly kill pipe-holding child: elapsed=%v", elapsed)
-		}
+		require.EqualError(t, err, "opkg update timed out")
+		require.GreaterOrEqual(t, elapsed, 500*time.Millisecond, "returned before phase timeout+grace elapsed")
+		require.LessOrEqual(t, elapsed, 2500*time.Millisecond, "SIGKILL escalation did not promptly kill pipe-holding child")
 		assertProcNotLive(t, childPIDFile)
 		lock, lockErr := m.lock(unix.LOCK_EX)
-		if lockErr != nil {
-			t.Fatalf("job.lock remained held after pipe-holding child cleanup: %v", lockErr)
-		}
+		require.NoError(t, lockErr, "job.lock remained held after pipe-holding child cleanup")
 		_ = lock.Close()
 	})
 }

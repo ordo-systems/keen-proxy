@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestFreeReservationRetention(t *testing.T) {
@@ -16,9 +18,8 @@ func TestFreeReservationRetention(t *testing.T) {
 	reserve := func(name string, mayEvict bool) Reservation {
 		t.Helper()
 		res, ok := c.Reserve(name, mayEvict)
-		if !ok || !res.TakesSlot() {
-			t.Fatalf("failed to reserve %q", name)
-		}
+		require.True(t, ok, "failed to reserve %q", name)
+		require.True(t, res.TakesSlot(), "failed to reserve %q", name)
 		return res
 	}
 	backed := reserve("backed.test", true)
@@ -26,9 +27,7 @@ func TestFreeReservationRetention(t *testing.T) {
 	c.mu.Lock()
 	dropped := c.dropOldestFreeLocked()
 	c.mu.Unlock()
-	if dropped {
-		t.Fatal("drop reported a free slot when only a victim-backed promise existed")
-	}
+	require.False(t, dropped, "drop reported a free slot when only a victim-backed promise existed")
 
 	c.Retain(func(name string, _ time.Time, _ bool) bool {
 		return name != "fill-0000.test" && name != "fill-0001.test"
@@ -36,22 +35,19 @@ func TestFreeReservationRetention(t *testing.T) {
 	first := reserve("z-oldest-free.test", false)
 	second := reserve("a-newest-free.test", false)
 	c.SetErrorAt("priority.test", "priority failure", now)
-	if _, stored := c.CommitAttempt(first, nil, "late failure", now); stored {
-		t.Fatal("oldest free promise accepted a late result after priority admission")
-	}
-	if _, stored := c.CommitAttempt(second, nil, "late failure", now); !stored {
-		t.Fatal("newer free promise did not retain its slot")
-	}
-	if got := c.Snapshot([]string{"victim.test", "priority.test"}); len(got) != 2 || c.Limited() {
-		t.Fatalf("priority admission displaced an existing record, snapshot=%v limited=%t", got, c.Limited())
-	}
+	_, stored := c.CommitAttempt(first, nil, "late failure", now)
+	require.False(t, stored, "oldest free promise accepted a late result after priority admission")
+	_, stored = c.CommitAttempt(second, nil, "late failure", now)
+	require.True(t, stored, "newer free promise did not retain its slot")
+	require.Len(t, c.Snapshot([]string{"victim.test", "priority.test"}), 2, "priority admission displaced an existing record")
+	require.False(t, c.Limited(), "priority admission displaced an existing record")
 
-	if _, stored := c.CommitAttempt(backed, nil, "late failure", now); !stored {
-		t.Fatal("earlier victim-backed promise was revoked instead of the oldest free one")
-	}
+	_, stored = c.CommitAttempt(backed, nil, "late failure", now)
+	require.True(t, stored, "earlier victim-backed promise was revoked instead of the oldest free one")
 	got := c.Snapshot([]string{"victim.test", "backed.test", "fill-0002.test"})
-	if len(got) != 2 || got[0].Name != "backed.test" || got[1].Name != "fill-0002.test" ||
-		c.Size() != MaxRecords || !c.Limited() {
-		t.Fatalf("backed commit did not replace only its victim: snapshot=%v size=%d limited=%t", got, c.Size(), c.Limited())
-	}
+	require.Len(t, got, 2, "backed commit did not replace only its victim: snapshot=%v", got)
+	require.Equal(t, "backed.test", got[0].Name, "backed commit did not replace only its victim: snapshot=%v", got)
+	require.Equal(t, "fill-0002.test", got[1].Name, "backed commit did not replace only its victim: snapshot=%v", got)
+	require.Equal(t, MaxRecords, c.Size(), "backed commit size")
+	require.True(t, c.Limited(), "backed commit limited")
 }

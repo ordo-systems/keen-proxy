@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
@@ -22,9 +25,9 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 		retained := probeAddress{name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41")}
 		d := &Daemon{failover: failoverRuntime{probeAddr: retained}}
 		got := d.probeAllWithTimeouts(t.Context(), nil, literalURL, 0, timeout, timeout)
-		if got == nil || len(got) != 0 || d.failover.probeAddr != retained {
-			t.Fatalf("empty cycle: results=%v, retained=%+v; want a nonnil empty map and untouched address", got, d.failover.probeAddr)
-		}
+		require.NotNil(t, got, "empty cycle: want a nonnil empty map")
+		require.Empty(t, got, "empty cycle: want a nonnil empty map")
+		require.Equal(t, retained, d.failover.probeAddr, "empty cycle: want untouched address")
 	})
 
 	for _, tt := range []struct {
@@ -36,14 +39,13 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &Daemon{}
 			got := d.probeAllWithTimeouts(t.Context(), ids, tt.url, 0, timeout, timeout)
-			if len(got) != len(ids) {
-				t.Fatalf("results=%v; want one result for each of %v", got, ids)
-			}
+			require.Len(t, got, len(ids), "results=%v; want one result for each of %v", got, ids)
 			for _, id := range ids {
 				r := got[id]
-				if r.err == nil || r.err.Error() != tt.want || r.unknown || r.latency != 0 || r.recovery != recoveryNone {
-					t.Errorf("%s: result=%+v; want known error %q, no latency or recovery evidence", id, r, tt.want)
-				}
+				assert.EqualError(t, r.err, tt.want, "%s: result=%+v", id, r)
+				assert.False(t, r.unknown, "%s: result=%+v", id, r)
+				assert.Zero(t, r.latency, "%s: result=%+v", id, r)
+				assert.Equal(t, recoveryNone, r.recovery, "%s: result=%+v", id, r)
 			}
 		})
 	}
@@ -83,9 +85,9 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 			}
 			input := slices.Clone(ids)
 			got := d.probeAllWithTimeouts(ctx, input, "http://probe.invalid/probe", 0, timeout, timeout)
-			if len(got) != len(ids) || !slices.Equal(input, ids) || d.failover.probeAddr != retained {
-				t.Fatalf("results=%v, input=%v, retained=%+v; want all IDs and unchanged input/address", got, input, d.failover.probeAddr)
-			}
+			require.Len(t, got, len(ids), "results=%v; want all IDs", got)
+			require.Equal(t, ids, input, "probeAllWithTimeouts mutated input")
+			require.Equal(t, retained, d.failover.probeAddr, "probeAllWithTimeouts changed retained address")
 			for _, id := range ids {
 				r := got[id]
 				wantRecovery := recoveryNone
@@ -93,8 +95,11 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 					wantRecovery = recoveryFailed
 				}
 				assertProbeResolutionCause(t, r.err, "probe.invalid", tt.wantCause)
-				if !r.unknown || r.latency != 0 || r.recovery != wantRecovery || (tt.cancel && !errors.Is(r.err, cancelCause)) {
-					t.Errorf("%s: result=%+v; want unknown DNS failure, zero latency, recovery=%v", id, r, wantRecovery)
+				assert.True(t, r.unknown, "%s: result=%+v", id, r)
+				assert.Zero(t, r.latency, "%s: result=%+v", id, r)
+				assert.Equal(t, wantRecovery, r.recovery, "%s: result=%+v", id, r)
+				if tt.cancel {
+					assert.ErrorIs(t, r.err, cancelCause, "%s: result=%+v", id, r)
 				}
 			}
 		})

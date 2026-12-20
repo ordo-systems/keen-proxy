@@ -7,6 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestNFTBatchKernel is opt-in and always creates a private Linux network
@@ -21,12 +24,8 @@ func TestNFTBatchKernel(t *testing.T) {
 	p.BlockEncryptedDNS = true
 	p.DNSPort = 853
 	batch, err := p.NFTBatch()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(batch), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte(batch), 0600))
 	cmd := exec.CommandContext(t.Context(), "unshare", "--net", "--", "sh", "-ec", `
 		nft add table inet fw4
 		nft -c -f generated.nft
@@ -47,13 +46,10 @@ func TestNFTBatchKernel(t *testing.T) {
 		nft list table inet fw4 >/dev/null
 	`)
 	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("nft in private namespace: %v\n%s", err, out)
-	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "nft in private namespace:\n%s", out)
 	raw, err := os.ReadFile(filepath.Join(dir, "after.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	type nftObject struct {
 		Name, Chain, Hook, Type, Policy string
 		Prio                            int
@@ -62,9 +58,7 @@ func TestNFTBatchKernel(t *testing.T) {
 	var dump struct {
 		NFTables []struct{ Chain, Rule *nftObject }
 	}
-	if err := json.Unmarshal(raw, &dump); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(raw, &dump))
 	hooks := map[string]nftObject{}
 	rules := map[string]int{}
 	originalPorts := map[int]int{}
@@ -77,9 +71,7 @@ func TestNFTBatchKernel(t *testing.T) {
 			for _, expr := range entry.Rule.Expr {
 				if bytes.Contains(expr, []byte(`"proto-dst"`)) {
 					var match struct{ Match struct{ Right int } }
-					if err := json.Unmarshal(expr, &match); err != nil {
-						t.Fatalf("nft did not type %s original port as a number: %s", entry.Rule.Chain, expr)
-					}
+					require.NoError(t, json.Unmarshal(expr, &match), "nft did not type %s original port as a number: %s", entry.Rule.Chain, expr)
 					originalPorts[match.Match.Right]++
 				}
 			}
@@ -97,16 +89,13 @@ func TestNFTBatchKernel(t *testing.T) {
 		{"dns_guard_forward", "filter", "forward", -6, 8},
 	} {
 		got := hooks[want.name]
-		if got.Type != want.kind || got.Hook != want.hook || got.Prio != want.priority || got.Policy != "accept" || rules[want.name] != want.rules {
-			t.Errorf("%s installed as %s/%s/%d policy %s with %d rules; want %s/%s/%d accept with %d rules",
-				want.name, got.Type, got.Hook, got.Prio, got.Policy, rules[want.name], want.kind, want.hook, want.priority, want.rules)
-		}
+		assert.Equal(t, want.kind, got.Type, "%s chain type", want.name)
+		assert.Equal(t, want.hook, got.Hook, "%s chain hook", want.name)
+		assert.Equal(t, want.priority, got.Prio, "%s chain priority", want.name)
+		assert.Equal(t, "accept", got.Policy, "%s chain policy", want.name)
+		assert.Equal(t, want.rules, rules[want.name], "%s rule count", want.name)
 	}
-	if len(hooks) != 6 {
-		t.Errorf("installed %d hooks, want 6", len(hooks))
-	}
-	if originalPorts[53] != 4 || originalPorts[853] != 8 || len(originalPorts) != 2 {
-		t.Errorf("unexpected installed original destination ports: %v", originalPorts)
-	}
+	assert.Len(t, hooks, 6, "installed hooks")
+	assert.Equal(t, map[int]int{53: 4, 853: 8}, originalPorts, "unexpected installed original destination ports")
 	t.Logf("installed owned table and rules: %v; numeric original port matches: %v", rules, originalPorts)
 }

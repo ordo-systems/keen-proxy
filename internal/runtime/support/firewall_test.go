@@ -3,10 +3,10 @@ package support
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/stretchr/testify/require"
 )
 
 // Old or tampered journal files must never bypass support-bundle redaction.
@@ -29,28 +29,20 @@ func TestFirewallRejectsUntrustedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var e journal.Entry
-			if err := json.Unmarshal([]byte(tc.payload), &e); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(tc.payload), &e))
 			got := Entry(journal.Audit, e, func(_, _ string) string { return "alias" })
 			data, err := json.Marshal(got)
-			if err != nil {
-				t.Fatal(err)
+			require.NoError(t, err)
+			require.NotContains(t, string(data), "private", "untrusted data retained")
+			require.Equal(t, tc.wantEvent, got.Firewall != nil, "unexpected diagnostic event: %s", data)
+			if got.Firewall != nil {
+				require.Equal(t, tc.wantBefore, got.Firewall.Before != nil, "unexpected check: %s", data)
+				require.Nil(t, got.Firewall.Insert, "unexpected insertion: %s", data)
 			}
-			if strings.Contains(string(data), "private") {
-				t.Fatalf("untrusted data retained: %s", data)
-			}
-			if (got.Firewall != nil) != tc.wantEvent {
-				t.Fatalf("unexpected diagnostic event: %s", data)
-			}
-			if got.Firewall != nil && (got.Firewall.Before != nil) != tc.wantBefore {
-				t.Fatalf("unexpected check: %s", data)
-			}
-			if got.Firewall != nil && got.Firewall.Insert != nil {
-				t.Fatalf("unexpected insertion: %s", data)
-			}
-			if tc.wantBefore && (got.Firewall.Before.ExitCode != -1 || got.Firewall.Before.Reason != "" || got.Firewall.Before.Error != "") {
-				t.Fatalf("metadata was not sanitized: %s", data)
+			if tc.wantBefore {
+				require.Equal(t, -1, got.Firewall.Before.ExitCode, "metadata was not sanitized: %s", data)
+				require.Empty(t, got.Firewall.Before.Reason, "metadata was not sanitized: %s", data)
+				require.Empty(t, got.Firewall.Before.Error, "metadata was not sanitized: %s", data)
 			}
 		})
 	}
@@ -64,13 +56,11 @@ func TestFirewallExitCodeBounds(t *testing.T) {
 		t.Run(fmt.Sprint(tc.input), func(t *testing.T) {
 			raw := fmt.Sprintf(`{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","exit_code":%d}}}`, tc.input)
 			var entry journal.Entry
-			if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(raw), &entry))
 			got := FirewallEvent(entry)
-			if got == nil || got.Before == nil || got.Before.ExitCode != tc.want {
-				t.Fatalf("exit %d not normalized to %d: %+v", tc.input, tc.want, got)
-			}
+			require.NotNil(t, got, "exit %d not normalized to %d", tc.input, tc.want)
+			require.NotNil(t, got.Before, "exit %d not normalized to %d: %+v", tc.input, tc.want, got)
+			require.Equal(t, tc.want, got.Before.ExitCode, "exit %d not normalized to %d: %+v", tc.input, tc.want, got)
 		})
 	}
 }
@@ -86,29 +76,26 @@ func TestFirewallTriggerAndTiming(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var e journal.Entry
 			raw := `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored"` + tc.metadata + `}}`
-			if err := json.Unmarshal([]byte(raw), &e); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(raw), &e))
 			got := Entry(journal.Audit, e, func(_, _ string) string { return "alias" })
 			data, err := json.Marshal(got)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			text := string(data)
-			if !strings.Contains(text, tc.want) || strings.Contains(text, "private-source") || strings.Contains(text, `"duration_ms":-1`) {
-				t.Fatalf("invalid recovery metadata: %s", data)
+			require.Contains(t, text, tc.want, "invalid recovery metadata")
+			require.NotContains(t, text, "private-source", "invalid recovery metadata")
+			require.NotContains(t, text, `"duration_ms":-1`, "invalid recovery metadata")
+			if tc.name == "hook" {
+				require.Contains(t, text, `"duration_ms":0`, "zero duration lost")
 			}
-			if tc.name == "hook" && !strings.Contains(text, `"duration_ms":0`) {
-				t.Fatalf("zero duration lost: %s", data)
+			if tc.name == "poll" {
+				require.Contains(t, text, `"duration_ms":42`, "duration lost")
 			}
-			if tc.name == "poll" && !strings.Contains(text, `"duration_ms":42`) {
-				t.Fatalf("duration lost: %s", data)
+			if tc.name == "fw4" {
+				require.Contains(t, text, `"duration_ms":7`, "firewall4 event duration lost")
 			}
-			if tc.name == "fw4" && !strings.Contains(text, `"duration_ms":7`) {
-				t.Fatalf("firewall4 event duration lost: %s", data)
-			}
-			if (tc.name == "legacy" || tc.name == "unknown") && (strings.Contains(text, `"trigger"`) || strings.Contains(text, `"duration_ms"`)) {
-				t.Fatalf("missing/invalid metadata invented: %s", data)
+			if tc.name == "legacy" || tc.name == "unknown" {
+				require.NotContains(t, text, `"trigger"`, "missing/invalid metadata invented")
+				require.NotContains(t, text, `"duration_ms"`, "missing/invalid metadata invented")
 			}
 		})
 	}
@@ -119,23 +106,19 @@ func TestFirewallTriggerAndTiming(t *testing.T) {
 func TestFirewallSanitizesFw4EventTrigger(t *testing.T) {
 	var entry journal.Entry
 	raw := `{"actor":"watchdog","target":"firewall","firewall":{"trigger":"fw4_event","duration_ms":0,"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","exit_code":1,"reason":"check_failed"}}}`
-	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &entry))
 	got := FirewallEvent(entry)
-	if got == nil || got.Trigger != "fw4_event" || got.DurationMS == nil || *got.DurationMS != 0 || got.Before == nil {
-		t.Fatalf("firewall4 event dropped or changed: %+v", got)
-	}
+	require.NotNil(t, got, "firewall4 event dropped")
+	require.Equal(t, "fw4_event", got.Trigger, "firewall4 event changed: %+v", got)
+	require.NotNil(t, got.DurationMS, "firewall4 event changed: %+v", got)
+	require.Equal(t, int64(0), *got.DurationMS, "firewall4 event changed: %+v", got)
+	require.NotNil(t, got.Before, "firewall4 event changed: %+v", got)
 	data, err := json.Marshal(got)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), `"trigger":"fw4_event"`) {
-		t.Fatalf("firewall4 trigger missing from archive: %s", data)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"trigger":"fw4_event"`, "firewall4 trigger missing from archive")
 
 	entry.Firewall.Trigger = "fw4_watcher"
-	if got := FirewallEvent(entry); got == nil || got.Trigger != "" {
-		t.Fatalf("unknown trigger retained: %+v", got)
-	}
+	got = FirewallEvent(entry)
+	require.NotNil(t, got, "unknown trigger dropped event")
+	require.Empty(t, got.Trigger, "unknown trigger retained: %+v", got)
 }

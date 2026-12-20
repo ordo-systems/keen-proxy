@@ -13,6 +13,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSingBoxExportPreservesUnion(t *testing.T) {
@@ -20,33 +22,24 @@ func TestSingBoxExportPreservesUnion(t *testing.T) {
 	// nested exact/suffix are already covered and must not widen the union.
 	const source = `{"version":5,"rules":[{"domain":["example.com","ru"]},{"domain_suffix":[".example.com",".nested.example.com",".ru"],"ip_cidr":["192.0.2.0/25","192.0.2.128/25","2001:db8::/32"]},{"type":"default","domain":["child.example.com"]}]}`
 	preview := Decode(SingBox, []byte(source))
-	if !preview.Valid {
-		t.Fatalf("source rejected: %+v", preview.Issues)
-	}
+	require.True(t, preview.Valid, "source rejected: %+v", preview.Issues)
 	var original option.PlainRuleSetCompat
-	if err := json.Unmarshal([]byte(source), &original); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(source), &original))
 	wantRules := compileSingBoxTestRules(t, original.Options.Rules)
 	for _, format := range []Format{SingBox, SRS} {
 		t.Run(string(format), func(t *testing.T) {
 			encoded, _, err := Encode(format, preview.List)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			decoded := Decode(format, encoded)
-			if !decoded.Valid {
-				t.Fatalf("export cannot be imported: %+v", decoded.Issues)
-			}
+			require.True(t, decoded.Valid, "export cannot be imported: %+v", decoded.Issues)
 			var exported option.PlainRuleSetCompat
 			if format == SRS {
 				exported, err = srs.Read(bytes.NewReader(encoded), false)
 			} else {
 				err = json.Unmarshal(encoded, &exported)
 			}
-			if err != nil || exported.Version != 2 {
-				t.Fatalf("expected portable v2 output: version %d, error %v", exported.Version, err)
-			}
+			require.NoError(t, err)
+			require.Equal(t, uint8(2), exported.Version, "expected portable v2 output")
 			gotRules := compileSingBoxTestRules(t, exported.Options.Rules)
 			for _, probe := range []struct {
 				domain, ip string
@@ -67,12 +60,8 @@ func TestSingBoxExportPreservesUnion(t *testing.T) {
 				{"", "2001:db8::42", true},
 				{"unrelated.test", "2001:db9::", false},
 			} {
-				if original := matchSingBoxTestRules(wantRules, probe.domain, probe.ip); original != probe.want {
-					t.Fatalf("fixture predicate mismatch for %s/%s: got %t, want %t", probe.domain, probe.ip, original, probe.want)
-				}
-				if got := matchSingBoxTestRules(gotRules, probe.domain, probe.ip); got != probe.want {
-					t.Errorf("export mismatch for %s/%s: got %t, want %t", probe.domain, probe.ip, got, probe.want)
-				}
+				require.Equal(t, probe.want, matchSingBoxTestRules(wantRules, probe.domain, probe.ip), "fixture predicate mismatch for %s/%s", probe.domain, probe.ip)
+				assert.Equal(t, probe.want, matchSingBoxTestRules(gotRules, probe.domain, probe.ip), "export mismatch for %s/%s", probe.domain, probe.ip)
 			}
 		})
 	}
@@ -83,9 +72,7 @@ func compileSingBoxTestRules(t *testing.T, options []option.HeadlessRule) []adap
 	rules := make([]adapter.HeadlessRule, 0, len(options))
 	for _, opt := range options {
 		r, err := rule.NewHeadlessRule(context.Background(), opt)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		rules = append(rules, r)
 	}
 	return rules
@@ -134,9 +121,9 @@ func TestSingBoxRejectsUnrepresentableOrMalformedSource(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Decode(SingBox, []byte(tc.input))
-			if got.Valid || len(got.Issues) == 0 || got.Issues[0].Location != tc.location {
-				t.Fatalf("expected rejection at %s, got %+v", tc.location, got)
-			}
+			require.False(t, got.Valid)
+			require.NotEmpty(t, got.Issues)
+			require.Equal(t, tc.location, got.Issues[0].Location)
 		})
 	}
 }
@@ -146,7 +133,7 @@ func TestSingBoxPredicateValueLimit(t *testing.T) {
 	input := `{"version":2,"rules":[{"domain_suffix":[` +
 		strings.Repeat(`"example.com",`, MaxEntries) + `"example.com"]}]}`
 	got := Decode(SingBox, []byte(input))
-	if got.Valid || len(got.Issues) != 1 || got.Issues[0].Location != "rules[0].domain_suffix[20000]" {
-		t.Fatalf("expected predicate limit issue, got %+v", got)
-	}
+	require.False(t, got.Valid)
+	require.Len(t, got.Issues, 1)
+	require.Equal(t, "rules[0].domain_suffix[20000]", got.Issues[0].Location)
 }

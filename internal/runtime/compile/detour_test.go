@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
@@ -65,17 +68,11 @@ func compileDetour(t *testing.T, connections ...model.Connection) (*model.Config
 	t.Helper()
 	cfg := &model.Config{Connections: connections}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("model rejected the typed pair: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "model rejected the typed pair")
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
+	require.NoError(t, err, "compile")
 	var doc obj
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
 	return cfg, out, doc
 }
 
@@ -88,7 +85,7 @@ func endpointByTag(t *testing.T, doc obj, tag string) obj {
 			return ep
 		}
 	}
-	t.Fatalf("endpoint %q not found: %v", tag, doc["endpoints"])
+	require.Failf(t, "endpoint not found", "endpoint %q not found: %v", tag, doc["endpoints"])
 	return nil
 }
 
@@ -123,9 +120,7 @@ func blockOutbounds(t *testing.T, doc obj) int {
 	count := 0
 	for _, value := range doc["outbounds"].([]any) {
 		if ob := value.(obj); ob["tag"] == model.TargetBlock {
-			if ob["type"] != "block" {
-				t.Fatalf("tag %q is not a block outbound: %v", model.TargetBlock, ob)
-			}
+			require.Equal(t, "block", ob["type"], "tag %q is not a block outbound: %v", model.TargetBlock, ob)
 			count++
 		}
 	}
@@ -151,35 +146,20 @@ func TestDetourNativeEndpointPairs(t *testing.T) {
 		for sourceName, source := range sources {
 			t.Run(sourceName+" via "+carrierName, func(t *testing.T) {
 				cfg, out, doc := compileDetour(t, source, carrier)
-				if ep := endpointByTag(t, doc, "carrier"); ep["detour"] != nil {
-					t.Fatalf("standalone carrier gained a detour: %v", ep)
-				}
+				assert.Nil(t, endpointByTag(t, doc, "carrier")["detour"], "standalone carrier gained a detour")
 				switch source.Type {
 				case model.ConnWireGuard, model.ConnAmneziaWG:
-					if ep := endpointByTag(t, doc, "edge"); ep["detour"] != "carrier" {
-						t.Fatalf("native endpoint detour = %v, want carrier", ep["detour"])
-					}
+					assert.Equal(t, "carrier", endpointByTag(t, doc, "edge")["detour"], "native endpoint detour")
 				default:
-					if o := outboundByTag(t, doc, "edge"); o["detour"] != "carrier" {
-						t.Fatalf("outbound detour = %v, want carrier", o["detour"])
-					}
+					assert.Equal(t, "carrier", outboundByTag(t, doc, "edge")["detour"], "outbound detour")
 				}
-				if out.ServerHosts["edge"] != sourceHost || out.ServerHosts["carrier"] != carrierHost {
-					t.Fatalf("server inventory lost a host: %v", out.ServerHosts)
-				}
-				if hasBypass(out, sourceHost) {
-					t.Fatalf("nested peer %s reached the WAN bypass: %v", sourceHost, out.Plan.Bypass)
-				}
-				if !hasBypass(out, carrierHost) {
-					t.Fatalf("carrier peer %s missing from the WAN bypass: %v", carrierHost, out.Plan.Bypass)
-				}
+				assert.Equal(t, sourceHost, out.ServerHosts["edge"], "server inventory lost a host")
+				assert.Equal(t, carrierHost, out.ServerHosts["carrier"], "server inventory lost a host")
+				assert.False(t, hasBypass(out, sourceHost), "nested peer %s reached the WAN bypass: %v", sourceHost, out.Plan.Bypass)
+				assert.True(t, hasBypass(out, carrierHost), "carrier peer %s missing from the WAN bypass: %v", carrierHost, out.Plan.Bypass)
 				raw, err := ConnectionValidationConfig(cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := engine.Validate(t.Context(), raw); err != nil {
-					t.Fatalf("engine rejected the nested dependency graph: %v", err)
-				}
+				require.NoError(t, err)
+				require.NoError(t, engine.Validate(t.Context(), raw), "engine rejected the nested dependency graph")
 			})
 		}
 	}
@@ -209,52 +189,29 @@ func TestDetourDisabledCarrierBlocksExactEdge(t *testing.T) {
 			}
 			cfg, out, doc := compileDetour(t, append(sources, carrier)...)
 			for _, id := range []string{"edge-wg", "edge-awg"} {
-				if ep := endpointByTag(t, doc, id); ep["detour"] != model.TargetBlock {
-					t.Fatalf("%s detour = %v, want block", id, ep["detour"])
-				}
+				assert.Equal(t, model.TargetBlock, endpointByTag(t, doc, id)["detour"], "%s detour", id)
 			}
 			for _, id := range []string{"edge-link", "edge-raw"} {
-				if o := outboundByTag(t, doc, id); o["detour"] != model.TargetBlock {
-					t.Fatalf("%s detour = %v, want block", id, o["detour"])
-				}
+				assert.Equal(t, model.TargetBlock, outboundByTag(t, doc, id)["detour"], "%s detour", id)
 			}
-			if hasEndpoint(doc, "carrier") {
-				t.Fatal("disabled carrier was emitted as an endpoint")
-			}
-			if count := blockOutbounds(t, doc); count != 1 {
-				t.Fatalf("block outbounds = %d, want one shared outbound", count)
-			}
+			assert.False(t, hasEndpoint(doc, "carrier"), "disabled carrier was emitted as an endpoint")
+			assert.Equal(t, 1, blockOutbounds(t, doc), "want one shared outbound")
 			// The carrier's own fallback keeps working for ordinary routing.
-			if relay := outboundByTag(t, doc, "carrier"); !slices.Equal(relay["outbounds"].([]any), []any{"failover-carrier"}) {
-				t.Fatalf("disabled carrier relay changed: %v", relay)
-			}
-			if chain := outboundByTag(t, doc, "failover-carrier"); chain["default"] != model.TargetDirect {
-				t.Fatalf("carrier fallback changed: %v", chain)
-			}
+			assert.Equal(t, []any{"failover-carrier"}, outboundByTag(t, doc, "carrier")["outbounds"], "disabled carrier relay changed")
+			assert.Equal(t, model.TargetDirect, outboundByTag(t, doc, "failover-carrier")["default"], "carrier fallback changed")
 			for _, id := range []string{"edge-wg", "edge-awg", "edge-link", "edge-raw"} {
 				chain := outboundByTag(t, doc, "failover-"+id)
-				if chain["default"] != id {
-					t.Fatalf("%s explicit fallback changed: %v", id, chain)
-				}
+				assert.Equal(t, id, chain["default"], "%s explicit fallback changed", id)
 			}
-			if hasBypass(out, carrierHost) || hasBypass(out, sourceHost) {
-				t.Fatalf("disabled pair contributed a WAN bypass: %v", out.Plan.Bypass)
-			}
+			assert.False(t, hasBypass(out, carrierHost), "disabled pair contributed a WAN bypass: %v", out.Plan.Bypass)
+			assert.False(t, hasBypass(out, sourceHost), "disabled pair contributed a WAN bypass: %v", out.Plan.Bypass)
 			for _, id := range []string{"edge-wg", "edge-awg", "edge-link", "edge-raw"} {
-				if out.ServerHosts[id] != sourceHost {
-					t.Fatalf("%s host metadata lost: %v", id, out.ServerHosts)
-				}
+				assert.Equal(t, sourceHost, out.ServerHosts[id], "%s host metadata lost", id)
 			}
-			if _, exists := out.ServerHosts["carrier"]; exists {
-				t.Fatalf("disabled carrier kept host inventory: %v", out.ServerHosts)
-			}
+			assert.NotContains(t, out.ServerHosts, "carrier", "disabled carrier kept host inventory")
 			raw, err := ConnectionValidationConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := engine.Validate(t.Context(), raw); err != nil {
-				t.Fatalf("engine rejected blocked endpoint edges: %v", err)
-			}
+			require.NoError(t, err)
+			require.NoError(t, engine.Validate(t.Context(), raw), "engine rejected blocked endpoint edges")
 		})
 	}
 }
@@ -287,17 +244,11 @@ func TestConnectionDetourCompilation(t *testing.T) {
 				cfg.Connections = append(cfg.Connections, model.Connection{ID: "offline", Type: model.ConnLink, Link: "socks5://192.0.2.1:1080", Subscription: "offline-feed"})
 			}
 			cfg.Defaults()
-			if err := cfg.Validate(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, cfg.Validate())
 			out, err := Compile(Input{Config: cfg})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			validation, err := ConnectionValidationConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			wantTag, wantBlock, wantEndpoints := "carrier", 0, 1
 			if tc.disabled {
 				wantTag, wantBlock, wantEndpoints = model.TargetBlock, 1, 0
@@ -305,41 +256,27 @@ func TestConnectionDetourCompilation(t *testing.T) {
 			check := func(raw []byte) obj {
 				t.Helper()
 				var doc obj
-				if err := json.Unmarshal(raw, &doc); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, json.Unmarshal(raw, &doc))
 				for _, id := range []string{"edge-link", "edge-raw"} {
 					child := outboundByTag(t, doc, id)
-					if child["detour"] != wantTag || child["tls"].(obj)["server_name"] != "edge.example" {
-						t.Fatalf("%s: detour or TLS server_name changed: %v", id, child)
-					}
+					assert.Equal(t, wantTag, child["detour"], "%s: detour changed", id)
+					assert.Equal(t, "edge.example", child["tls"].(obj)["server_name"], "%s: TLS server_name changed", id)
 				}
-				if relay := outboundByTag(t, doc, "raw-relay"); relay["detour"] != "carrier" {
-					t.Fatalf("legacy raw relay changed: %v", relay)
-				}
+				assert.Equal(t, "carrier", outboundByTag(t, doc, "raw-relay")["detour"], "legacy raw relay changed")
 				if tc.extra {
-					if sub := outboundByTag(t, doc, "subscription-offline-feed"); sub["default"] != model.TargetBlock {
-						t.Fatalf("disabled subscription selector changed: %v", sub)
-					}
-					if relay := outboundByTag(t, doc, "offline"); !slices.Equal(relay["outbounds"].([]any), []any{"failover-offline"}) {
-						t.Fatalf("disabled subscription member relay changed: %v", relay)
-					}
+					assert.Equal(t, model.TargetBlock, outboundByTag(t, doc, "subscription-offline-feed")["default"], "disabled subscription selector changed")
+					assert.Equal(t, []any{"failover-offline"}, outboundByTag(t, doc, "offline")["outbounds"], "disabled subscription member relay changed")
 				}
-				if count := blockOutbounds(t, doc); count != wantBlock {
-					t.Fatalf("block outbounds = %d, want %d", count, wantBlock)
-				}
+				assert.Equal(t, wantBlock, blockOutbounds(t, doc), "block outbounds")
 				endpoints, _ := doc["endpoints"].([]any)
-				if len(endpoints) != wantEndpoints || len(endpoints) != 0 &&
-					(endpoints[0].(obj)["tag"] != "carrier" || endpoints[0].(obj)["type"] != "wireguard") {
-					t.Fatalf("unexpected endpoints: %v", endpoints)
+				require.Len(t, endpoints, wantEndpoints, "unexpected endpoints: %v", endpoints)
+				if wantEndpoints != 0 {
+					assert.Equal(t, "carrier", endpoints[0].(obj)["tag"])
+					assert.Equal(t, "wireguard", endpoints[0].(obj)["type"])
 				}
 				if tc.disabled {
-					if relay := outboundByTag(t, doc, "carrier"); !slices.Equal(relay["outbounds"].([]any), []any{"failover-carrier"}) {
-						t.Fatalf("legacy disabled relay changed: %v", relay)
-					}
-					if carrier := outboundByTag(t, doc, "failover-carrier"); carrier["default"] != model.TargetDirect {
-						t.Fatalf("AWG fallback changed: %v", carrier)
-					}
+					assert.Equal(t, []any{"failover-carrier"}, outboundByTag(t, doc, "carrier")["outbounds"], "legacy disabled relay changed")
+					assert.Equal(t, model.TargetDirect, outboundByTag(t, doc, "failover-carrier")["default"], "AWG fallback changed")
 				}
 				return doc
 			}
@@ -347,9 +284,7 @@ func TestConnectionDetourCompilation(t *testing.T) {
 			check(validation)
 			if tc.disabled {
 				// No native AWG constructor is needed for this dependency check.
-				if err := engine.Validate(t.Context(), validation); err != nil {
-					t.Fatalf("engine rejected connection validation config: %v", err)
-				}
+				require.NoError(t, engine.Validate(t.Context(), validation), "engine rejected connection validation config")
 			}
 			for id, host := range map[string]string{"edge-link": linkHost, "edge-raw": rawHost, "raw-relay": legacyHost, "carrier": carrierHost} {
 				wantBypass := id == "raw-relay" || id == "carrier" && !tc.disabled
@@ -357,16 +292,11 @@ func TestConnectionDetourCompilation(t *testing.T) {
 				if id == "carrier" && tc.disabled {
 					wantHost = ""
 				}
-				if hasBypass(out, host) != wantBypass || out.ServerHosts[id] != wantHost {
-					t.Fatalf("%s: unexpected bypass or server inventory: %v, %v", id, out.Plan.Bypass, out.ServerHosts)
-				}
+				assert.Equal(t, wantBypass, hasBypass(out, host), "%s: unexpected bypass: %v", id, out.Plan.Bypass)
+				assert.Equal(t, wantHost, out.ServerHosts[id], "%s: unexpected server inventory: %v", id, out.ServerHosts)
 			}
-			if child := outboundByTag(t, doc, "failover-edge-link"); !slices.Equal(child["outbounds"].([]any), []any{"edge-link", model.TargetDirect}) {
-				t.Fatalf("VLESS fallback changed: %v", child)
-			}
-			if _, mutated := cfg.Connections[1].Outbound["detour"]; mutated {
-				t.Fatal("compiler modified the source raw profile")
-			}
+			assert.Equal(t, []any{"edge-link", model.TargetDirect}, outboundByTag(t, doc, "failover-edge-link")["outbounds"], "VLESS fallback changed")
+			assert.NotContains(t, cfg.Connections[1].Outbound, "detour", "compiler modified the source raw profile")
 		})
 	}
 }
@@ -382,9 +312,7 @@ func TestDetourFanInSharesCarrier(t *testing.T) {
 		detourVLESSRaw("edge-raw", "203.0.113.13", "carrier"),
 		detourAmneziaWG("carrier", carrierHost, ""),
 	)
-	if ep := endpointByTag(t, doc, "carrier"); ep["detour"] != nil {
-		t.Fatalf("shared carrier gained a detour: %v", ep)
-	}
+	assert.Nil(t, endpointByTag(t, doc, "carrier")["detour"], "shared carrier gained a detour")
 	for tag, want := range map[string]string{
 		"edge-wg": "carrier", "edge-awg": "carrier", "edge-link": "carrier", "edge-raw": "carrier",
 	} {
@@ -394,19 +322,11 @@ func TestDetourFanInSharesCarrier(t *testing.T) {
 		} else {
 			got = outboundByTag(t, doc, tag)["detour"]
 		}
-		if got != want {
-			t.Fatalf("%s detour = %v, want %s", tag, got, want)
-		}
-		if hasBypass(out, out.ServerHosts[tag]) {
-			t.Fatalf("%s peer reached the WAN bypass: %v", tag, out.Plan.Bypass)
-		}
+		assert.Equal(t, want, got, "%s detour", tag)
+		assert.False(t, hasBypass(out, out.ServerHosts[tag]), "%s peer reached the WAN bypass: %v", tag, out.Plan.Bypass)
 	}
-	if count := bypassCount(out, carrierHost); count != 1 {
-		t.Fatalf("carrier bypass entries = %d, want 1", count)
-	}
-	if count := blockOutbounds(t, doc); count != 0 {
-		t.Fatalf("active fan-in emitted %d block outbounds", count)
-	}
+	assert.Equal(t, 1, bypassCount(out, carrierHost), "carrier bypass entries")
+	assert.Zero(t, blockOutbounds(t, doc), "active fan-in emitted block outbounds")
 }
 
 // Declaration order must not matter: the disabled set is collected before any
@@ -415,22 +335,15 @@ func TestDetourDeclarationOrderIndependent(t *testing.T) {
 	carrier := detourWireGuard("carrier", "198.51.100.20:51820", "")
 	source := detourAmneziaWG("edge", "203.0.113.10", "carrier")
 	_, out, doc := compileDetour(t, carrier, source)
-	if ep := endpointByTag(t, doc, "edge"); ep["detour"] != "carrier" {
-		t.Fatalf("edge detour = %v, want carrier", ep["detour"])
-	}
-	if !hasBypass(out, "198.51.100.20") || hasBypass(out, "203.0.113.10") {
-		t.Fatalf("unexpected bypass: %v", out.Plan.Bypass)
-	}
+	assert.Equal(t, "carrier", endpointByTag(t, doc, "edge")["detour"])
+	assert.True(t, hasBypass(out, "198.51.100.20"), "unexpected bypass: %v", out.Plan.Bypass)
+	assert.False(t, hasBypass(out, "203.0.113.10"), "unexpected bypass: %v", out.Plan.Bypass)
 
 	carrier.Disabled = true
 	carrier.Fallback = model.TargetDirect
 	_, _, doc = compileDetour(t, carrier, source)
-	if ep := endpointByTag(t, doc, "edge"); ep["detour"] != model.TargetBlock {
-		t.Fatalf("edge detour = %v, want block when the carrier is declared first", ep["detour"])
-	}
-	if count := blockOutbounds(t, doc); count != 1 {
-		t.Fatalf("block outbounds = %d, want 1", count)
-	}
+	assert.Equal(t, model.TargetBlock, endpointByTag(t, doc, "edge")["detour"], "want block when the carrier is declared first")
+	assert.Equal(t, 1, blockOutbounds(t, doc))
 }
 
 // WARP profiles often expose the same public peer address on every tunnel. The
@@ -443,28 +356,20 @@ func TestDetourInnerPeerNeverAddsWANBypass(t *testing.T) {
 	carrier := detourWireGuard("carrier", publicHost+":51820", "")
 	source := detourAmneziaWG("edge", publicHost, "carrier")
 	_, out, _ := compileDetour(t, source, carrier)
-	if count := bypassCount(out, publicHost); count != 1 {
-		t.Fatalf("colliding peer bypass entries = %d, want the carrier's single entry", count)
-	}
-	if out.ServerHosts["edge"] != publicHost {
-		t.Fatalf("inner host metadata lost: %v", out.ServerHosts)
-	}
+	assert.Equal(t, 1, bypassCount(out, publicHost), "colliding peer bypass entries should match the carrier's single entry")
+	assert.Equal(t, publicHost, out.ServerHosts["edge"], "inner host metadata lost")
 
 	_, only, _ := compileDetour(t,
 		detourAmneziaWG("edge", innerOnly, "carrier"),
 		detourWireGuard("carrier", publicHost+":51820", ""),
 	)
-	if hasBypass(only, innerOnly) {
-		t.Fatalf("inner-only peer reached the WAN bypass: %v", only.Plan.Bypass)
-	}
+	assert.False(t, hasBypass(only, innerOnly), "inner-only peer reached the WAN bypass: %v", only.Plan.Bypass)
 
 	// Adding the nested source must not change the exemptions requested by the
 	// carrier and an unrelated standalone profile at the same literal.
 	_, base, _ := compileDetour(t, carrier, detourVLESSLink("independent", publicHost, ""))
 	_, shared, _ := compileDetour(t, source, carrier, detourVLESSLink("independent", publicHost, ""))
-	if count := bypassCount(shared, publicHost); count != bypassCount(base, publicHost) {
-		t.Fatalf("nested source changed independent bypass count: %d vs %d", count, bypassCount(base, publicHost))
-	}
+	assert.Equal(t, bypassCount(base, publicHost), bypassCount(shared, publicHost), "nested source changed independent bypass count")
 }
 
 // The typed edge always names the exact carrier, while groups and clients that
@@ -479,36 +384,23 @@ func TestDetourCarrierFallbackStaysSeparate(t *testing.T) {
 		Groups:      []model.Group{{Name: "via-carrier", Target: "carrier", Entries: []string{"example.com"}}},
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var doc obj
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if ep := endpointByTag(t, doc, "edge"); ep["detour"] != "carrier" {
-		t.Fatalf("typed edge followed a selector: %v", ep["detour"])
-	}
-	if ep := endpointByTag(t, doc, "carrier"); ep["detour"] != nil {
-		t.Fatalf("carrier gained its own detour: %v", ep)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
+	assert.Equal(t, "carrier", endpointByTag(t, doc, "edge")["detour"], "typed edge followed a selector")
+	assert.Nil(t, endpointByTag(t, doc, "carrier")["detour"], "carrier gained its own detour")
 	chain := outboundByTag(t, doc, "failover-carrier")
-	if chain["default"] != "carrier" || !slices.Equal(chain["outbounds"].([]any), []any{"carrier", model.TargetDirect}) {
-		t.Fatalf("carrier fallback changed: %v", chain)
-	}
+	assert.Equal(t, "carrier", chain["default"], "carrier fallback changed")
+	assert.Equal(t, []any{"carrier", model.TargetDirect}, chain["outbounds"], "carrier fallback changed")
 	routed := false
 	for _, value := range doc["route"].(obj)["rules"].([]any) {
 		if rule := value.(obj); rule["outbound"] == "failover-carrier" {
 			routed = true
 		}
 	}
-	if !routed {
-		t.Fatal("group routing no longer targets the carrier's failover selector")
-	}
+	assert.True(t, routed, "group routing no longer targets the carrier's failover selector")
 }
 
 // Raw endpoints keep their own embedded detour field and the legacy WAN
@@ -526,15 +418,9 @@ func TestDetourLeavesRawEndpointReference(t *testing.T) {
 		"detour": "legacy-carrier",
 	}}
 	_, out, doc := compileDetour(t, raw, detourWireGuard("legacy-carrier", "198.51.100.20:51820", ""))
-	if ep := endpointByTag(t, doc, "raw"); ep["detour"] != "legacy-carrier" {
-		t.Fatalf("raw endpoint detour changed: %v", ep)
-	}
-	if !hasBypass(out, rawHost) {
-		t.Fatalf("legacy raw endpoint lost its WAN bypass: %v", out.Plan.Bypass)
-	}
-	if out.ServerHosts["raw"] != rawHost {
-		t.Fatalf("raw endpoint host metadata lost: %v", out.ServerHosts)
-	}
+	assert.Equal(t, "legacy-carrier", endpointByTag(t, doc, "raw")["detour"], "raw endpoint detour changed")
+	assert.True(t, hasBypass(out, rawHost), "legacy raw endpoint lost its WAN bypass: %v", out.Plan.Bypass)
+	assert.Equal(t, rawHost, out.ServerHosts["raw"], "raw endpoint host metadata lost")
 }
 
 func TestRouterCarrierBindsSourceTransportOrBlocksIt(t *testing.T) {
@@ -569,14 +455,12 @@ func TestRouterCarrierBindsSourceTransportOrBlocksIt(t *testing.T) {
 			)
 			for i, typ := range []string{"wireguard", "wireguard", "vless", "socks", "trojan"} {
 				cn := cfg.Connections[i]
-				if out.ServerHosts[cn.ID] != peer {
-					t.Fatalf("%s: lost server metadata: %v", cn.ID, out.ServerHosts)
-				}
+				assert.Equal(t, peer, out.ServerHosts[cn.ID], "%s: lost server metadata", cn.ID)
 				if tc.disabled {
 					o := outboundByTag(t, doc, cn.ID)
-					if o["type"] != "block" || len(o) != 2 || hasEndpoint(doc, cn.ID) {
-						t.Fatalf("%s: disabled carrier started source transport: %v", cn.ID, o)
-					}
+					assert.Equal(t, "block", o["type"], "%s: disabled carrier started source transport: %v", cn.ID, o)
+					assert.Len(t, o, 2, "%s: disabled carrier started source transport: %v", cn.ID, o)
+					assert.False(t, hasEndpoint(doc, cn.ID), "%s: disabled carrier started source transport", cn.ID)
 					continue
 				}
 				var transport obj
@@ -585,49 +469,33 @@ func TestRouterCarrierBindsSourceTransportOrBlocksIt(t *testing.T) {
 				} else {
 					transport = outboundByTag(t, doc, cn.ID)
 				}
-				if transport["type"] != typ || transport["bind_interface"] != iface || transport["detour"] != nil {
-					t.Fatalf("%s: source is not bound to the exact router interface: %v", cn.ID, transport)
-				}
+				assert.Equal(t, typ, transport["type"], "%s: source is not bound to the exact router interface: %v", cn.ID, transport)
+				assert.Equal(t, iface, transport["bind_interface"], "%s: source is not bound to the exact router interface: %v", cn.ID, transport)
+				assert.Nil(t, transport["detour"], "%s: source is not bound to the exact router interface: %v", cn.ID, transport)
 			}
-			if hasBypass(out, peer) {
-				t.Fatalf("nested peer got a WAN interception exemption: %v", out.Plan.Bypass)
-			}
+			assert.False(t, hasBypass(out, peer), "nested peer got a WAN interception exemption: %v", out.Plan.Bypass)
 			gotCarrier := outboundByTag(t, doc, carrier.ID)
 			if tc.disabled {
-				if gotCarrier["type"] != "selector" || !slices.Equal(gotCarrier["outbounds"].([]any), []any{"failover-carrier"}) {
-					t.Fatalf("disabled carrier lost its independent fallback relay: %v", gotCarrier)
-				}
+				assert.Equal(t, "selector", gotCarrier["type"], "disabled carrier lost its independent fallback relay")
+				assert.Equal(t, []any{"failover-carrier"}, gotCarrier["outbounds"], "disabled carrier lost its independent fallback relay")
 			} else {
-				if gotCarrier["type"] != "direct" || gotCarrier["bind_interface"] != iface {
-					t.Fatalf("standalone carrier transport changed: %v", gotCarrier)
-				}
+				assert.Equal(t, "direct", gotCarrier["type"], "standalone carrier transport changed")
+				assert.Equal(t, iface, gotCarrier["bind_interface"], "standalone carrier transport changed")
 				raw := outboundByTag(t, doc, trojan.ID)
-				if raw["connect_timeout"] != "3s" || raw["tls"].(obj)["server_name"] != "edge.example" {
-					t.Fatalf("raw transport options or SNI changed: %v", raw)
-				}
-				if got := endpointByTag(t, doc, awg.ID); got["listen_port"] != float64(51820) {
-					t.Fatalf("AmneziaWG listener lost its bound port: %v", got)
-				}
-				if got := outboundByTag(t, doc, socks.ID); got["udp_over_tcp"] != true {
-					t.Fatalf("SOCKS transport lost UDP-over-TCP: %v", got)
-				}
+				assert.Equal(t, "3s", raw["connect_timeout"], "raw transport options changed")
+				assert.Equal(t, "edge.example", raw["tls"].(obj)["server_name"], "raw transport SNI changed")
+				assert.Equal(t, float64(51820), endpointByTag(t, doc, awg.ID)["listen_port"], "AmneziaWG listener lost its bound port")
+				assert.Equal(t, true, outboundByTag(t, doc, socks.ID)["udp_over_tcp"], "SOCKS transport lost UDP-over-TCP")
 			}
-			if o := outboundByTag(t, doc, relay.ID); o["detour"] != "edge-wg" || o["bind_interface"] != nil {
-				t.Fatalf("legacy raw reference changed: %v", o)
-			}
-			if chain := outboundByTag(t, doc, "failover-"+trojan.ID); !slices.Equal(chain["outbounds"].([]any), []any{trojan.ID, model.TargetDirect}) {
-				t.Fatalf("source's explicit fallback changed: %v", chain)
-			}
-			if trojan.Outbound["bind_interface"] != nil || trojan.Outbound["detour"] != nil {
-				t.Fatalf("compile mutated the source profile: %v", trojan.Outbound)
-			}
+			o := outboundByTag(t, doc, relay.ID)
+			assert.Equal(t, "edge-wg", o["detour"], "legacy raw reference changed")
+			assert.Nil(t, o["bind_interface"], "legacy raw reference changed")
+			assert.Equal(t, []any{trojan.ID, model.TargetDirect}, outboundByTag(t, doc, "failover-"+trojan.ID)["outbounds"], "source's explicit fallback changed")
+			assert.Nil(t, trojan.Outbound["bind_interface"], "compile mutated the source profile")
+			assert.Nil(t, trojan.Outbound["detour"], "compile mutated the source profile")
 			raw, err := ConnectionValidationConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := engine.Validate(t.Context(), raw); err != nil {
-				t.Fatalf("engine rejected router carrier graph: %v", err)
-			}
+			require.NoError(t, err)
+			require.NoError(t, engine.Validate(t.Context(), raw), "engine rejected router carrier graph")
 		})
 	}
 }
@@ -642,14 +510,10 @@ func TestDisabledRouterCarrierDoesNotHideInvalidTransport(t *testing.T) {
 		Outbound: obj{"type": "direct", "bind_interface": "wg-router"},
 	}
 	cfg, _, doc := compileDetour(t, child, carrier)
-	if got := outboundByTag(t, doc, child.ID); got["type"] != "block" {
-		t.Fatalf("disabled carrier activated its dependent: %v", got)
-	}
+	assert.Equal(t, "block", outboundByTag(t, doc, child.ID)["type"], "disabled carrier activated its dependent")
 	raw, err := ConnectionValidationConfig(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := engine.Validate(t.Context(), raw); err == nil || !strings.Contains(strings.ToLower(err.Error()), "tls") {
-		t.Fatalf("expected validation to reject AnyTLS without TLS, got %v", err)
-	}
+	require.NoError(t, err)
+	err = engine.Validate(t.Context(), raw)
+	require.Error(t, err, "expected validation to reject AnyTLS without TLS")
+	assert.Contains(t, strings.ToLower(err.Error()), "tls", "expected validation to reject AnyTLS without TLS")
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func wireGuardYAML(t *testing.T, wg string, disabled bool, upstreams string) []byte {
@@ -48,16 +50,10 @@ func TestValidateDraftRejectsInvalidEnabledWireGuardPeer(t *testing.T) {
 	for _, tc := range invalidPeers() {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse(wireGuardYAML(t, tc.wg, false, `["1.1.1.1"]`))
-			if err != nil {
-				t.Fatalf("a saved configuration must still load: %v", err)
-			}
+			require.NoError(t, err, "a saved configuration must still load")
 			err = cfg.ValidateDraft()
-			if err == nil || !strings.Contains(err.Error(), `connection "wg": `+tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
-			if strings.Contains(err.Error(), tc.secret) {
-				t.Fatalf("error repeats the submitted value %q: %v", tc.secret, err)
-			}
+			require.ErrorContains(t, err, `connection "wg": `+tc.want)
+			require.NotContains(t, err.Error(), tc.secret, "error repeats the submitted value %q", tc.secret)
 		})
 	}
 }
@@ -66,12 +62,8 @@ func TestValidateDraftKeepsInvalidDisabledWireGuardPeer(t *testing.T) {
 	for _, tc := range invalidPeers() {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse(wireGuardYAML(t, tc.wg, true, `["1.1.1.1"]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cfg.ValidateDraft(); err != nil {
-				t.Fatalf("a disabled saved peer must stay editable: %v", err)
-			}
+			require.NoError(t, err)
+			require.NoError(t, cfg.ValidateDraft(), "a disabled saved peer must stay editable")
 		})
 	}
 }
@@ -86,12 +78,8 @@ func TestValidateDraftAcceptsValidWireGuardPeer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse(wireGuardYAML(t, tc.wg, false, `["1.1.1.1"]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cfg.ValidateDraft(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			require.NoError(t, cfg.ValidateDraft())
 		})
 	}
 }
@@ -108,21 +96,13 @@ func TestValidateDraftRejectsDNSUpstreamPortZero(t *testing.T) {
 	} {
 		t.Run(tc.upstreams, func(t *testing.T) {
 			cfg, err := Parse(wireGuardYAML(t, wg, false, tc.upstreams))
-			if err != nil {
-				t.Fatalf("a saved configuration must still load: %v", err)
-			}
-			if err := cfg.ValidateDraft(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
+			require.NoError(t, err, "a saved configuration must still load")
+			require.ErrorContains(t, cfg.ValidateDraft(), tc.want)
 		})
 	}
 	for _, ok := range []string{`["1.1.1.1", "udp://1.1.1.1"]`, `["tls://dns.example:853"]`} {
 		cfg, err := Parse(wireGuardYAML(t, wg, false, ok))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cfg.ValidateDraft(); err != nil {
-			t.Fatalf("%s: %v", ok, err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, cfg.ValidateDraft(), "%s", ok)
 	}
 }

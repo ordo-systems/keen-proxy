@@ -1,10 +1,10 @@
 package daemon
 
 import (
-	"errors"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -51,15 +51,14 @@ func TestPanelAccessConfigurationComparison(t *testing.T) {
 			tc.edit(draft)
 			tc.edit(wantDraft)
 
-			if err := CheckPanelAccess(RestrictPanelAccess(t.Context()), current, draft); !errors.Is(err, tc.want) {
-				t.Errorf("CheckPanelAccess() = %v, want %v", err, tc.want)
+			err := CheckPanelAccess(RestrictPanelAccess(t.Context()), current, draft)
+			if tc.want == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, tc.want)
 			}
-			if !reflect.DeepEqual(current, wantCurrent) {
-				t.Error("CheckPanelAccess changed the current configuration")
-			}
-			if !reflect.DeepEqual(draft, wantDraft) {
-				t.Error("CheckPanelAccess changed the draft configuration")
-			}
+			assert.Equal(t, wantCurrent, current, "CheckPanelAccess changed the current configuration")
+			assert.Equal(t, wantDraft, draft, "CheckPanelAccess changed the draft configuration")
 		})
 	}
 }

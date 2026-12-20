@@ -6,6 +6,9 @@ import (
 	"os"
 	"testing"
 	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTProxyReadiness(t *testing.T) {
@@ -70,14 +73,12 @@ func TestTProxyReadiness(t *testing.T) {
 						return []byte(tc.modules), nil
 					}
 				default:
-					t.Errorf("unexpected file read: %s", path)
+					assert.Failf(t, "unexpected file read", "%s", path)
 				}
 				return nil, fs.ErrNotExist
 			}
 			stat := func(path string) (os.FileInfo, error) {
-				if path != "/lib/modules/4.9-ndm-5/xt_TPROXY.ko" {
-					t.Errorf("unexpected firmware module path: %q", path)
-				}
+				assert.Equal(t, "/lib/modules/4.9-ndm-5/xt_TPROXY.ko", path, "unexpected firmware module path")
 				if tc.moduleFile {
 					return fs.Stat(fstest.MapFS{"xt_TPROXY.ko": {Mode: 0o644}}, "xt_TPROXY.ko")
 				}
@@ -85,14 +86,14 @@ func TestTProxyReadiness(t *testing.T) {
 			}
 			version := func(ctx context.Context, name string) ([]byte, error) {
 				readsVersion = true
-				if _, ok := ctx.Deadline(); !ok || name != "fixture-iptables" {
-					t.Errorf("invalid version check for %q (deadline: %v)", name, ok)
-				}
+				_, ok := ctx.Deadline()
+				assert.True(t, ok, "missing deadline for %q", name)
+				assert.Equal(t, "fixture-iptables", name)
 				return []byte(tc.version), tc.versionErr
 			}
-			if got := probeTProxy(context.Background(), "fixture-iptables", read, stat, version); got != tc.want || readsVersion != tc.readsVersion {
-				t.Fatalf("got %+v (version=%v), want %+v (version=%v)", got, readsVersion, tc.want, tc.readsVersion)
-			}
+			got := probeTProxy(context.Background(), "fixture-iptables", read, stat, version)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.readsVersion, readsVersion)
 		})
 	}
 }
@@ -110,20 +111,17 @@ func TestTProxyCanceledTableInventoryIsInconclusive(t *testing.T) {
 			cancel()
 			return []byte("mangle\n"), nil
 		default:
-			t.Fatalf("unexpected read: %s", path)
+			require.FailNowf(t, "unexpected read", "%s", path)
 			return nil, fs.ErrNotExist
 		}
 	}
 	version := func(context.Context, string) ([]byte, error) { return []byte("iptables v1.4.21\n"), nil }
-	if got := probeTProxy(ctx, "fixture-iptables", read, nil, version); got.State != TProxyUnknown || got.Reason != TProxyProbeFailed {
-		t.Fatalf("interrupted check = %+v", got)
-	}
+	got := probeTProxy(ctx, "fixture-iptables", read, nil, version)
+	require.Equal(t, TProxyReadiness{State: TProxyUnknown, Reason: TProxyProbeFailed}, got, "interrupted check")
 }
 
 func TestTProxyEmptyIPTablesPathFailsProbe(t *testing.T) {
 	got := ProbeTProxyReadiness(t.Context(), "")
 	want := TProxyReadiness{State: TProxyUnknown, Reason: TProxyProbeFailed}
-	if got != want {
-		t.Fatalf("ProbeTProxyReadiness(empty) = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "ProbeTProxyReadiness(empty)")
 }

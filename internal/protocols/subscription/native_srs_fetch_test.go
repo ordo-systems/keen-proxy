@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFetchNativeSRSRejectsUnsafeURL(t *testing.T) {
@@ -38,13 +41,10 @@ func TestFetchNativeSRSRedirects(t *testing.T) {
 			requests := 0
 			client.Transport = nativeSRSRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				requests++
-				if req.URL.Scheme != "https" || req.URL.User != nil {
-					t.Fatal("an unsafe redirect reached the transport")
-				}
+				require.Equal(t, "https", req.URL.Scheme, "an unsafe redirect reached the transport")
+				require.Nil(t, req.URL.User, "an unsafe redirect reached the transport")
 				for _, header := range []string{"Referer", "Authorization", "Cookie", "X-Hwid"} {
-					if req.Header.Get(header) != "" {
-						t.Errorf("unexpected request header %s", header)
-					}
+					assert.Empty(t, req.Header.Get(header), "unexpected request header %s", header)
 				}
 				switch req.URL.Hostname() {
 				case "files.example", "cdn.example":
@@ -62,18 +62,20 @@ func TestFetchNativeSRSRedirects(t *testing.T) {
 				case "127.0.0.1":
 					return guarded.RoundTrip(req)
 				default:
-					t.Fatalf("unexpected redirect host %q", req.URL.Hostname())
+					require.FailNowf(t, "unexpected redirect host", "unexpected redirect host %q", req.URL.Hostname())
 					return nil, nil
 				}
 			})
 			body, err := fetchNativeSRS(t.Context(), "https://files.example/download?token=private-token", 1024, client)
 			if tc.wantError != "" {
 				assertNativeSRSFailure(t, body, err, tc.wantError)
-				if tc.name == "redirect loop" && requests != maxFeedRedirects+1 {
-					t.Fatalf("redirect loop made %d requests, want %d", requests, maxFeedRedirects+1)
+				if tc.name == "redirect loop" {
+					assert.Equal(t, maxFeedRedirects+1, requests, "redirect loop request count")
 				}
-			} else if err != nil || string(body) != "SRS" || requests != 2 {
-				t.Fatalf("fetch = %q, %v in %d requests; want SRS in two requests", body, err, requests)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "SRS", string(body))
+				assert.Equal(t, 2, requests)
 			}
 		})
 	}
@@ -92,16 +94,16 @@ func TestFetchNativeSRSResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &http.Client{Transport: nativeSRSRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if _, ok := req.Context().Deadline(); !ok {
-					t.Error("download request has no deadline")
-				}
+				_, ok := req.Context().Deadline()
+				assert.True(t, ok, "download request has no deadline")
 				return nativeSRSResponse(tc.body, tc.media), nil
 			})}
 			body, err := fetchNativeSRS(t.Context(), "https://files.example/private-token", tc.limit, client)
 			if tc.wantError != "" {
 				assertNativeSRSFailure(t, body, err, tc.wantError)
-			} else if err != nil || string(body) != tc.body {
-				t.Fatalf("fetch = %q, %v; want %q", body, err, tc.body)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.body, string(body))
 			}
 		})
 	}
@@ -109,7 +111,7 @@ func TestFetchNativeSRSResponse(t *testing.T) {
 
 func TestFetchNativeSRSRequiresPositiveLimit(t *testing.T) {
 	client := &http.Client{Transport: nativeSRSRoundTripFunc(func(*http.Request) (*http.Response, error) {
-		t.Fatal("download started without a positive limit")
+		require.FailNow(t, "download started without a positive limit")
 		return nil, nil
 	})}
 	body, err := fetchNativeSRS(t.Context(), "https://files.example/private-token", 0, client)
@@ -118,10 +120,10 @@ func TestFetchNativeSRSRequiresPositiveLimit(t *testing.T) {
 
 func assertNativeSRSFailure(t *testing.T, body []byte, err error, want string) {
 	t.Helper()
-	if len(body) != 0 || err == nil || !strings.Contains(err.Error(), want) ||
-		strings.Contains(err.Error(), "private-token") || strings.Contains(err.Error(), "://") {
-		t.Fatalf("fetch = %d bytes, %v; want a sanitized %q error", len(body), err, want)
-	}
+	assert.Empty(t, body)
+	require.ErrorContains(t, err, want)
+	assert.NotContains(t, err.Error(), "private-token")
+	assert.NotContains(t, err.Error(), "://")
 }
 
 func nativeSRSResponse(body, media string) *http.Response {

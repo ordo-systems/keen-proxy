@@ -3,6 +3,8 @@ package topology
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -23,19 +25,19 @@ func TestScopedDirectCarrierNeedsExplicitWANConflict(t *testing.T) {
 	read := func() Topology {
 		t.Helper()
 		got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "provider-alt")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 	const familyReason = `shares a master or port with "provider-port": configured WAN interface`
-	if got := read(); got.ScopeCarrierConflict || got.ScopeIfIndex != 2 || got.ScopeUnavailable != "" ||
-		got.ProtectedInterfaces["provider-br"] != familyReason {
-		t.Fatalf("family protection must not block the scoped carrier: %+v", got)
-	}
+	got := read()
+	require.False(t, got.ScopeCarrierConflict, "family protection must not block the scoped carrier: %+v", got)
+	require.Equal(t, 2, got.ScopeIfIndex, "family protection must not block the scoped carrier: %+v", got)
+	require.Empty(t, got.ScopeUnavailable, "family protection must not block the scoped carrier: %+v", got)
+	require.Equal(t, familyReason, got.ProtectedInterfaces["provider-br"], "family protection must not block the scoped carrier: %+v", got)
 	lan.AdditionalWANs = []string{"provider-br"}
 	const directReason = `scoped direct carrier "provider-alt" uses explicitly configured WAN link "provider-br"`
-	if got := read(); !got.ScopeCarrierConflict || got.ScopeIfIndex != 0 || got.ScopeUnavailable != directReason {
-		t.Fatalf("explicit WAN match must block the scoped carrier: %+v", got)
-	}
+	got = read()
+	assert.True(t, got.ScopeCarrierConflict, "explicit WAN match must block the scoped carrier: %+v", got)
+	assert.Equal(t, 0, got.ScopeIfIndex)
+	assert.Equal(t, directReason, got.ScopeUnavailable)
 }

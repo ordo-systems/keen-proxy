@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -17,9 +20,7 @@ func TestFakeIPSocketAnswersAndRealResolution(t *testing.T) {
 		Upstreams: []model.Upstream{fakeUpstream(t, real.String())},
 		Blocked:   func(name string) bool { return normalizeName(name) == "blocked.test" },
 		FakeIP: func(peer netip.Addr) FakeIPPolicy {
-			if !peer.IsLoopback() {
-				t.Error("incorrect DNS client")
-			}
+			assert.True(t, peer.IsLoopback(), "incorrect DNS client")
 			return FakeIPPolicy{
 				AllowReal: func(ip netip.Addr) bool { return ip == real },
 				Address: func(name string) (netip.Addr, bool) {
@@ -31,28 +32,20 @@ func TestFakeIPSocketAnswersAndRealResolution(t *testing.T) {
 	s := startServer(t, cfg)
 	for _, network := range []string{"tcp", "udp"} {
 		resp := query(t, s.Addr(), network, "EXAMPLE.test", dns.TypeA)
-		if ip := firstA(resp); ip != synthetic.String() || resp.Answer[0].Header().Ttl > 30 {
-			t.Fatalf("%s FakeIP: %v", network, resp)
-		}
-		if ip := firstA(query(t, s.Addr(), network, "blocked.test", dns.TypeA)); ip != "0.0.0.0" {
-			t.Fatalf("block bypassed: %q", ip)
-		}
+		require.Equal(t, synthetic.String(), firstA(resp), "%s FakeIP: %v", network, resp)
+		require.LessOrEqual(t, resp.Answer[0].Header().Ttl, uint32(30), "%s FakeIP: %v", network, resp)
+		require.Equal(t, "0.0.0.0", firstA(query(t, s.Addr(), network, "blocked.test", dns.TypeA)), "block bypassed")
 		for _, name := range []string{"sub.example.test", "ordinary.test"} {
-			if ip := firstA(query(t, s.Addr(), network, name, dns.TypeA)); ip != real.String() {
-				t.Fatalf("%s %s: got %s, want real address", network, name, ip)
-			}
+			require.Equal(t, real.String(), firstA(query(t, s.Addr(), network, name, dns.TypeA)), "%s %s: want real address", network, name)
 		}
 	}
 	req := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
 	resolved, err := s.ResolveFakeIP(context.Background(), req, netip.AddrPort{}, func(ip netip.Addr) bool { return ip == real })
-	if err != nil || firstA(resolved) != real.String() {
-		t.Fatalf("real resolution: %v %v", resolved, err)
-	}
+	require.NoError(t, err, "real resolution: %v", resolved)
+	require.Equal(t, real.String(), firstA(resolved), "real resolution: %v", resolved)
 	cfg.FakeIP = nil
 	excluded := startServer(t, cfg)
-	if ip := firstA(query(t, excluded.Addr(), "udp", "example.test", dns.TypeA)); ip != real.String() {
-		t.Fatalf("excluded client: %q", ip)
-	}
+	require.Equal(t, real.String(), firstA(query(t, excluded.Addr(), "udp", "example.test", dns.TypeA)), "excluded client")
 }
 
 func TestFakeIPPreservesIneligibleAnswers(t *testing.T) {
@@ -97,29 +90,27 @@ func TestFakeIPPreservesIneligibleAnswers(t *testing.T) {
 				return synthetic, name == "alias.test"
 			}, AllowReal: func(ip netip.Addr) bool { return ip == real }}
 			got, rewritten := rewriteFakeIP(q, r, time.Now(), policy)
-			if rewritten != tc.rewrite || !rewritten && got != r {
-				t.Fatalf("unexpected result %v: %v", rewritten, got)
+			require.Equal(t, tc.rewrite, rewritten, "unexpected result %v: %v", rewritten, got)
+			if !rewritten {
+				require.Same(t, r, got, "unexpected result %v: %v", rewritten, got)
 			}
 			if rewritten && q.Question[0].Qtype == dns.TypeA {
-				if firstA(got) != synthetic.String() || got.Answer[0].Header().Ttl > 10 {
-					t.Fatalf("synthetic alias result: %v", got)
-				}
-			} else if rewritten && len(got.Answer) != 0 {
-				t.Fatalf("unintended hints: %v", got)
+				require.Equal(t, synthetic.String(), firstA(got), "synthetic alias result: %v", got)
+				require.LessOrEqual(t, got.Answer[0].Header().Ttl, uint32(10), "synthetic alias result: %v", got)
+			} else if rewritten {
+				require.Empty(t, got.Answer, "unintended hints: %v", got)
 			}
 		})
 	}
 	for _, rr := range []string{"ordinary.test. 60 IN HTTPS 1 target.test. ipv4hint=203.0.113.11", "ordinary.test. 60 IN SVCB 1 target.test."} {
 		record, err := dns.NewRR(rr)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		q := new(dns.Msg).SetQuestion(record.Header().Name, record.Header().Rrtype)
 		r := new(dns.Msg).SetReply(q)
 		r.Answer = []dns.RR{record}
 		policy := FakeIPPolicy{Address: func(name string) (netip.Addr, bool) { return synthetic, name == "alias.test" }}
-		if result, ok := rewriteFakeIP(q, r, time.Now(), policy); ok || result != r {
-			t.Fatalf("unselected HTTPS/SVCB changed: %v", result)
-		}
+		result, ok := rewriteFakeIP(q, r, time.Now(), policy)
+		require.False(t, ok, "unselected HTTPS/SVCB changed: %v", result)
+		require.Same(t, r, result, "unselected HTTPS/SVCB changed: %v", result)
 	}
 }

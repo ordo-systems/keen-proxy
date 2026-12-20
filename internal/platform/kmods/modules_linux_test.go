@@ -3,23 +3,23 @@
 package kmods
 
 import (
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
 func TestFirmwareModuleRejectsUnlistedInputs(t *testing.T) {
 	for _, pair := range [][2]string{{"../4.9-ndm-5", "xt_comment"}, {"4.9-ndm-5", "../xt_comment"}, {"4.9-ndm-5", "xt_socket"}} {
-		if file, err := openFirmwareModule(pair[0], pair[1]); !errors.Is(err, ErrModuleNotLoadable) {
-			if file != nil {
-				file.Close()
-			}
-			t.Fatalf("unexpected result for %v: %v", pair, err)
+		file, err := openFirmwareModule(pair[0], pair[1])
+		if file != nil {
+			file.Close()
 		}
+		require.ErrorIs(t, err, ErrModuleNotLoadable, "unexpected result for %v", pair)
 	}
 }
 
@@ -30,63 +30,42 @@ func TestFirmwareModuleOpensOnlyTrustedRegularFiles(t *testing.T) {
 	base := t.TempDir()
 	const release, name = "4.9-ndm-5", "xt_comment"
 	dir := filepath.Join(base, release)
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(dir, 0o755))
 	path := filepath.Join(dir, name+".ko")
 	const contents = "inert module fixture"
-	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
 	fd, err := openFirmwareDir(unix.AT_FDCWD, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer unix.Close(fd)
 	file, err := openModuleAt(fd, release, name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	got, err := io.ReadAll(file)
 	file.Close()
-	if err != nil || string(got) != contents {
-		t.Fatalf("opened wrong file: %q, %v", got, err)
-	}
-	if err := os.Chmod(path, 0o664); err != nil {
-		t.Fatal(err)
-	}
-	if file, err := openModuleAt(fd, release, name); err == nil {
+	require.NoError(t, err)
+	require.Equal(t, contents, string(got), "opened wrong file")
+	require.NoError(t, os.Chmod(path, 0o664))
+	file, err = openModuleAt(fd, release, name)
+	if file != nil {
 		file.Close()
-		t.Fatal("opened group-writable module")
 	}
-	if err := os.Rename(path, path+".real"); err != nil {
-		t.Fatal(err)
+	require.Error(t, err, "opened group-writable module")
+	require.NoError(t, os.Rename(path, path+".real"))
+	require.NoError(t, os.Chmod(path+".real", 0o644))
+	require.NoError(t, os.Symlink(path+".real", path))
+	file, err = openModuleAt(fd, release, name)
+	if file != nil {
+		file.Close()
 	}
-	if err := os.Chmod(path+".real", 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(path+".real", path); err != nil {
-		t.Fatal(err)
-	}
-	if file, err := openModuleAt(fd, release, name); !errors.Is(err, unix.ELOOP) {
-		if file != nil {
-			file.Close()
-		}
-		t.Fatalf("expected rejection of symlinked module, got %v", err)
-	}
+	require.ErrorIs(t, err, unix.ELOOP, "expected rejection of symlinked module")
 }
 
 func TestFirmwareFileRejections(t *testing.T) {
 	t.Run("invalid descriptor", func(t *testing.T) {
-		if err := checkFirmwareOwner(-1, unix.S_IFDIR); !errors.Is(err, unix.EBADF) {
-			t.Fatalf("checkFirmwareOwner(-1) = %v, want EBADF", err)
-		}
+		require.ErrorIs(t, checkFirmwareOwner(-1, unix.S_IFDIR), unix.EBADF)
 	})
 
 	base, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer unix.Close(base)
 
 	t.Run("missing release directory", func(t *testing.T) {
@@ -95,9 +74,8 @@ func TestFirmwareFileRejections(t *testing.T) {
 		if file != nil {
 			file.Close()
 		}
-		if file != nil || !errors.Is(err, unix.ENOENT) {
-			t.Fatalf("openModuleAt = (%v, %v), want (nil, ENOENT)", file, err)
-		}
+		require.Nil(t, file)
+		require.ErrorIs(t, err, unix.ENOENT)
 	})
 
 	t.Run("untrusted directory owner", func(t *testing.T) {
@@ -106,23 +84,19 @@ func TestFirmwareFileRejections(t *testing.T) {
 			t.Skip("fixture must be owned by a non-root user")
 		}
 		var st unix.Stat_t
-		if err := unix.Fstat(base, &st); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, unix.Fstat(base, &st))
 		mode := uint32(st.Mode)
-		if st.Uid != uint32(uid) || mode&unix.S_IFMT != unix.S_IFDIR || mode&0o500 != 0o500 || mode&0o022 != 0 {
-			t.Fatalf("fixture has uid %d and mode %#o, want uid %d and an owner-readable/searchable directory without group/world write", st.Uid, mode, uid)
-		}
+		require.Equal(t, uint32(uid), st.Uid, "fixture has uid %d and mode %#o", st.Uid, mode)
+		require.Equal(t, uint32(unix.S_IFDIR), mode&unix.S_IFMT, "fixture mode %#o", mode)
+		require.Equal(t, uint32(0o500), mode&0o500, "fixture mode %#o", mode)
+		require.Zero(t, mode&0o022, "fixture mode %#o", mode)
 
-		if err := checkFirmwareOwner(base, unix.S_IFDIR); err == nil {
-			t.Error("checkFirmwareOwner accepted a directory owned by a non-root user")
-		}
+		assert.Error(t, checkFirmwareOwner(base, unix.S_IFDIR), "checkFirmwareOwner accepted a directory owned by a non-root user")
 		fd, err := openFirmwareDir(base, ".")
 		if fd >= 0 {
 			unix.Close(fd)
 		}
-		if fd != -1 || err == nil {
-			t.Fatalf("openFirmwareDir = (%d, %v), want (-1, error)", fd, err)
-		}
+		require.Equal(t, -1, fd)
+		require.Error(t, err)
 	})
 }

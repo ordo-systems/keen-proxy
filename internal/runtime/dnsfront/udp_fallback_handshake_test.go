@@ -2,20 +2,18 @@ package dnsfront
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUDPFallbackBlackholedTLSHandshakeClosesSocket(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer listener.Close()
 
 	accepted := make(chan net.Conn, 1)
@@ -52,21 +50,16 @@ func TestUDPFallbackBlackholedTLSHandshakeClosesSocket(t *testing.T) {
 	select {
 	case conn = <-accepted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("TLS connection was not accepted")
+		require.Fail(t, "TLS connection was not accepted")
 	}
 	defer conn.Close()
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
-	if n == 0 || err != nil {
-		t.Fatalf("no TLS ClientHello received: bytes=%d error=%v", n, err)
-	}
+	require.NoError(t, err, "no TLS ClientHello received: bytes=%d", n)
+	require.NotZero(t, n, "no TLS ClientHello received")
 	for err == nil {
 		_, err = conn.Read(buf)
 	}
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("accepted socket was not closed within 2s: read error = %v", err)
-	}
+	require.ErrorIs(t, err, io.EOF, "accepted socket was not closed within 2s")
 }

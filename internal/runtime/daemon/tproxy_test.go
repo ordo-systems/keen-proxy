@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +19,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type recoveryFirewall struct {
@@ -88,9 +88,7 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	cfg.API.NoTokenFrom = []string{"192.0.2.0/24"}
 	path := writeSavedConfig(t, cfg)
 	original, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runner := &recoveryFirewall{fail: true, jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	// Model stale jumps from both modes, with unrelated firewall state.
 	staleDNS := [3]string{"nat", "PREROUTING", netfilter.ChainDNS}
@@ -109,7 +107,7 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 			runner.jumps[otherJump] && runner.chains[staleChain] && runner.chains[otherChain] &&
 			d.apply.startupBlocked != nil && d.live.Load() != nil && d.dns == nil
 	}
-	d.opt.OnStartupActive = func() { t.Error("active startup callback fired during blocked startup or later apply") }
+	d.opt.OnStartupActive = func() { assert.Fail(t, "active startup callback fired during blocked startup or later apply") }
 	readiness := kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "target_not_registered"}
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness { return readiness }
 	errC := make(chan error, 1)
@@ -118,93 +116,85 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	go func() { errC <- d.Run(ctx); close(errC) }()
 	select {
 	case clean := <-blocked:
-		if !clean {
-			t.Fatal("management-only callback ran before stale jumps were detached or disturbed unrelated state")
-		}
+		require.True(t, clean, "management-only callback ran before stale jumps were detached or disturbed unrelated state")
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only callback did not run")
+		require.FailNow(t, "management-only callback did not run")
 	}
 	startupRevision := d.Config().Revision
-	if startupRevision == "" {
-		t.Fatal("management-only startup must publish a revision")
-	}
+	require.NotEmpty(t, startupRevision, "management-only startup must publish a revision")
 	assertInactive := func() {
 		t.Helper()
 		saved := d.Config()
 		status := d.Status(ctx)
-		if saved == nil || saved.Intercept.Mode != model.InterceptTProxy || status.DNS != "" || status.Firewall || !d.TProxyReadiness(ctx).StartupBlocked || len(d.NoTokenFrom()) != 1 {
-			t.Fatalf("saved mode or management state lost: saved=%+v status=%+v", saved, status)
-		}
-		if saved.Revision != startupRevision || d.live.Load().Revision != startupRevision || status.SavePending {
-			t.Fatal("failed recovery published a new or unsaved configuration")
-		}
-		if _, _, running := d.eng.Outbound(model.TargetDirect); running {
-			t.Error("interception engine is running in inactive state")
-		}
-		if len(runner.jumps) != 1 || !runner.jumps[otherJump] || len(runner.chains) != 2 || !runner.chains[staleChain] || !runner.chains[otherChain] {
-			t.Fatalf("inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
-		}
+		require.NotNil(t, saved, "saved mode or management state lost: status=%+v", status)
+		require.Equal(t, model.InterceptTProxy, saved.Intercept.Mode, "saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		require.Empty(t, status.DNS, "saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		require.False(t, status.Firewall, "saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		require.True(t, d.TProxyReadiness(ctx).StartupBlocked, "saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		require.Len(t, d.NoTokenFrom(), 1, "saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		require.Equal(t, startupRevision, saved.Revision, "failed recovery published a new or unsaved configuration")
+		require.Equal(t, startupRevision, d.live.Load().Revision, "failed recovery published a new or unsaved configuration")
+		require.False(t, status.SavePending, "failed recovery published a new or unsaved configuration")
+		_, _, running := d.eng.Outbound(model.TargetDirect)
+		assert.False(t, running, "interception engine is running in inactive state")
+		require.Len(t, runner.jumps, 1, "inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
+		require.True(t, runner.jumps[otherJump], "inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
+		require.Len(t, runner.chains, 2, "inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
+		require.True(t, runner.chains[staleChain], "inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
+		require.True(t, runner.chains[otherChain], "inactive firewall left unexpected jumps=%v chains=%v", runner.jumps, runner.chains)
 	}
 	assertInactive()
-	if got := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(got, readiness.Reason) {
-		t.Errorf("known TPROXY readiness reason lost: %q", got)
-	}
-	if _, err := d.PreviousConfig(); !errors.Is(err, configstore.ErrNoPrevious) {
-		t.Fatalf("startup unexpectedly wrote a backup: %v", err)
-	}
-	if err := d.Apply(ctx, d.Config()); err == nil || !strings.Contains(err.Error(), readiness.Reason) || runner.attempts != 0 {
-		t.Fatalf("unavailable draft executed firewall operations: apply=%v, attempts=%d", err, runner.attempts)
-	}
+	assert.Contains(t, lastAudit(t, d, "Start keenProxy without interception"), readiness.Reason, "known TPROXY readiness reason lost")
+	_, err = d.PreviousConfig()
+	require.ErrorIs(t, err, configstore.ErrNoPrevious, "startup unexpectedly wrote a backup")
+	err = d.Apply(ctx, d.Config())
+	require.Error(t, err, "unavailable draft executed firewall operations")
+	require.Contains(t, err.Error(), readiness.Reason, "unavailable draft executed firewall operations")
+	require.Equal(t, 0, runner.attempts, "unavailable draft executed firewall operations")
 	redirect := d.Config()
 	redirect.Intercept.Mode = model.InterceptRedirect
 	redirect.API.NoTokenFrom = []string{"198.51.100.0/24"}
 	trustedSaved := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	runner.onRestore = func() {
-		if got := d.NoTokenFrom(); !slices.Equal(got, trustedSaved) {
-			t.Errorf("staged draft changed trusted networks before commit: %v", got)
-		}
+		assert.Equal(t, trustedSaved, d.NoTokenFrom(), "staged draft changed trusted networks before commit")
 	}
-	if err := d.Apply(ctx, redirect); err == nil || !strings.Contains(err.Error(), "jump insertion failed") {
-		t.Fatalf("expected first activation to fail during jump insertion: %v", err)
-	}
+	err = d.Apply(ctx, redirect)
+	require.Error(t, err, "expected first activation to fail during jump insertion")
+	require.Contains(t, err.Error(), "jump insertion failed", "expected first activation to fail during jump insertion")
 	assertInactive()
-	if runner.attempts != 1 || runner.inserted != 1 {
-		t.Fatalf("failed recovery did not exercise partial installation exactly once: attempts=%d inserts=%d", runner.attempts, runner.inserted)
-	}
-	if got := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(got, "interception remains inactive") || !strings.Contains(got, "could not insert firewall jump") {
-		t.Errorf("failed recovery audit: %s", got)
-	}
-	if page := d.Journal(journal.System).Find(journal.Query{Text: "interception remains inactive reason=interception rules"}, nil); len(page.Entries) == 0 {
-		t.Error("system log did not record the inactive recovery state")
-	}
+	require.Equal(t, 1, runner.attempts, "failed recovery did not exercise partial installation exactly once")
+	require.Equal(t, 1, runner.inserted, "failed recovery did not exercise partial installation exactly once")
+	gotAudit := lastAudit(t, d, "Configuration apply failed")
+	assert.Contains(t, gotAudit, "interception remains inactive", "failed recovery audit")
+	assert.Contains(t, gotAudit, "could not insert firewall jump", "failed recovery audit")
+	page := d.Journal(journal.System).Find(journal.Query{Text: "interception remains inactive reason=interception rules"}, nil)
+	assert.NotEmpty(t, page.Entries, "system log did not record the inactive recovery state")
 	assertPrivateConfigLogs(t, d, "jump insertion failed")
-	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
-		t.Fatalf("failed recovery modified persisted config: %v", err)
-	}
+	current, err := os.ReadFile(path)
+	require.NoError(t, err, "failed recovery modified persisted config")
+	require.Equal(t, original, current, "failed recovery modified persisted config")
 
 	// Stop before starting a transparent socket or changing host policy routing.
 	// Both a ready and an inconclusive retry must enter the normal apply path.
 	ruleSetDir := d.opt.RuleSetDir
 	backup := []byte("# distinct rollback snapshot\nschema_version: 1\n")
-	if err := os.WriteFile(path+".previous", backup, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path+".previous", backup, 0o600))
 	d.opt.RuleSetDir = path // An existing file cannot serve as the rule-set directory.
 	unavailable := readiness
 	for _, state := range []string{kmods.TProxyReady, kmods.TProxyUnknown} {
 		readiness = kmods.TProxyReadiness{State: state}
 		err := d.RetrySavedTProxy(ctx)
 		var pathErr *os.PathError
-		if !errors.As(err, &pathErr) || pathErr.Op != "mkdir" || pathErr.Path != path {
-			t.Fatalf("%s retry did not enter normal Apply: %v", state, err)
-		}
+		require.ErrorAs(t, err, &pathErr, "%s retry did not enter normal Apply", state)
+		require.Equal(t, "mkdir", pathErr.Op, "%s retry did not enter normal Apply", state)
+		require.Equal(t, path, pathErr.Path, "%s retry did not enter normal Apply", state)
 	}
-	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
-		t.Fatalf("retry modified the saved YAML: %v", err)
-	}
-	if previous, err := os.ReadFile(path + ".previous"); err != nil || !bytes.Equal(previous, backup) {
-		t.Fatalf("retry replaced rollback history: %q (%v)", previous, err)
-	}
+	current, err = os.ReadFile(path)
+	require.NoError(t, err, "retry modified the saved YAML")
+	require.Equal(t, original, current, "retry modified the saved YAML")
+	previousBytes, err := os.ReadFile(path + ".previous")
+	require.NoError(t, err, "retry replaced rollback history")
+	require.Equal(t, backup, previousBytes, "retry replaced rollback history")
 	d.opt.RuleSetDir = ruleSetDir
 	readiness = unavailable
 	assertInactive()
@@ -212,66 +202,51 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	runner.fail = false
 	memoryBefore := debug.SetMemoryLimit(-1)
 	redirect.System.MemoryLimitMiB = new(model.MemoryLimitMiB(250))
-	if err := os.Rename(path+".previous", path+".held"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path+".previous", 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Rename(path+".previous", path+".held"))
+	require.NoError(t, os.Mkdir(path+".previous", 0o700))
 	var saveErr *os.PathError
-	if err := d.Apply(ctx, redirect); !errors.As(err, &saveErr) || saveErr.Path != path+".previous" || runner.attempts != 2 {
-		t.Fatalf("activation did not fail after firewall installation with an unreadable rollback snapshot: attempts=%d, error=%v", runner.attempts, err)
-	}
+	err = d.Apply(ctx, redirect)
+	require.ErrorAs(t, err, &saveErr, "activation did not fail after firewall installation with an unreadable rollback snapshot")
+	require.Equal(t, path+".previous", saveErr.Path, "activation did not fail after firewall installation with an unreadable rollback snapshot")
+	require.Equal(t, 2, runner.attempts, "activation did not fail after firewall installation with an unreadable rollback snapshot")
 	assertInactive()
-	if got := debug.SetMemoryLimit(-1); got != memoryBefore {
-		t.Fatalf("failed persistence committed memory limit %d, want %d", got, memoryBefore)
-	}
-	if got := d.NoTokenFrom(); !slices.Equal(got, trustedSaved) {
-		t.Fatalf("failed persistence changed trusted networks: %v", got)
-	}
-	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
-		t.Fatalf("failed persistence changed saved YAML: %v", err)
-	}
-	if err := os.Remove(path + ".previous"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".held", path+".previous"); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Apply(ctx, redirect); err != nil {
-		t.Fatalf("activate REDIRECT from blocked startup: %v", err)
-	}
-	if redirect.Revision == startupRevision || redirect.Revision != d.Config().Revision {
-		t.Fatal("successful recovery did not stamp the committed configuration")
-	}
-	if status := d.Status(ctx); status.Mode != string(model.InterceptRedirect) || status.DNS == "" || !status.Firewall || d.TProxyReadiness(ctx).StartupBlocked {
-		t.Fatalf("REDIRECT did not activate and clear blocked state: %+v", status)
-	}
-	if trusted := d.NoTokenFrom(); !slices.Equal(trusted, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}) {
-		t.Fatalf("committed access policy = %v", trusted)
-	}
-	if err := d.RetrySavedTProxy(ctx); !errors.Is(err, ErrStartupNotBlocked) {
-		t.Fatalf("active daemon accepted saved retry: %v", err)
-	}
-	if saved, err := configstore.Load(path); err != nil || saved.Intercept.Mode != model.InterceptRedirect {
-		t.Fatalf("recovered config not saved: %v (%v)", saved, err)
-	}
-	if previous, err := d.PreviousConfig(); err != nil || previous.Intercept.Mode != model.InterceptTProxy {
-		t.Fatalf("original config was not kept as the previous configuration: %v (%v)", previous, err)
-	}
+	require.Equal(t, memoryBefore, debug.SetMemoryLimit(-1), "failed persistence committed memory limit")
+	require.Equal(t, trustedSaved, d.NoTokenFrom(), "failed persistence changed trusted networks")
+	current, err = os.ReadFile(path)
+	require.NoError(t, err, "failed persistence changed saved YAML")
+	require.Equal(t, original, current, "failed persistence changed saved YAML")
+	require.NoError(t, os.Remove(path+".previous"))
+	require.NoError(t, os.Rename(path+".held", path+".previous"))
+	require.NoError(t, d.Apply(ctx, redirect), "activate REDIRECT from blocked startup")
+	require.NotEqual(t, startupRevision, redirect.Revision, "successful recovery did not stamp the committed configuration")
+	require.Equal(t, d.Config().Revision, redirect.Revision, "successful recovery did not stamp the committed configuration")
+	status := d.Status(ctx)
+	require.Equal(t, string(model.InterceptRedirect), status.Mode, "REDIRECT did not activate and clear blocked state: %+v", status)
+	require.NotEmpty(t, status.DNS, "REDIRECT did not activate and clear blocked state: %+v", status)
+	require.True(t, status.Firewall, "REDIRECT did not activate and clear blocked state: %+v", status)
+	require.False(t, d.TProxyReadiness(ctx).StartupBlocked, "REDIRECT did not activate and clear blocked state: %+v", status)
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, d.NoTokenFrom(), "committed access policy")
+	require.ErrorIs(t, d.RetrySavedTProxy(ctx), ErrStartupNotBlocked, "active daemon accepted saved retry")
+	saved, err := configstore.Load(path)
+	require.NoError(t, err, "recovered config not saved")
+	require.Equal(t, model.InterceptRedirect, saved.Intercept.Mode, "recovered config not saved")
+	previousCfg, err := d.PreviousConfig()
+	require.NoError(t, err, "original config was not kept as the previous configuration")
+	require.Equal(t, model.InterceptTProxy, previousCfg.Intercept.Mode, "original config was not kept as the previous configuration")
 
 	rejected := d.Config()
 	rejected.Intercept.Mode = model.InterceptTProxy
-	if err := d.Apply(ctx, rejected); err == nil || !strings.Contains(err.Error(), readiness.Reason) || runner.attempts != 3 {
-		t.Fatalf("rejecting active REDIRECT's new draft attempted rollback: apply=%v, attempts=%d", err, runner.attempts)
-	}
-	if status := d.Status(ctx); status.Mode != string(model.InterceptRedirect) || !status.Firewall {
-		t.Fatalf("rejecting a new draft disrupted active REDIRECT: %+v", status)
-	}
+	err = d.Apply(ctx, rejected)
+	require.Error(t, err, "rejecting active REDIRECT's new draft attempted rollback")
+	require.Contains(t, err.Error(), readiness.Reason, "rejecting active REDIRECT's new draft attempted rollback")
+	require.Equal(t, 3, runner.attempts, "rejecting active REDIRECT's new draft attempted rollback")
+	status = d.Status(ctx)
+	require.Equal(t, string(model.InterceptRedirect), status.Mode, "rejecting a new draft disrupted active REDIRECT: %+v", status)
+	require.True(t, status.Firewall, "rejecting a new draft disrupted active REDIRECT: %+v", status)
 	stop()
-	if len(runner.jumps) != 1 || !runner.jumps[otherJump] || len(runner.chains) != 2 {
-		t.Fatalf("shutdown disturbed unrelated state or left active jumps=%v chains=%v", runner.jumps, runner.chains)
-	}
+	require.Len(t, runner.jumps, 1, "shutdown disturbed unrelated state or left active jumps=%v chains=%v", runner.jumps, runner.chains)
+	require.True(t, runner.jumps[otherJump], "shutdown disturbed unrelated state or left active jumps=%v chains=%v", runner.jumps, runner.chains)
+	require.Len(t, runner.chains, 2, "shutdown disturbed unrelated state or left active jumps=%v chains=%v", runner.jumps, runner.chains)
 }
 
 func TestActiveStartupSignalsAfterApplyUnderLock(t *testing.T) {
@@ -290,7 +265,7 @@ func TestActiveStartupSignalsAfterApplyUnderLock(t *testing.T) {
 		select {
 		case active <- ready:
 		default:
-			t.Error("active startup callback fired twice")
+			assert.Fail(t, "active startup callback fired twice")
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -299,18 +274,14 @@ func TestActiveStartupSignalsAfterApplyUnderLock(t *testing.T) {
 	go func() { errC <- d.Run(ctx); close(errC) }()
 	select {
 	case ready := <-active:
-		if !ready {
-			t.Fatal("active startup callback fired before interception was working or without the daemon lock")
-		}
+		require.True(t, ready, "active startup callback fired before interception was working or without the daemon lock")
 	case <-time.After(5 * time.Second):
-		t.Fatal("active startup callback did not run")
+		require.FailNow(t, "active startup callback did not run")
 	}
-	if err := d.Apply(ctx, d.Config()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, d.Config()))
 	select {
 	case <-active:
-		t.Fatal("active startup callback fired during Apply")
+		require.FailNow(t, "active startup callback fired during Apply")
 	default:
 	}
 }
@@ -324,10 +295,8 @@ func TestBlockedStartupDoesNotSignalReadinessIfJumpsRemain(t *testing.T) {
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
-	d.opt.OnStartupBlocked = func() { t.Error("signaled management-only startup despite cleanup failure") }
-	if err := d.Run(t.Context()); !errors.Is(err, runner.deleteErr) {
-		t.Fatalf("startup cleanup failure was not reported: %v", err)
-	}
+	d.opt.OnStartupBlocked = func() { assert.Fail(t, "signaled management-only startup despite cleanup failure") }
+	require.ErrorIs(t, d.Run(t.Context()), runner.deleteErr, "startup cleanup failure was not reported")
 }
 
 func TestBlockedStartupRejectsRetryAndApplyOnShutdown(t *testing.T) {
@@ -356,20 +325,21 @@ func TestBlockedStartupRejectsRetryAndApplyOnShutdown(t *testing.T) {
 	select {
 	case <-blocked:
 	case <-time.After(5 * time.Second):
-		t.Fatal("daemon did not enter blocked startup")
+		require.FailNow(t, "daemon did not enter blocked startup")
 	}
-	if err := d.RetrySavedTProxy(t.Context()); err == nil || !strings.Contains(err.Error(), "daemon is stopping") {
-		t.Fatalf("retry continued after cancellation: %v", err)
-	}
+	err := d.RetrySavedTProxy(t.Context())
+	require.Error(t, err, "retry continued after cancellation")
+	require.Contains(t, err.Error(), "daemon is stopping", "retry continued after cancellation")
 	stop()
 	draft := d.Config()
 	draft.Intercept.Mode = model.InterceptRedirect
-	if err := d.Apply(t.Context(), draft); err == nil || !strings.Contains(err.Error(), "daemon is stopping") || runner.attempts != 0 {
-		t.Fatalf("late apply installed interception: error=%v, attempts=%d", err, runner.attempts)
-	}
-	if err := d.RetrySavedTProxy(t.Context()); err == nil || !strings.Contains(err.Error(), "daemon is stopping") {
-		t.Fatalf("late retry was admitted: %v", err)
-	}
+	err = d.Apply(t.Context(), draft)
+	require.Error(t, err, "late apply installed interception")
+	require.Contains(t, err.Error(), "daemon is stopping", "late apply installed interception")
+	require.Equal(t, 0, runner.attempts, "late apply installed interception")
+	err = d.RetrySavedTProxy(t.Context())
+	require.Error(t, err, "late retry was admitted")
+	require.Contains(t, err.Error(), "daemon is stopping", "late retry was admitted")
 }
 
 func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
@@ -377,17 +347,11 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	cfg := quietConfig(t)
 	path := writeSavedConfig(t, cfg)
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	original := append([]byte("# preserve this YAML comment\n"), raw...)
 	backup := []byte("# distinct rollback snapshot\nschema_version: 1\n")
-	if err := os.WriteFile(path, original, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path+".previous", backup, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+	require.NoError(t, os.WriteFile(path+".previous", backup, 0o600))
 	runner := &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	d := newMemoryDaemon(t, path, runner)
 	t.Cleanup(d.shutdown)
@@ -401,33 +365,31 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	d.apply.startupBlocked = activated
 	// A reload can activate the live snapshot only while its storage commit is known.
 	d.apply.saveDurabilityUncertain = true
-	if err := d.RetrySavedTProxy(t.Context()); err == nil {
-		t.Fatal("saved retry activated interception against an unconfirmed root")
-	}
+	require.Error(t, d.RetrySavedTProxy(t.Context()), "saved retry activated interception against an unconfirmed root")
 	select {
 	case <-activated:
-		t.Fatal("saved retry released startup before persistence was confirmed")
+		require.FailNow(t, "saved retry released startup before persistence was confirmed")
 	default:
 	}
 	d.apply.saveDurabilityUncertain = false
-	if err := d.RetrySavedTProxy(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := d.Config().Revision; cfg.Revision != savedRevision || got == "" || got == savedRevision {
-		t.Fatal("saved recovery must stamp a new snapshot, not mutate the published one")
-	}
+	require.NoError(t, d.RetrySavedTProxy(t.Context()))
+	gotRevision := d.Config().Revision
+	require.Equal(t, savedRevision, cfg.Revision, "saved recovery must stamp a new snapshot, not mutate the published one")
+	require.NotEmpty(t, gotRevision, "saved recovery must stamp a new snapshot, not mutate the published one")
+	require.NotEqual(t, savedRevision, gotRevision, "saved recovery must stamp a new snapshot, not mutate the published one")
 	select {
 	case <-activated:
 	default:
-		t.Fatal("successful retry did not release the startup wait")
+		require.FailNow(t, "successful retry did not release the startup wait")
 	}
-	if status := d.Status(t.Context()); !status.Firewall || status.DNS == "" || d.TProxyReadiness(t.Context()).StartupBlocked {
-		t.Fatalf("saved retry did not activate interception: %+v", status)
-	}
+	status := d.Status(t.Context())
+	require.True(t, status.Firewall, "saved retry did not activate interception: %+v", status)
+	require.NotEmpty(t, status.DNS, "saved retry did not activate interception: %+v", status)
+	require.False(t, d.TProxyReadiness(t.Context()).StartupBlocked, "saved retry did not activate interception: %+v", status)
 	for name, want := range map[string][]byte{path: original, path + ".previous": backup} {
-		if got, err := os.ReadFile(name); err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("saved retry changed %q: %v", name, err)
-		}
+		got, err := os.ReadFile(name)
+		require.NoError(t, err, "saved retry changed %q", name)
+		require.Equal(t, want, got, "saved retry changed %q", name)
 	}
 }
 
@@ -459,62 +421,48 @@ func TestAmbiguousRecoveryActivationBlocksSavedRetry(t *testing.T) {
 	}
 	draft := cfg.Clone()
 	draft.LAN.Interface = "lan-after"
-	if err := d.Apply(t.Context(), draft); !errors.Is(err, configstore.ErrDurabilityUncertain) {
-		t.Fatalf("ambiguous recovery apply: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), draft), configstore.ErrDurabilityUncertain, "ambiguous recovery apply")
 	d.saveConfig = save
-	if got := d.Config().LAN.Interface; got != "lan-before" {
-		t.Fatalf("failed recovery did not retain A: %q", got)
-	}
-	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-after" {
-		t.Fatalf("published root B not visible: %#v, %v", got, err)
-	}
-	if !d.TProxyReadiness(t.Context()).StartupBlocked || !d.Status(t.Context()).SaveDurabilityUncertain {
-		t.Fatal("ambiguous save did not retain blocked and unconfirmed state")
-	}
+	require.Equal(t, "lan-before", d.Config().LAN.Interface, "failed recovery did not retain A")
+	gotCfg, err := configstore.Load(path)
+	require.NoError(t, err, "published root B not visible")
+	require.Equal(t, "lan-after", gotCfg.LAN.Interface, "published root B not visible")
+	require.True(t, d.TProxyReadiness(t.Context()).StartupBlocked, "ambiguous save did not retain blocked and unconfirmed state")
+	require.True(t, d.Status(t.Context()).SaveDurabilityUncertain, "ambiguous save did not retain blocked and unconfirmed state")
 
 	// Background confirmation observes the durable B and clears uncertainty,
 	// but A is still retained in memory and must not be retried.
 	d.mu.Lock()
-	err := d.confirmConfigStorageLocked()
+	err = d.confirmConfigStorageLocked()
 	d.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Status(t.Context()).SaveDurabilityUncertain {
-		t.Fatal("confirmation did not clear the durability warning")
-	}
+	require.NoError(t, err)
+	require.False(t, d.Status(t.Context()).SaveDurabilityUncertain, "confirmation did not clear the durability warning")
 	attempts := runner.attempts
-	if err := d.RetrySavedTProxy(t.Context()); !errors.Is(err, errRecoveryConfigStale) {
-		t.Fatalf("saved retry after ambiguous recovery: %v", err)
-	}
-	if runner.attempts != attempts || !d.TProxyReadiness(t.Context()).StartupBlocked {
-		t.Fatal("saved retry activated the stale configuration")
-	}
+	require.ErrorIs(t, d.RetrySavedTProxy(t.Context()), errRecoveryConfigStale, "saved retry after ambiguous recovery")
+	require.Equal(t, attempts, runner.attempts, "saved retry activated the stale configuration")
+	require.True(t, d.TProxyReadiness(t.Context()).StartupBlocked, "saved retry activated the stale configuration")
 	select {
 	case <-activated:
-		t.Fatal("stale retry released startup")
+		require.FailNow(t, "stale retry released startup")
 	default:
 	}
-	if got := d.Config().LAN.Interface; got != "lan-before" {
-		t.Fatalf("retry changed the retained configuration: %q", got)
-	}
-	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-after" {
-		t.Fatalf("retry changed the durable root: %#v, %v", got, err)
-	}
+	require.Equal(t, "lan-before", d.Config().LAN.Interface, "retry changed the retained configuration")
+	gotCfg, err = configstore.Load(path)
+	require.NoError(t, err, "retry changed the durable root")
+	require.Equal(t, "lan-after", gotCfg.LAN.Interface, "retry changed the durable root")
 
 	// Only an explicit Apply re-establishes a configuration whose save and
 	// retained snapshot agree.
-	if err := d.Apply(t.Context(), d.Config()); err != nil {
-		t.Fatalf("explicit recovery: %v", err)
-	}
-	if status := d.Status(t.Context()); !status.Firewall || status.SavePending || status.SaveDurabilityUncertain || d.TProxyReadiness(t.Context()).StartupBlocked {
-		t.Fatalf("explicit Apply did not recover: %+v", status)
-	}
-	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-before" {
-		t.Fatalf("explicit Apply did not save A: %#v, %v", got, err)
-	}
-	if got, err := configstore.Previous(path); err != nil || got.LAN.Interface != "lan-after" {
-		t.Fatalf("explicit Apply did not retain B as previous: %#v, %v", got, err)
-	}
+	require.NoError(t, d.Apply(t.Context(), d.Config()), "explicit recovery")
+	status := d.Status(t.Context())
+	require.True(t, status.Firewall, "explicit Apply did not recover: %+v", status)
+	require.False(t, status.SavePending, "explicit Apply did not recover: %+v", status)
+	require.False(t, status.SaveDurabilityUncertain, "explicit Apply did not recover: %+v", status)
+	require.False(t, d.TProxyReadiness(t.Context()).StartupBlocked, "explicit Apply did not recover: %+v", status)
+	gotCfg, err = configstore.Load(path)
+	require.NoError(t, err, "explicit Apply did not save A")
+	require.Equal(t, "lan-before", gotCfg.LAN.Interface, "explicit Apply did not save A")
+	gotCfg, err = configstore.Previous(path)
+	require.NoError(t, err, "explicit Apply did not retain B as previous")
+	require.Equal(t, "lan-after", gotCfg.LAN.Interface, "explicit Apply did not retain B as previous")
 }

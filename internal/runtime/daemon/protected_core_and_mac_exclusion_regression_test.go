@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"bytes"
-	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -11,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -39,9 +41,7 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 			dir := t.TempDir()
 			if tt.blockWrite {
 				blocker := filepath.Join(dir, "blocker")
-				if err := os.WriteFile(blocker, []byte("fixture"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(blocker, []byte("fixture"), 0o600))
 				dir = filepath.Join(blocker, "rules")
 			}
 			var logs bytes.Buffer
@@ -88,45 +88,67 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 			restarted, err := d.applyProtectedCoreLocked(t.Context(), previous, draft, out, false, startupTiming{log: d.log}, &memoryStaged)
 			d.mu.Unlock()
 			var stage *configStageError
-			if restarted || !errors.As(err, &stage) || stage.reason != tt.wantStage {
-				t.Fatalf("core = (%t, %v), want no restart and stage %q", restarted, err, tt.wantStage)
-			}
-			if errors.Is(err, ErrEngineApply) != tt.wantDecoded || errors.Is(err, errMemoryLimit) != tt.badMemory {
-				t.Errorf("error classification = %v, want engine stage = %t and memory rejection = %t", err, tt.wantDecoded, tt.badMemory)
-			}
-			var pathErr *fs.PathError
-			if tt.blockWrite && (!errors.As(err, &pathErr) || pathErr.Path != filepath.Dir(dir)) {
-				t.Errorf("rule set stage lost the private filesystem error: %v", err)
-			}
-			if tt.wantDecoded && !strings.HasPrefix(err.Error(), "sing-box configuration:") {
-				t.Errorf("core did not reach config decoding: %v", err)
-			}
-			if d.live.Load() != previous || d.domainFallback.Load() != oldMatcher ||
-				d.apply.activeRouteMetadata.Load() != oldMetadata || d.apply.memoryActive != limit || debug.SetMemoryLimit(-1) != limit {
-				t.Error("failed core Apply changed the accepted configuration, DNS matcher, route metadata, or memory budget")
+			require.False(t, restarted, "core restarted on failure: %v", err)
+			require.ErrorAs(t, err, &stage, "core error missing stage")
+			require.Equal(t, tt.wantStage, stage.reason, "core stage reason")
+			if tt.wantDecoded {
+				assert.ErrorIs(t, err, ErrEngineApply, "error classification")
+			} else {
+				assert.NotErrorIs(t, err, ErrEngineApply, "error classification")
 			}
 			if tt.badMemory {
-				if memoryStaged || d.dependenciesPending || d.cfg != previous || d.fakeIP.Load() != oldFake ||
-					!d.dnsResumeAfterFirewall || !d.planPending || !d.apply.coreRestarted || oldGeneration.ctx.Err() != nil {
-					t.Fatal("memory rejection disturbed the active core or its dependencies")
+				assert.ErrorIs(t, err, errMemoryLimit, "error classification")
+			} else {
+				assert.NotErrorIs(t, err, errMemoryLimit, "error classification")
+			}
+			if tt.blockWrite {
+				var pathErr *fs.PathError
+				if assert.ErrorAs(t, err, &pathErr, "rule set stage lost the private filesystem error") {
+					assert.Equal(t, filepath.Dir(dir), pathErr.Path, "rule set stage lost the private filesystem error")
 				}
-			} else if !memoryStaged || !d.dependenciesPending || d.cfg != draft || d.fakeIP.Load() != nil ||
-				d.dnsResumeAfterFirewall || d.planPending || d.apply.coreRestarted || oldGeneration.ctx.Err() == nil {
-				t.Fatal("late failure did not leave the staged dependencies fenced for recovery")
+			}
+			if tt.wantDecoded {
+				assert.True(t, strings.HasPrefix(err.Error(), "sing-box configuration:"), "core did not reach config decoding: %v", err)
+			}
+			assert.Same(t, previous, d.live.Load(), "failed core Apply changed the accepted configuration")
+			assert.Same(t, oldMatcher, d.domainFallback.Load(), "failed core Apply changed the DNS matcher")
+			assert.Same(t, oldMetadata, d.apply.activeRouteMetadata.Load(), "failed core Apply changed the route metadata")
+			assert.Equal(t, limit, d.apply.memoryActive, "failed core Apply changed the active memory budget")
+			assert.Equal(t, limit, debug.SetMemoryLimit(-1), "failed core Apply changed the runtime memory budget")
+			if tt.badMemory {
+				require.False(t, memoryStaged, "memory rejection disturbed memoryStaged")
+				require.False(t, d.dependenciesPending, "memory rejection disturbed dependenciesPending")
+				require.Same(t, previous, d.cfg, "memory rejection disturbed active cfg")
+				require.Same(t, oldFake, d.fakeIP.Load(), "memory rejection disturbed fakeIP")
+				require.True(t, d.dnsResumeAfterFirewall, "memory rejection disturbed dnsResumeAfterFirewall")
+				require.True(t, d.planPending, "memory rejection disturbed planPending")
+				require.True(t, d.apply.coreRestarted, "memory rejection disturbed coreRestarted")
+				require.NoError(t, oldGeneration.ctx.Err(), "memory rejection canceled domain generation")
+			} else {
+				require.True(t, memoryStaged, "late failure did not keep memoryStaged")
+				require.True(t, d.dependenciesPending, "late failure did not keep dependenciesPending")
+				require.Same(t, draft, d.cfg, "late failure did not keep staged cfg")
+				require.Nil(t, d.fakeIP.Load(), "late failure did not clear fakeIP")
+				require.False(t, d.dnsResumeAfterFirewall, "late failure did not clear dnsResumeAfterFirewall")
+				require.False(t, d.planPending, "late failure did not clear planPending")
+				require.False(t, d.apply.coreRestarted, "late failure did not clear coreRestarted")
+				require.Error(t, oldGeneration.ctx.Err(), "late failure did not cancel old domain generation")
 			}
 
 			raw, readErr := os.ReadFile(filepath.Join(dir, name))
-			if tt.wantDecoded && (readErr != nil || string(raw) != contents) {
-				t.Errorf("configuration decoding preceded publishing its rule set: %q, %v", raw, readErr)
+			if tt.wantDecoded {
+				assert.NoError(t, readErr, "configuration decoding preceded publishing its rule set")
+				assert.Equal(t, contents, string(raw), "configuration decoding preceded publishing its rule set")
 			}
-			if tt.badMemory && !errors.Is(readErr, fs.ErrNotExist) {
-				t.Errorf("memory rejection published a rule set: %q, %v", raw, readErr)
+			if tt.badMemory {
+				assert.ErrorIs(t, readErr, fs.ErrNotExist, "memory rejection published a rule set: %q", raw)
 			}
 			corePhases := strings.Count(logs.String(), `phase="sing-box apply"`)
-			if tt.wantDecoded && (corePhases != 2 || !protectedCoreFinished(logs.String(), "ok=false")) {
-				t.Errorf("decode failure is missing its start/failure diagnostics: %s", logs.String())
-			} else if !tt.wantDecoded && corePhases != 0 {
-				t.Errorf("core reported a start phase before dependency preparation succeeded: %s", logs.String())
+			if tt.wantDecoded {
+				assert.Equal(t, 2, corePhases, "decode failure is missing its start/failure diagnostics: %s", logs.String())
+				assert.True(t, protectedCoreFinished(logs.String(), "ok=false"), "decode failure is missing its start/failure diagnostics: %s", logs.String())
+			} else {
+				assert.Zero(t, corePhases, "core reported a start phase before dependency preparation succeeded: %s", logs.String())
 			}
 		})
 	}
@@ -176,9 +198,7 @@ func TestMACOnlyOffExclusionTransitionsRegression(t *testing.T) {
 			if tt.before != nil {
 				previous = &model.Config{Clients: tt.before}
 			}
-			if got := addsMACOnlyOff(previous, tt.after); got != tt.want {
-				t.Errorf("requires fresh ARP = %t, want %t", got, tt.want)
-			}
+			assert.Equal(t, tt.want, addsMACOnlyOff(previous, tt.after), "requires fresh ARP")
 		})
 	}
 }

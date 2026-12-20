@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -55,27 +56,26 @@ func TestDeviceHTTPSResponsePolicy(t *testing.T) {
 			}
 			c := dns.Client{Net: tc.transport, Timeout: time.Second}
 			r, _, err := c.Exchange(q, s.Addr())
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			wantAnswers := 1
 			if tc.wantECH {
 				wantAnswers++
 			}
-			if r.Rcode != dns.RcodeSuccess || len(r.Answer) != wantAnswers || r.Authoritative != tc.wantECH || r.AuthenticatedData != tc.wantECH {
-				t.Fatalf("HTTPS response: %v", r)
-			}
+			require.Equal(t, dns.RcodeSuccess, r.Rcode, "HTTPS response: %v", r)
+			require.Len(t, r.Answer, wantAnswers, "HTTPS response: %v", r)
+			require.Equal(t, tc.wantECH, r.Authoritative, "HTTPS response: %v", r)
+			require.Equal(t, tc.wantECH, r.AuthenticatedData, "HTTPS response: %v", r)
 			first, ok := r.Answer[0].(*dns.HTTPS)
-			if !ok || first.Priority != 1 || first.Target != "." {
-				t.Fatalf("service binding: %v", r.Answer[0])
-			}
+			require.True(t, ok, "service binding: %v", r.Answer[0])
+			require.Equal(t, uint16(1), first.Priority, "service binding: %v", r.Answer[0])
+			require.Equal(t, ".", first.Target, "service binding: %v", r.Answer[0])
 			have := make(map[dns.SVCBKey]string)
 			for _, param := range first.Value {
 				have[param.Key()] = param.String()
 			}
-			if have[dns.SVCB_ALPN] != "h2" || have[dns.SVCB_IPV4HINT] != "192.0.2.1" || (have[dns.SVCB_ECHCONFIG] != "") != tc.wantECH {
-				t.Fatalf("service parameters: %v", first.Value)
-			}
+			require.Equal(t, "h2", have[dns.SVCB_ALPN], "service parameters: %v", first.Value)
+			require.Equal(t, "192.0.2.1", have[dns.SVCB_IPV4HINT], "service parameters: %v", first.Value)
+			require.Equal(t, tc.wantECH, have[dns.SVCB_ECHCONFIG] != "", "service parameters: %v", first.Value)
 		})
 	}
 }
@@ -87,9 +87,7 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 		var records []dns.RR
 		for _, line := range lines {
 			rr, err := dns.NewRR(line)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			records = append(records, rr)
 		}
 		return records
@@ -132,20 +130,19 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 				StripECH:  func(name string) bool { return dns.IsSubDomain(question, name) },
 			})
 			r := query(t, s.Addr(), "tcp", question, dns.TypeHTTPS)
-			if r.Rcode != dns.RcodeSuccess || len(r.Answer) != len(answer) || len(r.Extra) != len(extra) {
-				t.Fatalf("HTTPS alias response: %v", r)
-			}
-			if !dns.IsDuplicate(r.Answer[0], answer[0]) {
-				t.Fatalf("alias target changed: %v", r.Answer[0])
-			}
+			require.Equal(t, dns.RcodeSuccess, r.Rcode, "HTTPS alias response: %v", r)
+			require.Len(t, r.Answer, len(answer), "HTTPS alias response: %v", r)
+			require.Len(t, r.Extra, len(extra), "HTTPS alias response: %v", r)
+			require.True(t, dns.IsDuplicate(r.Answer[0], answer[0]), "alias target changed: %v", r.Answer[0])
 			binding := r.Answer[len(r.Answer)-1]
 			if tc.additional {
 				binding = r.Extra[0]
 			}
 			https, ok := binding.(*dns.HTTPS)
-			if !ok || len(https.Value) != 1 || https.Value[0].Key() != tc.wantKey || https.Value[0].String() != tc.wantValue {
-				t.Fatalf("binding parameters: %v, want only %v=%s", binding, tc.wantKey, tc.wantValue)
-			}
+			require.True(t, ok, "binding parameters: %v, want only %v=%s", binding, tc.wantKey, tc.wantValue)
+			require.Len(t, https.Value, 1, "binding parameters: %v, want only %v=%s", binding, tc.wantKey, tc.wantValue)
+			require.Equal(t, tc.wantKey, https.Value[0].Key(), "binding parameters: %v", binding)
+			require.Equal(t, tc.wantValue, https.Value[0].String(), "binding parameters: %v", binding)
 		})
 	}
 }
@@ -189,10 +186,9 @@ func TestDeviceOutsideReplyOmitsRoutedECHHints(t *testing.T) {
 			reply := query(t, s.Addr(), "tcp", question, dns.TypeHTTPS)
 			wantAnswer := parseRRs(t, []string{tc.wantAnswer})
 			wantExtra := parseRRs(t, tc.wantExtra)
-			if reply.Rcode != dns.RcodeSuccess || !slices.EqualFunc(reply.Answer, wantAnswer, dns.IsDuplicate) ||
-				!slices.EqualFunc(reply.Extra, wantExtra, dns.IsDuplicate) {
-				t.Fatalf("reply %v, want answer %v and additional %v", reply, wantAnswer, wantExtra)
-			}
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode, "reply %v, want answer %v and additional %v", reply, wantAnswer, wantExtra)
+			require.True(t, slices.EqualFunc(reply.Answer, wantAnswer, dns.IsDuplicate), "reply %v, want answer %v", reply, wantAnswer)
+			require.True(t, slices.EqualFunc(reply.Extra, wantExtra, dns.IsDuplicate), "reply %v, want additional %v", reply, wantExtra)
 		})
 	}
 }
@@ -576,17 +572,16 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 			}
 			c := dns.Client{Net: transport, Timeout: time.Second}
 			r, _, err := c.Exchange(q, s.Addr())
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want, wantNs, authoritative := answer, ns, true
 			if tc.want != nil {
 				want, wantNs, authoritative = parseRRs(t, tc.want), parseRRs(t, tc.wantNs), false
 			}
-			if r.Rcode != tc.wantRcode || r.Authoritative != authoritative || r.AuthenticatedData != authoritative ||
-				len(r.Answer) != len(want) || len(r.Ns) != len(wantNs) {
-				t.Fatalf("reply %v, want rcode %s, answer %v and authority %v", r, dns.RcodeToString[tc.wantRcode], want, wantNs)
-			}
+			require.Equal(t, tc.wantRcode, r.Rcode, "reply %v, want rcode %s, answer %v and authority %v", r, dns.RcodeToString[tc.wantRcode], want, wantNs)
+			require.Equal(t, authoritative, r.Authoritative, "reply %v", r)
+			require.Equal(t, authoritative, r.AuthenticatedData, "reply %v", r)
+			require.Len(t, r.Answer, len(want), "reply %v, want answer %v", r, want)
+			require.Len(t, r.Ns, len(wantNs), "reply %v, want authority %v", r, wantNs)
 			for i, got := range slices.Concat(r.Answer, r.Ns) {
 				expected := slices.Concat(want, wantNs)[i]
 				// Allow one second of TTL aging between upstream receipt and reply.
@@ -594,9 +589,7 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 				if expected.Header().Ttl-got.Header().Ttl <= 1 {
 					got.Header().Ttl = expected.Header().Ttl
 				}
-				if got.String() != expected.String() {
-					t.Fatalf("record %d = %v, want %v", i, got, expected)
-				}
+				require.Equal(t, expected.String(), got.String(), "record %d", i)
 			}
 		})
 	}
@@ -639,22 +632,20 @@ func TestDeviceScopedTCPReplySize(t *testing.T) {
 				StripECH:  func(name string) bool { return name == question },
 			})
 			r := query(t, s.Addr(), "tcp", question, dns.TypeHTTPS)
-			if r.Rcode != tc.rcode || r.Truncated {
-				t.Fatalf("rcode=%s, truncated=%t; want %s without truncation", dns.RcodeToString[r.Rcode], r.Truncated, dns.RcodeToString[tc.rcode])
-			}
+			require.Equal(t, tc.rcode, r.Rcode, "rcode=%s, truncated=%t; want %s without truncation", dns.RcodeToString[r.Rcode], r.Truncated, dns.RcodeToString[tc.rcode])
+			require.False(t, r.Truncated, "rcode=%s, truncated=%t; want %s without truncation", dns.RcodeToString[r.Rcode], r.Truncated, dns.RcodeToString[tc.rcode])
 			if tc.rcode == dns.RcodeServerFailure {
-				if len(r.Answer) != 0 || len(r.Ns) != 0 {
-					t.Fatal("oversized TCP reply returned DNS records")
-				}
+				require.Empty(t, r.Answer, "oversized TCP reply returned DNS records")
+				require.Empty(t, r.Ns, "oversized TCP reply returned DNS records")
 				return
 			}
-			if len(r.Answer) != tc.records {
-				t.Fatalf("got %d HTTPS records, want %d", len(r.Answer), tc.records)
-			}
+			require.Len(t, r.Answer, tc.records, "HTTPS records count")
 			for i, rr := range r.Answer {
-				if binding, ok := rr.(*dns.HTTPS); !ok || binding.Hdr.Name != question || binding.Priority != uint16(i+1) || binding.Target != target {
-					t.Fatalf("unexpected scoped HTTPS record: %v", rr)
-				}
+				binding, ok := rr.(*dns.HTTPS)
+				require.True(t, ok, "unexpected scoped HTTPS record: %v", rr)
+				require.Equal(t, question, binding.Hdr.Name, "unexpected scoped HTTPS record: %v", rr)
+				require.Equal(t, uint16(i+1), binding.Priority, "unexpected scoped HTTPS record: %v", rr)
+				require.Equal(t, target, binding.Target, "unexpected scoped HTTPS record: %v", rr)
 			}
 		})
 	}
@@ -665,9 +656,7 @@ func parseRRs(t *testing.T, lines []string) []dns.RR {
 	records := []dns.RR{}
 	for _, line := range lines {
 		rr, err := dns.NewRR(line)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		records = append(records, rr)
 	}
 	return records
@@ -690,28 +679,19 @@ func TestRoutedPolicyListenerSurvivesMissingQuestion(t *testing.T) {
 		StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", name) },
 	})
 	conn, err := net.Dial("udp", s.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer conn.Close()
 	// ID 0x1234, RD set, QDCOUNT 1, no question section.
-	if _, err := conn.Write([]byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	_, err = conn.Write([]byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0})
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 	buf := make([]byte, 512)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reply := new(dns.Msg)
-	if err := reply.Unpack(buf[:n]); err != nil || reply.Rcode != dns.RcodeFormatError {
-		t.Fatalf("reply to a missing question: %v, %v", reply, err)
-	}
+	require.NoError(t, reply.Unpack(buf[:n]), "reply to a missing question: %v", reply)
+	require.Equal(t, dns.RcodeFormatError, reply.Rcode, "reply to a missing question: %v", reply)
 	r := query(t, s.Addr(), "udp", "routed.example.", dns.TypeA)
-	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
-		t.Fatalf("listener did not answer the next query: %v", r)
-	}
+	require.Equal(t, dns.RcodeSuccess, r.Rcode, "listener did not answer the next query: %v", r)
+	require.Len(t, r.Answer, 1, "listener did not answer the next query: %v", r)
 }

@@ -2,10 +2,11 @@ package model
 
 import (
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestGroupSelectorValidation(t *testing.T) {
@@ -110,9 +111,10 @@ func TestGroupSelectorValidation(t *testing.T) {
 			before.DisabledCountries = slices.Clone(tt.g.DisabledCountries)
 			beforeDBs := slices.Clone(tt.dbs)
 			assertGroupLANValidation(t, cfg.Validate(), tt.want)
-			if len(cfg.Groups) != 1 || !reflect.DeepEqual(cfg.Groups[0], before) || !reflect.DeepEqual(cfg.GeoIP.Databases, beforeDBs) {
-				t.Errorf("Validate changed selectors or database ownership: groups = %+v, databases = %+v", cfg.Groups, cfg.GeoIP.Databases)
+			if assert.Len(t, cfg.Groups, 1, "Validate changed selectors or database ownership") {
+				assert.Equal(t, before, cfg.Groups[0], "Validate changed selectors or database ownership")
 			}
+			assert.Equal(t, beforeDBs, cfg.GeoIP.Databases, "Validate changed selectors or database ownership")
 		})
 	}
 }
@@ -232,9 +234,7 @@ func TestLANInterfaceValidation(t *testing.T) {
 			before.AdditionalWANs = slices.Clone(tt.lan.AdditionalWANs)
 			before.ConfirmedLANs = maps.Clone(tt.lan.ConfirmedLANs)
 			assertGroupLANValidation(t, cfg.Validate(), tt.want)
-			if !reflect.DeepEqual(cfg.LAN, before) {
-				t.Errorf("Validate changed LAN ownership: got %+v, want %+v", cfg.LAN, before)
-			}
+			assert.Equal(t, before, cfg.LAN, "Validate changed LAN ownership")
 		})
 	}
 }
@@ -242,13 +242,9 @@ func TestLANInterfaceValidation(t *testing.T) {
 func assertGroupLANValidation(t *testing.T, err error, diagnostics string) {
 	t.Helper()
 	if diagnostics == "" {
-		if err != nil {
-			t.Errorf("Validate() = %v, want success", err)
-		}
+		assert.NoError(t, err)
 		return
 	}
 	want := "invalid configuration:" + diagnostics
-	if err == nil || err.Error() != want {
-		t.Errorf("Validate() =\n%v\nwant:\n%s", err, want)
-	}
+	assert.EqualError(t, err, want)
 }

@@ -5,10 +5,10 @@ import (
 	"context"
 	"log/slog"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestKernelModuleAutoloadUnsupportedRegression(t *testing.T) {
@@ -33,10 +33,7 @@ func TestKernelModuleAutoloadUnsupportedRegression(t *testing.T) {
 	enrolled, err := d.autoloadKernelModulesLocked(t.Context())
 	d.mu.Unlock()
 
-	if want := []string{"guard", "tproxy"}; !slices.Equal(calls, want) {
-		t.Errorf("autoload callback order = %q, want %q", calls, want)
-	}
-	if enrolled || err != nil {
-		t.Errorf("autoload with unsupported loader = (%t, %v), want (false, nil)", enrolled, err)
-	}
+	assert.Equal(t, []string{"guard", "tproxy"}, calls, "autoload callback order")
+	assert.False(t, enrolled, "autoload with unsupported loader enrolled")
+	assert.NoError(t, err, "autoload with unsupported loader")
 }

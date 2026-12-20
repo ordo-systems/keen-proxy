@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -38,9 +39,7 @@ func withDeterministicQueryIDs(t *testing.T, ids ...uint16) {
 func startUDPTCPUpstream(t *testing.T, handle func(network string, req *dns.Msg) *dns.Msg) model.Upstream {
 	t.Helper()
 	pc, ln, err := listenDNS("udp", "tcp", "127.0.0.1:0", net.ListenPacket, net.Listen)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	port := pc.LocalAddr().(*net.UDPAddr).Port
 	serve := func(network string) dns.HandlerFunc {
 		return func(w dns.ResponseWriter, r *dns.Msg) {
@@ -79,9 +78,7 @@ func startDoTUpstream(t *testing.T, handle func(req *dns.Msg) *dns.Msg) (model.U
 		Certificates: ts.TLS.Certificates,
 		MinVersion:   tls.VersionTLS12,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &dns.Server{
 		Listener: ln,
@@ -128,21 +125,11 @@ func TestExchangeWireRandomizesIDAndPreservesClientID(t *testing.T) {
 		req := new(dns.Msg).SetQuestion("udp.example.", dns.TypeA)
 		req.Id = clientID
 		resp := s.Resolve(context.Background(), req)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-		}
-		if req.Id != clientID {
-			t.Fatalf("client req.Id mutated to %#04x, want %#04x", req.Id, clientID)
-		}
-		if got := uint16(seenID.Load()); got != 0xAAAA {
-			t.Fatalf("upstream saw ID %#04x, want 0xaaaa", got)
-		}
-		if resp.Id != clientID {
-			t.Fatalf("resp.Id = %#04x, want client ID %#04x", resp.Id, clientID)
-		}
-		if got := firstA(resp); got != "192.0.2.10" {
-			t.Fatalf("A = %q, want 192.0.2.10", got)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+		require.Equal(t, clientID, req.Id, "client req.Id mutated")
+		require.Equal(t, uint16(0xAAAA), uint16(seenID.Load()), "upstream saw wrong ID")
+		require.Equal(t, clientID, resp.Id, "resp.Id does not match client ID")
+		require.Equal(t, "192.0.2.10", firstA(resp))
 	})
 
 	t.Run("dot", func(t *testing.T) {
@@ -164,18 +151,10 @@ func TestExchangeWireRandomizesIDAndPreservesClientID(t *testing.T) {
 		req := new(dns.Msg).SetQuestion("dot.example.", dns.TypeA)
 		req.Id = clientID
 		resp := s.Resolve(context.Background(), req)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-		}
-		if got := uint16(seenID.Load()); got != 0xBBBB {
-			t.Fatalf("DoT upstream saw ID %#04x, want 0xbbbb", got)
-		}
-		if resp.Id != clientID {
-			t.Fatalf("resp.Id = %#04x, want client ID %#04x", resp.Id, clientID)
-		}
-		if got := firstA(resp); got != "192.0.2.11" {
-			t.Fatalf("A = %q, want 192.0.2.11", got)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+		require.Equal(t, uint16(0xBBBB), uint16(seenID.Load()), "DoT upstream saw wrong ID")
+		require.Equal(t, clientID, resp.Id, "resp.Id does not match client ID")
+		require.Equal(t, "192.0.2.11", firstA(resp))
 	})
 
 	t.Run("udp_truncated_tcp_retry", func(t *testing.T) {
@@ -198,21 +177,11 @@ func TestExchangeWireRandomizesIDAndPreservesClientID(t *testing.T) {
 		req := new(dns.Msg).SetQuestion("tc.example.", dns.TypeA)
 		req.Id = clientID
 		resp := s.Resolve(context.Background(), req)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-		}
-		if got := uint16(udpID.Load()); got != 0xCC01 {
-			t.Fatalf("UDP upstream saw ID %#04x, want 0xcc01", got)
-		}
-		if got := uint16(tcpID.Load()); got != 0xCC02 {
-			t.Fatalf("TCP retry saw ID %#04x, want 0xcc02", got)
-		}
-		if resp.Id != clientID {
-			t.Fatalf("resp.Id = %#04x, want client ID %#04x", resp.Id, clientID)
-		}
-		if got := firstA(resp); got != "192.0.2.12" {
-			t.Fatalf("A = %q, want 192.0.2.12", got)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+		require.Equal(t, uint16(0xCC01), uint16(udpID.Load()), "UDP upstream saw wrong ID")
+		require.Equal(t, uint16(0xCC02), uint16(tcpID.Load()), "TCP retry saw wrong ID")
+		require.Equal(t, clientID, resp.Id, "resp.Id does not match client ID")
+		require.Equal(t, "192.0.2.12", firstA(resp))
 	})
 
 	t.Run("system_fallback", func(t *testing.T) {
@@ -231,18 +200,10 @@ func TestExchangeWireRandomizesIDAndPreservesClientID(t *testing.T) {
 		req := new(dns.Msg).SetQuestion("sys.example.", dns.TypeA)
 		req.Id = clientID
 		resp := s.Resolve(context.Background(), req)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-		}
-		if got := uint16(seenID.Load()); got != 0xDDDD {
-			t.Fatalf("system fallback saw ID %#04x, want 0xdddd", got)
-		}
-		if resp.Id != clientID {
-			t.Fatalf("resp.Id = %#04x, want client ID %#04x", resp.Id, clientID)
-		}
-		if got := firstA(resp); got != "192.0.2.13" {
-			t.Fatalf("A = %q, want 192.0.2.13", got)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+		require.Equal(t, uint16(0xDDDD), uint16(seenID.Load()), "system fallback saw wrong ID")
+		require.Equal(t, clientID, resp.Id, "resp.Id does not match client ID")
+		require.Equal(t, "192.0.2.13", firstA(resp))
 	})
 }
 
@@ -267,15 +228,9 @@ func TestExchangeWireAcceptsCaseInsensitiveQuestionName(t *testing.T) {
 	req := new(dns.Msg).SetQuestion("CaSe.ExAmPlE.", dns.TypeA)
 	req.Id = 0x5678
 	resp := s.Resolve(context.Background(), req)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if resp.Id != 0x5678 {
-		t.Fatalf("resp.Id = %#04x, want 0x5678", resp.Id)
-	}
-	if !observed.Load() {
-		t.Fatal("expected valid case-insensitive reply to be observed")
-	}
+	require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+	require.Equal(t, uint16(0x5678), resp.Id)
+	require.True(t, observed.Load(), "expected valid case-insensitive reply to be observed")
 }
 
 func TestExchangeWireRejectsMismatchedResponses(t *testing.T) {
@@ -398,12 +353,8 @@ func TestExchangeWireRejectsMismatchedResponses(t *testing.T) {
 				req := new(dns.Msg).SetQuestion("target.example.", dns.TypeA)
 				req.Id = clientID
 				resp := s.Resolve(context.Background(), req)
-				if resp.Rcode != dns.RcodeServerFailure {
-					t.Fatalf("rcode = %s, want SERVFAIL (answer=%v)", dns.RcodeToString[resp.Rcode], resp.Answer)
-				}
-				if observed.Load() {
-					t.Fatal("mismatched response must not be observed for routing")
-				}
+				require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "rcode = %s, want SERVFAIL (answer=%v)", dns.RcodeToString[resp.Rcode], resp.Answer)
+				require.False(t, observed.Load(), "mismatched response must not be observed for routing")
 			})
 		}
 	}
@@ -437,13 +388,7 @@ func TestExchangeWireTruncatedUDPMismatchDoesNotRetryTCP(t *testing.T) {
 	req := new(dns.Msg).SetQuestion("target.example.", dns.TypeA)
 	req.Id = 0x9999
 	resp := s.Resolve(context.Background(), req)
-	if resp.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
-	}
-	if tcpSeen.Load() {
-		t.Fatal("mismatched truncated UDP reply must not trigger TCP retry")
-	}
-	if observed.Load() {
-		t.Fatal("mismatched truncated UDP reply must not be observed")
-	}
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+	require.False(t, tcpSeen.Load(), "mismatched truncated UDP reply must not trigger TCP retry")
+	require.False(t, observed.Load(), "mismatched truncated UDP reply must not be observed")
 }

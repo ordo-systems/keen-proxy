@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDetourSourceDiagnosticsPreserveDispatchOrder(t *testing.T) {
@@ -56,9 +58,7 @@ func TestDetourSourceDiagnosticsPreserveDispatchOrder(t *testing.T) {
 			cfg.Defaults()
 			err := cfg.Validate()
 			if len(tc.want) == 0 {
-				if err != nil {
-					t.Fatalf("validation error = %v; want none", err)
-				}
+				require.NoError(t, err)
 				return
 			}
 			lines := []string{"invalid configuration:"}
@@ -70,9 +70,7 @@ func TestDetourSourceDiagnosticsPreserveDispatchOrder(t *testing.T) {
 				lines = append(lines, prefix+diagnostic)
 			}
 			want := strings.Join(lines, "\n")
-			if err == nil || err.Error() != want {
-				t.Fatalf("validation error = %v; want %q", err, want)
-			}
+			require.EqualError(t, err, want)
 		})
 	}
 }
@@ -86,9 +84,7 @@ func TestDetourSourceRouterAllowsEverySupportedOutboundKind(t *testing.T) {
 			if kind == "socks" {
 				source.Outbound["udp_over_tcp"] = true
 			}
-			if err := validateDetourPair(source, testRouterCarrier()); err != nil {
-				t.Fatalf("supported source was rejected: %v", err)
-			}
+			require.NoError(t, validateDetourPair(source, testRouterCarrier()), "supported source was rejected")
 		})
 	}
 }

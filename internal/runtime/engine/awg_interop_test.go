@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +28,7 @@ import (
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing-vmess/vless"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -42,9 +42,7 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 			// Close the echo sockets, then join their senders before device cleanup.
 			defer echo.Wait()
 			tcp, err := stack.ListenTCPAddrPort(netip.MustParseAddrPort("10.77.0.1:8080"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer tcp.Close()
 			echo.Go(func() {
 				c, err := tcp.Accept()
@@ -56,9 +54,7 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 				io.Copy(c, c)
 			})
 			udp, err := stack.ListenUDPAddrPort(netip.MustParseAddrPort("10.77.0.1:443"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer udp.Close()
 			echo.Go(func() {
 				var b [2048]byte
@@ -74,46 +70,33 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 			})
 			cfg := &model.Config{Connections: []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}}
 			cfg.Defaults()
-			if err := cfg.Validate(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, cfg.Validate())
 			raw, err := compile.ConnectionValidationConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var e engine.Engine
 			t.Cleanup(func() { e.Close() })
-			if _, err := e.Apply(raw); err != nil {
-				t.Fatal(err)
-			}
+			_, err = e.Apply(raw)
+			require.NoError(t, err)
 			out, ctx, ok := e.Outbound("awg")
-			if !ok {
-				t.Fatal("applied AWG endpoint is unavailable")
-			}
+			require.True(t, ok, "applied AWG endpoint is unavailable")
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			c, err := out.DialContext(ctx, "tcp", M.ParseSocksaddr("10.77.0.1:8080"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(10 * time.Second))
 			assertAWGEcho(t, c, bytes.Repeat([]byte("tcp-over-awg\x00"), 1024))
 			pc, err := out.ListenPacket(ctx, M.ParseSocksaddr("10.77.0.1:443"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer pc.Close()
 			pc.SetDeadline(time.Now().Add(10 * time.Second))
 			for _, payload := range [][]byte{[]byte("udp-over-awg"), bytes.Repeat([]byte{0x71}, 1100)} {
-				if _, err := pc.WriteTo(payload, &net.UDPAddr{IP: net.IPv4(10, 77, 0, 1), Port: 443}); err != nil {
-					t.Fatal(err)
-				}
+				_, err := pc.WriteTo(payload, &net.UDPAddr{IP: net.IPv4(10, 77, 0, 1), Port: 443})
+				require.NoError(t, err)
 				var b [2048]byte
 				n, _, err := pc.ReadFrom(b[:])
-				if err != nil || !bytes.Equal(b[:n], payload) {
-					t.Fatalf("AWG UDP reply mismatch: bytes=%d err=%v", n, err)
-				}
+				require.NoError(t, err, "AWG UDP reply")
+				require.Equal(t, payload, b[:n], "AWG UDP reply mismatch")
 			}
 		})
 	}
@@ -130,9 +113,7 @@ func TestVLESSDetourThroughAWG(t *testing.T) {
 
 	t.Run("live and lost carrier", func(t *testing.T) {
 		listener, err := stack.ListenTCPAddrPort(netip.MustParseAddrPort("10.77.0.1:0"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { _ = listener.Close() })
 		payload := []byte("VLESS stream over AWG")
 		served := make(chan error, 1)
@@ -141,73 +122,52 @@ func TestVLESSDetourThroughAWG(t *testing.T) {
 		e := startVLESSAWGDetour(t, carrier, listener.Addr().String())
 		// The carrier's own traffic may use direct, but the VLESS transport
 		// must continue to address the actual AWG endpoint.
-		if !e.Select(compile.FailoverTagPrefix+"awg", model.TargetDirect) {
-			t.Fatal("cannot select the carrier's direct fallback")
-		}
+		require.True(t, e.Select(compile.FailoverTagPrefix+"awg", model.TargetDirect), "cannot select the carrier's direct fallback")
 		out, base, ok := e.Outbound("vless")
-		if !ok {
-			t.Fatal("VLESS outbound is missing")
-		}
+		require.True(t, ok, "VLESS outbound is missing")
 		ctx, cancel := context.WithTimeout(base, 10*time.Second)
 		defer cancel()
 		c, err := out.DialContext(ctx, "tcp", destination)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { _ = c.Close() })
 		deadline, _ := ctx.Deadline()
-		if err := c.SetDeadline(deadline); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, c.SetDeadline(deadline))
 		assertAWGEcho(t, c, payload)
-		if err := <-served; err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, <-served)
 
-		if err := down(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, down())
 		lossCtx, cancelLoss := context.WithTimeout(base, time.Second)
 		defer cancelLoss()
-		if c, err := out.DialContext(lossCtx, "tcp", destination); err == nil {
-			_ = c.Close()
-			t.Fatal("VLESS connected after the AWG peer went down")
+		lossConn, err := out.DialContext(lossCtx, "tcp", destination)
+		if err == nil {
+			_ = lossConn.Close()
 		}
+		require.Error(t, err, "VLESS connected after the AWG peer went down")
 	})
 
 	t.Run("disabled carrier with direct fallback", func(t *testing.T) {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { _ = listener.Close() })
 		disabled := carrier
 		disabled.Disabled = true
 		e := startVLESSAWGDetour(t, disabled, listener.Addr().String())
 		fallback, base, ok := e.Outbound(compile.FailoverTagPrefix + "awg")
-		if !ok {
-			t.Fatal("carrier fallback selector is missing")
-		}
+		require.True(t, ok, "carrier fallback selector is missing")
 		ctx, cancel := context.WithTimeout(base, 5*time.Second)
 		defer cancel()
 		// A direct connection to the exact VLESS server address would succeed.
 		c, err := fallback.DialContext(ctx, "tcp", M.SocksaddrFromNet(listener.Addr()))
-		if err != nil {
-			t.Fatalf("carrier fallback could not connect directly: %v", err)
-		}
+		require.NoError(t, err, "carrier fallback could not connect directly")
 		_ = c.Close()
 
 		out, _, ok := e.Outbound("vless")
-		if !ok {
-			t.Fatal("VLESS outbound is missing")
-		}
+		require.True(t, ok, "VLESS outbound is missing")
 		c, err = out.DialContext(ctx, "tcp", destination)
 		if c != nil {
 			_ = c.Close()
 		}
-		if !errors.Is(err, syscall.EPERM) {
-			t.Fatalf("VLESS dial with disabled carrier: want block rejection, got %v", err)
-		}
+		require.ErrorIs(t, err, syscall.EPERM, "VLESS dial with disabled carrier: want block rejection")
 	})
 }
 
@@ -218,30 +178,21 @@ func startVLESSAWGDetour(t *testing.T, carrier model.Connection, server string) 
 		{ID: "vless", Type: model.ConnLink, Link: "vless://" + vlessAWGTestUUID + "@" + server, Detour: carrier.ID},
 	}}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	plan, err := compile.Compile(compile.Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Start the compiled connection graph without router interception.
 	var runtime map[string]json.RawMessage
-	if err := json.Unmarshal(plan.SingBox, &runtime); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(plan.SingBox, &runtime))
 	delete(runtime, "inbounds")
 	delete(runtime, "route")
 	runtime["log"] = json.RawMessage(`{"disabled":true}`)
 	raw, err := json.Marshal(runtime)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	e := new(engine.Engine)
 	t.Cleanup(func() { _ = e.Close() })
-	if _, err := e.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	_, err = e.Apply(raw)
+	require.NoError(t, err)
 	return e
 }
 
@@ -274,16 +225,12 @@ func serveVLESSAWGEcho(listener net.Listener, destination M.Socksaddr, payloadSi
 
 func assertAWGEcho(t *testing.T, c net.Conn, payload []byte) {
 	t.Helper()
-	if _, err := c.Write(payload); err != nil {
-		t.Fatal(err)
-	}
+	_, err := c.Write(payload)
+	require.NoError(t, err)
 	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(c, got); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatal("AWG TCP reply differs from the application payload")
-	}
+	_, err = io.ReadFull(c, got)
+	require.NoError(t, err)
+	require.Equal(t, payload, got, "AWG TCP reply differs from the application payload")
 }
 
 func awgClientProfile(version int, clientPrivate, serverPublic string, port int) string {
@@ -333,17 +280,11 @@ func officialTunnelServer(t *testing.T, version int, bind conn.Bind, serverIP, c
 	serverKey := bytes.Repeat([]byte{seed}, 32)
 	clientKey := bytes.Repeat([]byte{seed + 1}, 32)
 	serverPublic, err := curve25519.X25519(serverKey, curve25519.Basepoint)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	clientPublic, err := curve25519.X25519(clientKey, curve25519.Basepoint)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr(serverIP)}, nil, 1280)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "test-awg: "))
 	t.Cleanup(d.Close)
 	extra := ""
@@ -354,25 +295,18 @@ func officialTunnelServer(t *testing.T, version int, bind conn.Bind, serverIP, c
 		extra += "header_protection_key=" + hex.EncodeToString(bytes.Repeat([]byte{5}, 32)) + "\ncontent_padding_addition=0-16\nrandom_trailers=1\n"
 	}
 	ipc := fmt.Sprintf("private_key=%s\nlisten_port=0\n%spublic_key=%s\nallowed_ip=%s/32\n", hex.EncodeToString(serverKey), extra, hex.EncodeToString(clientPublic), clientIP)
-	if err := d.IpcSet(ipc); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Up(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.IpcSet(ipc))
+	require.NoError(t, d.Up())
 	state, err := d.IpcGet()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for line := range strings.SplitSeq(state, "\n") {
 		if value, ok := strings.CutPrefix(line, "listen_port="); ok {
 			port, err := strconv.Atoi(value)
-			if err != nil || port == 0 {
-				t.Fatalf("invalid AWG listen port: %q", value)
-			}
+			require.NoError(t, err, "invalid AWG listen port: %q", value)
+			require.NotZero(t, port, "invalid AWG listen port: %q", value)
 			return stack, port, base64.StdEncoding.EncodeToString(serverPublic), base64.StdEncoding.EncodeToString(clientKey), d.Down
 		}
 	}
-	t.Fatal("official AWG server did not expose its UDP port")
+	require.FailNow(t, "official AWG server did not expose its UDP port")
 	return nil, 0, "", "", nil
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPlanRenderRulePrecedence(t *testing.T) {
@@ -113,9 +114,7 @@ COMMIT
 -A KEENPROXY_QUIC -i lan-a -s 203.0.113.0/24 -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 COMMIT
 `
-	if got := p.Render(); got != want {
-		t.Fatalf("restore stream mismatch:\ngot:\n%swant:\n%s", got, want)
-	}
+	require.Equal(t, want, p.Render(), "restore stream mismatch")
 }
 
 func TestPlanRenderGuardOnlyWithoutParticipants(t *testing.T) {
@@ -152,9 +151,7 @@ COMMIT
 -A KEENPROXY_QUIC -i scoped -s 192.0.2.6/32 -j RETURN
 COMMIT
 `
-	if got := p.Render(); got != want {
-		t.Fatalf("restore stream mismatch:\ngot:\n%swant:\n%s", got, want)
-	}
+	require.Equal(t, want, p.Render(), "restore stream mismatch")
 }
 
 func TestPlanRenderIngressOnlyRedirect(t *testing.T) {
@@ -175,7 +172,5 @@ COMMIT
 -A KEENPROXY_QUIC -i lan-a -s 198.51.100.8/32 -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 COMMIT
 `
-	if got := p.Render(); got != want {
-		t.Fatalf("restore stream mismatch:\ngot:\n%swant:\n%s", got, want)
-	}
+	require.Equal(t, want, p.Render(), "restore stream mismatch")
 }

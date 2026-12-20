@@ -3,9 +3,10 @@ package topology
 import (
 	"errors"
 	"net"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -111,17 +112,18 @@ func TestTopologyLANDefaultRejectsIndirectRouteShape(t *testing.T) {
 func readLANVetoSnapshot(t *testing.T, links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error) Topology {
 	t.Helper()
 	got, err := FromSnapshot(links, routes, addrs, addrErr, wanroles.View{}, model.LAN{Interface: lanVetoHome}, nil, true, true, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return got
 }
 
 func checkLANVetoDecision(t *testing.T, got Topology, wantAllowed bool) {
 	t.Helper()
 	candidates := got.LANConfirmationCandidates
-	if wantAllowed && (len(candidates) != 1 || candidates[lanVetoHome] == "") || !wantAllowed && len(candidates) != 0 {
-		t.Errorf("expert candidate eligibility = %v, want %t for %s", candidates, wantAllowed, lanVetoHome)
+	if wantAllowed {
+		assert.Len(t, candidates, 1, "expert candidate eligibility for %s: %v", lanVetoHome, candidates)
+		assert.NotEmpty(t, candidates[lanVetoHome], "expert candidate eligibility for %s: %v", lanVetoHome, candidates)
+	} else {
+		assert.Empty(t, candidates, "expert candidate eligibility for %s: %v", lanVetoHome, candidates)
 	}
 	checkLANVetoLegacy(t, got, wantAllowed)
 }
@@ -129,13 +131,13 @@ func checkLANVetoDecision(t *testing.T, got Topology, wantAllowed bool) {
 func checkLANVetoLegacy(t *testing.T, got Topology, wantAllowed bool) {
 	t.Helper()
 	if wantAllowed {
-		if got.Ingress.LegacyInterface != lanVetoHome || got.PrimaryIfIndex != 2 || !slices.Equal(got.Ingress.Interfaces, []string{lanVetoHome}) {
-			t.Fatalf("expected legacy ingress on the bridge, got %+v", got)
-		}
+		assert.Equal(t, lanVetoHome, got.Ingress.LegacyInterface, "expected legacy ingress on the bridge, got %+v", got)
+		assert.Equal(t, 2, got.PrimaryIfIndex, "expected legacy ingress on the bridge, got %+v", got)
+		assert.Equal(t, []string{lanVetoHome}, got.Ingress.Interfaces, "expected legacy ingress on the bridge, got %+v", got)
 		return
 	}
-	if got.Ingress.LegacyInterface != "" || got.PrimaryIfIndex != 0 || len(got.Ingress.Interfaces) != 0 ||
-		got.Ingress.Reason(lanVetoHome) != "ambiguous default route in table 700" {
-		t.Fatalf("expected no legacy ingress and the bridge route veto, got %+v", got)
-	}
+	assert.Empty(t, got.Ingress.LegacyInterface, "expected no legacy ingress and the bridge route veto, got %+v", got)
+	assert.Equal(t, 0, got.PrimaryIfIndex, "expected no legacy ingress and the bridge route veto, got %+v", got)
+	assert.Empty(t, got.Ingress.Interfaces, "expected no legacy ingress and the bridge route veto, got %+v", got)
+	assert.Equal(t, "ambiguous default route in table 700", got.Ingress.Reason(lanVetoHome), "expected no legacy ingress and the bridge route veto, got %+v", got)
 }

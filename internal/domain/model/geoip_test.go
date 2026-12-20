@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -38,23 +40,18 @@ func TestGeoIPDefaultsAndMigration(t *testing.T) {
 	} {
 		g := tc.in
 		g.defaults()
-		if got := geoIDs(g); got != tc.want {
-			t.Errorf("%s: %s, want %s (built-ins %v)", name, got, tc.want, all)
-		}
-		if g.URL != "" || g.File != "" {
-			t.Errorf("%s: legacy fields not cleared", name)
-		}
+		assert.Equal(t, tc.want, geoIDs(g), "%s (built-ins %v)", name, all)
+		assert.Empty(t, g.URL, "%s: legacy URL not cleared", name)
+		assert.Empty(t, g.File, "%s: legacy file not cleared", name)
 		var errs []string
 		g.validate(func(f string, a ...any) { errs = append(errs, f) })
-		if len(errs) > 0 {
-			t.Errorf("%s: %v", name, errs)
-		}
+		assert.Empty(t, errs, "%s", name)
 	}
 	g := GeoIP{File: "/opt/geo.mmdb", URL: "https://x.example/db"}
 	g.defaults()
-	if d := g.Databases[0]; d.File != "/opt/geo.mmdb" || d.URL != "" {
-		t.Errorf("a local file used to disable downloads: %+v", d)
-	}
+	d := g.Databases[0]
+	assert.Equal(t, "/opt/geo.mmdb", d.File, "a local file used to disable downloads")
+	assert.Empty(t, d.URL, "a local file used to disable downloads")
 }
 
 func TestGeoIPValidation(t *testing.T) {
@@ -72,45 +69,32 @@ func TestGeoIPValidation(t *testing.T) {
 		g.defaults()
 		var errs []string
 		g.validate(func(f string, a ...any) { errs = append(errs, f) })
-		if len(errs) == 0 {
-			t.Errorf("%s: want error", name)
-		}
+		assert.NotEmpty(t, errs, "%s: want error", name)
 	}
 	// The limit counts characters: 64 Cyrillic letters occupy 128 bytes.
 	g := GeoIP{Databases: []GeoIPDatabase{{ID: "c1", Name: strings.Repeat("\u0436", 64), URL: "https://geo.example/db-{month}.mmdb.gz"}, {ID: "c1", File: "/opt/a.mmdb"}}}
 	var errs []string
 	g.validate(func(f string, a ...any) { errs = append(errs, f) })
-	if len(errs) != 1 || !strings.Contains(errs[0], "duplicate") {
-		t.Errorf("duplicate id: %v", errs)
+	if assert.Len(t, errs, 1, "duplicate id") {
+		assert.Contains(t, errs[0], "duplicate", "duplicate id")
 	}
 	g = GeoIP{URL: "https://x.example/db", Databases: []GeoIPDatabase{{ID: "dbip"}}}
 	errs = nil
 	g.validate(func(f string, a ...any) { errs = append(errs, f) })
-	if len(errs) != 1 {
-		t.Errorf("legacy fields next to the list: %v", errs)
-	}
+	assert.Len(t, errs, 1, "legacy fields next to the list")
 }
 
 func TestGeoIPRoundTripsThroughYAML(t *testing.T) {
 	c, err := Parse([]byte(validYAML + "geoip:\n  databases:\n    - {id: loyalsoldier, enabled: true}\n    - {id: own, name: Own, url: \"https://geo.example/c.mmdb\", enabled: true}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := geoIDs(c.GeoIP); got != "+loyalsoldier +own -dbip -ip-location-db -runetfreedom-ru -runetfreedom-services" {
-		t.Fatal(got)
-	}
-	if got := geoIDs(c.Clone().GeoIP); got != geoIDs(c.GeoIP) {
-		t.Fatal(got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "+loyalsoldier +own -dbip -ip-location-db -runetfreedom-ru -runetfreedom-services", geoIDs(c.GeoIP))
+	require.Equal(t, geoIDs(c.GeoIP), geoIDs(c.Clone().GeoIP))
 }
 
 func TestGeoIPKinds(t *testing.T) {
-	if !(GeoIPDatabase{ID: "runetfreedom-ru"}).IsCategory() || (GeoIPDatabase{ID: "dbip"}).IsCategory() {
-		t.Fatal("built-in kinds come from the catalog")
-	}
-	if !(GeoIPDatabase{ID: "c1", Kind: "category"}).IsCategory() {
-		t.Fatal("custom category database")
-	}
+	require.True(t, (GeoIPDatabase{ID: "runetfreedom-ru"}).IsCategory(), "built-in kinds come from the catalog")
+	require.False(t, (GeoIPDatabase{ID: "dbip"}).IsCategory(), "built-in kinds come from the catalog")
+	require.True(t, (GeoIPDatabase{ID: "c1", Kind: "category"}).IsCategory(), "custom category database")
 	for name, db := range map[string]GeoIPDatabase{
 		"builtin kind": {ID: "runetfreedom-ru", Kind: "category"},
 		"unknown kind": {ID: "c1", URL: "https://geo.example/c.mmdb", Kind: "asn"},
@@ -118,23 +102,16 @@ func TestGeoIPKinds(t *testing.T) {
 		g := GeoIP{Databases: []GeoIPDatabase{db}}
 		var errs []string
 		g.validate(func(f string, a ...any) { errs = append(errs, f) })
-		if len(errs) == 0 {
-			t.Errorf("%s: want error", name)
-		}
+		assert.NotEmpty(t, errs, "%s: want error", name)
 	}
 	c, err := Parse([]byte(validYAML + "geoip: {databases: [{id: runetfreedom-services, enabled: true}]}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	c.Groups = append(c.Groups, Group{Name: "Services", Target: "fi", Categories: []string{" telegram "}})
 	c.Defaults()
-	if err := c.Validate(); err != nil || c.Groups[len(c.Groups)-1].Categories[0] != "TELEGRAM" {
-		t.Fatalf("categories: %v %v", err, c.Groups[len(c.Groups)-1].Categories)
-	}
+	require.NoError(t, c.Validate())
+	require.Equal(t, "TELEGRAM", c.Groups[len(c.Groups)-1].Categories[0])
 	c.Groups[len(c.Groups)-1].Categories = []string{"RU BLOCKED"}
-	if err := c.Validate(); err == nil {
-		t.Fatal("want label error")
-	}
+	require.Error(t, c.Validate(), "want label error")
 }
 
 func TestGeoIPDownloadRouteRoundTrip(t *testing.T) {
@@ -145,21 +122,17 @@ func TestGeoIPDownloadRouteRoundTrip(t *testing.T) {
 				raw += "geoip: {download_via: " + route + "}\n"
 			}
 			cfg, err := Parse([]byte(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			for _, encode := range []func(any) ([]byte, error){json.Marshal, yaml.Marshal} {
 				b, err := encode(cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if strings.Contains(string(b), "download_via") != (route != "") {
-					t.Fatalf("unexpected serialized geoip.download_via for %q", route)
+				require.NoError(t, err)
+				if route == "" {
+					require.NotContains(t, string(b), "download_via", "unexpected serialized geoip.download_via for %q", route)
+				} else {
+					require.Contains(t, string(b), "download_via", "unexpected serialized geoip.download_via for %q", route)
 				}
 			}
-			if got := cfg.Clone().GeoIP.DownloadVia; got != route {
-				t.Fatalf("route = %q, want %q", got, route)
-			}
+			require.Equal(t, route, cfg.Clone().GeoIP.DownloadVia)
 		})
 	}
 }
@@ -229,19 +202,16 @@ func TestGeoIPDownloadRouteValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse([]byte(validYAML))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			cfg.DNS.Upstreams = nil // missing pinned DNS is diagnosed at update time
 			cfg.GeoIP.DownloadVia = "fi"
 			tc.edit(cfg)
 			err = cfg.Validate()
 			if tc.err == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), "geoip.download_via:") || !strings.Contains(err.Error(), tc.err) {
-				t.Fatalf("want GeoIP route error %q, got %v", tc.err, err)
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "geoip.download_via:")
+				require.ErrorContains(t, err, tc.err)
 			}
 		})
 	}

@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -33,12 +35,14 @@ func TestLocalDefaultReportsSlotState(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			view := routeInspection{ops: &tt.fixture}
 			found, occupied, err := view.localDefault(&want)
-			if found != tt.found || occupied != tt.occupied || !errors.Is(err, tt.err) {
-				t.Fatalf("local default = (%t, %t, %v), want (%t, %t, %v)", found, occupied, err, tt.found, tt.occupied, tt.err)
+			require.Equal(t, tt.found, found)
+			require.Equal(t, tt.occupied, occupied)
+			if tt.err == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.err)
 			}
-			if len(tt.fixture.calls) != 0 {
-				t.Errorf("inspection changed objects: %v", tt.fixture.calls)
-			}
+			assert.Empty(t, tt.fixture.calls, "inspection changed objects")
 		})
 	}
 }

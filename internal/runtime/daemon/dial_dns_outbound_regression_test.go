@@ -13,6 +13,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // DNS dial fixtures implement only the boundary methods a stream dial can use.
@@ -103,31 +105,26 @@ func TestDialDNSOutboundAdmission(t *testing.T) {
 			var direct dnsDirectDial
 			if tt.safeDial {
 				direct = func(context.Context, string, string, string) (net.Conn, error) {
-					t.Error("named direct dial ran before admission")
+					assert.Fail(t, "named direct dial ran before admission")
 					return nil, errors.New("unexpected named direct dial")
 				}
 			}
 			conn, err := dialDNSOutbound(t.Context(), "tcp", tt.address, "route", tt.out, context.Background(), tt.running, direct)
-			if conn != nil || err == nil {
-				if conn != nil {
-					defer conn.Close()
-				}
-				t.Fatalf("admission returned (%v, %v), want no connection and an error", conn, err)
+			if conn != nil {
+				defer conn.Close()
 			}
+			require.True(t, conn == nil, "admission returned a connection: %T", conn)
+			require.Error(t, err, "admission returned no error")
 			switch tt.wantErr.(type) {
 			case nil:
-				if err.Error() != tt.reason {
-					t.Errorf("error = %q, want %q", err, tt.reason)
-				}
+				assert.EqualError(t, err, tt.reason)
 			case *net.AddrError:
 				var addrErr *net.AddrError
-				if !errors.As(err, &addrErr) || addrErr.Addr != "malformed" {
-					t.Errorf("error = %v, want malformed host:port error", err)
+				if assert.ErrorAs(t, err, &addrErr, "error = %v, want malformed host:port error", err) {
+					assert.Equal(t, "malformed", addrErr.Addr, "error = %v, want malformed host:port error", err)
 				}
 			default:
-				if !errors.Is(err, tt.wantErr) {
-					t.Errorf("error = %v, want %v", err, tt.wantErr)
-				}
+				assert.ErrorIs(t, err, tt.wantErr)
 			}
 		})
 	}
@@ -160,9 +157,8 @@ func TestDialDNSOutboundRouting(t *testing.T) {
 			var dials []string
 			record := func(kind, network, address string) (net.Conn, error) {
 				dials = append(dials, kind)
-				if network != "udp" || address != dnsDialFixtureAddress {
-					t.Errorf("%s dial used %s %s, want udp %s", kind, network, address, dnsDialFixtureAddress)
-				}
+				assert.Equal(t, "udp", network, "%s dial network", kind)
+				assert.Equal(t, dnsDialFixtureAddress, address, "%s dial address", kind)
 				return raw, nil
 			}
 			outbound := func(tag, dial string) *dnsDialFixtureOutbound {
@@ -177,9 +173,7 @@ func TestDialDNSOutboundRouting(t *testing.T) {
 			var direct dnsDirectDial
 			if tt.direct {
 				direct = func(_ context.Context, network, address, tag string) (net.Conn, error) {
-					if tag != "tunnel" {
-						t.Errorf("named direct tag = %q, want tunnel", tag)
-					}
+					assert.Equal(t, "tunnel", tag, "named direct tag")
 					return record("named", network, address)
 				}
 			}
@@ -195,14 +189,11 @@ func TestDialDNSOutboundRouting(t *testing.T) {
 				}
 				group.attach = func(c io.Closer) func() {
 					attached++
-					if c != raw || raw.closes.Load() != 0 {
-						t.Error("group must attach the open dial result")
-					}
+					assert.Same(t, raw, c, "group must attach the open dial result")
+					assert.Equal(t, int32(0), raw.closes.Load(), "group must attach the open dial result")
 					return func() {
 						detached++
-						if raw.closes.Load() != 1 {
-							t.Error("group must detach after the socket is closed")
-						}
+						assert.Equal(t, int32(1), raw.closes.Load(), "group must detach after the socket is closed")
 					}
 				}
 				out = group
@@ -223,29 +214,23 @@ func TestDialDNSOutboundRouting(t *testing.T) {
 				}
 			}
 			conn, err := dialDNSOutbound(t.Context(), "udp", dnsDialFixtureAddress, "route", out, eng, true, direct)
-			if err != nil || conn == nil {
-				if conn != nil {
-					defer conn.Close()
-				}
-				t.Fatalf("dial returned (%v, %v), want an open connection", conn, err)
+			if err != nil && conn != nil {
+				defer conn.Close()
 			}
-			if len(dials) != 1 || dials[0] != tt.wantDial {
-				t.Errorf("dialed %v, want only %s", dials, tt.wantDial)
-			}
+			require.NoError(t, err, "dial returned error")
+			require.NotNil(t, conn, "dial returned nil connection")
+			assert.Equal(t, []string{tt.wantDial}, dials, "dialed targets")
 			wantAttach := 0
 			if tt.wantAttach {
 				wantAttach = 1
 			}
-			if attached != wantAttach || detached != 0 || raw.closes.Load() != 0 {
-				t.Errorf("before close: attached=%d detached=%d closed=%d, want %d/0/0", attached, detached, raw.closes.Load(), wantAttach)
-			}
-			if err := conn.Close(); !errors.Is(err, closeErr) {
-				t.Errorf("close error = %v, want %v", err, closeErr)
-			}
+			assert.Equal(t, wantAttach, attached, "before close attached")
+			assert.Equal(t, 0, detached, "before close detached")
+			assert.Equal(t, int32(0), raw.closes.Load(), "before close closes")
+			assert.ErrorIs(t, conn.Close(), closeErr, "close error")
 			_ = conn.Close()
-			if detached != wantAttach || raw.closes.Load() != 2 {
-				t.Errorf("after two closes: detached=%d closed=%d, want %d/2", detached, raw.closes.Load(), wantAttach)
-			}
+			assert.Equal(t, wantAttach, detached, "after two closes detached")
+			assert.Equal(t, int32(2), raw.closes.Load(), "after two closes closes")
 		})
 	}
 }
@@ -289,17 +274,14 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 			group.attach = func(c io.Closer) func() {
 				attached++
 				group.selected = replacement
-				if c != raw || raw.closes.Load() != 0 {
-					t.Error("attached result was not the open dial result")
-				}
+				assert.Same(t, raw, c, "attached result was not the open dial result")
+				assert.Equal(t, int32(0), raw.closes.Load(), "attached result was not the open dial result")
 				if !tt.detach {
 					return nil
 				}
 				return func() {
 					detached++
-					if raw.closes.Load() != 1 {
-						t.Error("rejected connection detached before close")
-					}
+					assert.Equal(t, int32(1), raw.closes.Load(), "rejected connection detached before close")
 				}
 			}
 			eng := context.Background()
@@ -320,15 +302,17 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 			}()
 			switch {
 			case tt.legacy:
-				if err != nil || conn == nil || attached != 0 || raw.closes.Load() != 0 {
-					t.Fatalf("original group dial: conn=%v err=%v attaches=%d closes=%d", conn, err, attached, raw.closes.Load())
-				}
+				require.NoError(t, err, "original group dial")
+				require.NotNil(t, conn, "original group dial")
+				require.Equal(t, 0, attached, "original group dial attaches")
+				require.Equal(t, int32(0), raw.closes.Load(), "original group dial closes")
 				_ = conn.Close()
 				conn = nil
 			case tt.fail:
-				if conn != nil || !errors.Is(err, dialErr) || raw.closes.Load() != 0 || attached != 0 {
-					t.Errorf("failed dial: conn=%v err=%v attaches=%d closes=%d", conn, err, attached, raw.closes.Load())
-				}
+				assert.True(t, conn == nil, "failed dial conn: %T", conn)
+				assert.ErrorIs(t, err, dialErr, "failed dial err")
+				assert.Equal(t, int32(0), raw.closes.Load(), "failed dial closes")
+				assert.Equal(t, 0, attached, "failed dial attaches")
 			default:
 				wantAttach, wantDetach := 0, 0
 				if !tt.native {
@@ -337,17 +321,17 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 				if tt.detach {
 					wantDetach = 1
 				}
-				if conn != nil || err == nil || err.Error() != "DNS connection route changed during dial" ||
-					attached != wantAttach || detached != wantDetach || raw.closes.Load() != 1 {
-					t.Errorf("reselection: conn=%v err=%v attaches=%d detaches=%d closes=%d", conn, err, attached, detached, raw.closes.Load())
-				}
+				assert.True(t, conn == nil, "reselection conn: %T", conn)
+				assert.EqualError(t, err, "DNS connection route changed during dial", "reselection err")
+				assert.Equal(t, wantAttach, attached, "reselection attaches")
+				assert.Equal(t, wantDetach, detached, "reselection detaches")
+				assert.Equal(t, int32(1), raw.closes.Load(), "reselection closes")
 			}
-			if captured == nil || captured.Err() != context.Canceled {
-				t.Error("completion did not cancel the dial context")
+			if assert.NotNil(t, captured, "completion did not cancel the dial context") {
+				assert.Same(t, context.Canceled, captured.Err(), "completion did not cancel the dial context")
 			}
-			if eng.Err() != nil || t.Context().Err() != nil {
-				t.Error("completion canceled the caller or engine")
-			}
+			assert.NoError(t, eng.Err(), "completion canceled the engine")
+			assert.NoError(t, t.Context().Err(), "completion canceled the caller")
 		})
 	}
 }
@@ -384,18 +368,16 @@ func TestDialDNSOutboundCancellation(t *testing.T) {
 				return raw, nil
 			}}
 			conn, err := dialDNSOutbound(query, "tcp", "resolver.test:443", "route", out, eng, true, nil)
-			if conn == nil || err != nil || captured == nil {
-				if conn != nil {
-					defer conn.Close()
-				}
-				t.Fatalf("dial returned (%v, %v), want a connection", conn, err)
+			if (conn == nil || err != nil || captured == nil) && conn != nil {
+				defer conn.Close()
 			}
-			if got := captured.Value(key{}); got != "engine" {
-				t.Errorf("dial context value = %v, want engine", got)
-			}
-			if got, ok := captured.Deadline(); ok != !wantDeadline.IsZero() || !got.Equal(wantDeadline) {
-				t.Errorf("dial deadline = (%v, %v), want %v", got, ok, wantDeadline)
-			}
+			require.NoError(t, err, "dial returned error")
+			require.NotNil(t, conn, "dial returned nil connection")
+			require.NotNil(t, captured, "dial did not capture context")
+			assert.Equal(t, "engine", captured.Value(key{}), "dial context value")
+			got, ok := captured.Deadline()
+			assert.Equal(t, !wantDeadline.IsZero(), ok, "dial deadline ok")
+			assert.True(t, got.Equal(wantDeadline), "dial deadline = %v, want %v", got, wantDeadline)
 			switch name {
 			case "query cancellation":
 				cancelQuery()
@@ -406,32 +388,33 @@ func TestDialDNSOutboundCancellation(t *testing.T) {
 			}
 			select {
 			case <-captured.Done():
-				if captured.Err() != context.Canceled {
-					t.Errorf("dial context error = %v, want canceled", captured.Err())
-				}
+				assert.Same(t, context.Canceled, captured.Err(), "dial context error")
 			case <-time.After(time.Second):
-				t.Error("dial context stayed active")
+				assert.Fail(t, "dial context stayed active")
 			}
 			switch name {
 			case "query cancellation":
-				if n, err := conn.Write([]byte("query")); n != 5 || err != nil || raw.writes != 1 || raw.closes.Load() != 0 {
-					t.Errorf("query cancellation retired pooled connection: write=%d/%v writes=%d closes=%d", n, err, raw.writes, raw.closes.Load())
-				}
+				n, err := conn.Write([]byte("query"))
+				assert.Equal(t, 5, n, "query cancellation write bytes")
+				assert.NoError(t, err, "query cancellation write error")
+				assert.Equal(t, 1, raw.writes, "query cancellation writes")
+				assert.Equal(t, int32(0), raw.closes.Load(), "query cancellation closes")
 				_ = conn.Close()
 			case "engine cancellation":
 				select {
 				case <-raw.closed:
 				case <-time.After(time.Second):
-					t.Error("retiring the generation did not close the socket")
+					assert.Fail(t, "retiring the generation did not close the socket")
 				}
-				if n, err := conn.Write([]byte("query")); n != 0 || !errors.Is(err, context.Canceled) || raw.writes != 0 {
-					t.Errorf("retired generation allowed a write: %d/%v writes=%d", n, err, raw.writes)
-				}
+				n, err := conn.Write([]byte("query"))
+				assert.Equal(t, 0, n, "retired generation allowed a write")
+				assert.ErrorIs(t, err, context.Canceled, "retired generation write error")
+				assert.Equal(t, 0, raw.writes, "retired generation writes")
 				_ = conn.Close()
 			default:
-				if query.Err() != nil || eng.Err() != nil || raw.closes.Load() != 1 {
-					t.Errorf("close: query=%v engine=%v socket closes=%d", query.Err(), eng.Err(), raw.closes.Load())
-				}
+				assert.NoError(t, query.Err(), "close query error")
+				assert.NoError(t, eng.Err(), "close engine error")
+				assert.Equal(t, int32(1), raw.closes.Load(), "close socket closes")
 			}
 		})
 	}

@@ -13,6 +13,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -51,12 +53,10 @@ func (c *logCapture) reason(t *testing.T, message string) string {
 			continue
 		}
 		reason, ok := rec.attrs["reason"]
-		if !ok {
-			t.Fatalf("log %q has no reason attribute: %+v", message, rec.attrs)
-		}
+		require.True(t, ok, "log %q has no reason attribute: %+v", message, rec.attrs)
 		return reason
 	}
-	t.Fatalf("missing log %q in %+v", message, c.records)
+	require.FailNowf(t, "missing log", "missing log %q in %+v", message, c.records)
 	return ""
 }
 
@@ -78,13 +78,11 @@ func TestRecoverProtectedApplyFailureLogsSanitizedReasons(t *testing.T) {
 		d.cfg = cfg
 		d.live.Store(cfg)
 		_, entry := d.recoverProtectedApplyFailureLocked(jump(), applyRollbackCheckpoint{previous: cfg}, true)
-		if entry == nil || entry.Action != "Configuration apply failed" {
-			t.Fatalf("activation failure audit = %+v", entry)
-		}
+		require.NotNil(t, entry)
+		require.Equal(t, "Configuration apply failed", entry.Action)
 		got := capture.reason(t, "configuration failed to activate, interception remains inactive")
-		if got != wantJump || strings.ContainsAny(got, "\r\n\u2028\u2029") {
-			t.Fatalf("activation log reason = %q, want one line %q", got, wantJump)
-		}
+		require.Equal(t, wantJump, got)
+		require.False(t, strings.ContainsAny(got, "\r\n\u2028\u2029"), "activation log reason must be one line: %q", got)
 	})
 
 	t.Run("rollback failure", func(t *testing.T) {
@@ -97,27 +95,23 @@ func TestRecoverProtectedApplyFailureLogsSanitizedReasons(t *testing.T) {
 			Problems:   []string{rawLogLineBreaks},
 		}
 		d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
-			if cfg != previous {
-				t.Errorf("rollback read configuration = %p, want previous %p", cfg, previous)
-			}
+			assert.Same(t, previous, cfg, "rollback read configuration")
 			return topology.Topology{}, rollbackProblem
 		}
 		failure := jump()
 		err, entry := d.recoverProtectedApplyFailureLocked(failure, applyRollbackCheckpoint{
 			previous: previous, ingress: []string{"old-lan"},
 		}, false)
-		if err == nil || !errors.Is(err, failure) || entry == nil || entry.Action != "Configuration apply failed" {
-			t.Fatalf("rollback failure = %v, entry = %+v", err, entry)
-		}
+		require.ErrorIs(t, err, failure)
+		require.NotNil(t, entry)
+		require.Equal(t, "Configuration apply failed", entry.Action)
 		gotDraft := capture.reason(t, "new configuration failed to apply, restoring previous configuration")
-		if gotDraft != wantJump || strings.ContainsAny(gotDraft, "\r\n\u2028\u2029") {
-			t.Fatalf("draft failure log reason = %q, want one line %q", gotDraft, wantJump)
-		}
+		require.Equal(t, wantJump, gotDraft)
+		require.False(t, strings.ContainsAny(gotDraft, "\r\n\u2028\u2029"), "draft failure log reason must be one line: %q", gotDraft)
 		wantRollback := `connection "fixture-peer": wireguard ` + flatLogLineBreaks + "; correct the connection and apply"
 		gotRollback := capture.reason(t, "rollback also failed")
-		if gotRollback != wantRollback || strings.ContainsAny(gotRollback, "\r\n\u2028\u2029") {
-			t.Fatalf("rollback failure log reason = %q, want one line %q", gotRollback, wantRollback)
-		}
+		require.Equal(t, wantRollback, gotRollback)
+		require.False(t, strings.ContainsAny(gotRollback, "\r\n\u2028\u2029"), "rollback failure log reason must be one line: %q", gotRollback)
 	})
 }
 
@@ -145,14 +139,11 @@ func TestRunLogsSanitizedStartupFailureReason(t *testing.T) {
 	capture := &logCapture{}
 	d.log = slog.New(capture)
 
-	if err := d.Run(t.Context()); err == nil || !errors.Is(err, failure) {
-		t.Fatalf("Run = %v, want startup failure %v", err, failure)
-	}
+	require.ErrorIs(t, d.Run(t.Context()), failure)
 	want := `connection "fixture-peer": wireguard ` + flatLogLineBreaks + "; correct the connection and apply"
 	got := capture.reason(t, "keenProxy stopped with an error")
-	if got != want || strings.ContainsAny(got, "\r\n\u2028\u2029") {
-		t.Fatalf("startup failure log reason = %q, want one line %q", got, want)
-	}
+	require.Equal(t, want, got)
+	require.False(t, strings.ContainsAny(got, "\r\n\u2028\u2029"), "startup failure log reason must be one line: %q", got)
 }
 
 func TestStageRouteMetadataPreservesSelectorHeads(t *testing.T) {
@@ -208,13 +199,10 @@ func TestStageRouteMetadataPreservesSelectorHeads(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &Daemon{cfg: cfg}
 			d.stageRouteMetadataLocked(tt.out)
-			if d.apply.stagedRouteMetadata == nil {
-				t.Fatal("route metadata was not staged")
-			}
+			require.NotNil(t, d.apply.stagedRouteMetadata, "route metadata was not staged")
 			exit, note := d.apply.stagedRouteMetadata.describeExit(cfg, tt.selection)
-			if exit != tt.wantExit || note != tt.wantNote {
-				t.Fatalf("describeExit = (%q, %q), want (%q, %q)", exit, note, tt.wantExit, tt.wantNote)
-			}
+			require.Equal(t, tt.wantExit, exit)
+			require.Equal(t, tt.wantNote, note)
 		})
 	}
 }

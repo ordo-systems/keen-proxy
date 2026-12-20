@@ -2,11 +2,10 @@ package netfilter
 
 import (
 	"errors"
-	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPreflightIPTables(t *testing.T) {
@@ -43,8 +42,11 @@ func TestPreflightIPTables(t *testing.T) {
 			f := &Firewall{Run: r, IPTables: iptables, Restore: restore}
 			p := testPlan(tc.mode)
 			p.DNSPort = tc.dnsPort
-			if err := f.PreflightIPTables(t.Context(), p); !errors.Is(err, tc.wantErr) {
-				t.Fatalf("preflight = %v; want %v", err, tc.wantErr)
+			err := f.PreflightIPTables(t.Context(), p)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
 			}
 			var want []string
 			for _, probe := range tc.wantProbe {
@@ -57,18 +59,15 @@ func TestPreflightIPTables(t *testing.T) {
 			for _, call := range r.calls {
 				got = append(got, call.args)
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("commands = %v; want read-only %v", got, want)
-			}
+			require.Equal(t, want, got, "commands")
 			if tc.wantRestore {
 				input := r.calls[len(r.calls)-1].input
 				wantPort := "--to-ports 1\n"
 				if tc.dnsPort != 0 {
 					wantPort = "--to-ports 1053\n"
 				}
-				if !strings.Contains(input, " -j REDIRECT "+wantPort) || strings.Contains(input, " -j REDIRECT --to-ports 0\n") {
-					t.Fatalf("restore probe must validate the candidate DNS redirect: %s", input)
-				}
+				require.Contains(t, input, " -j REDIRECT "+wantPort, "restore probe must validate the candidate DNS redirect")
+				require.NotContains(t, input, " -j REDIRECT --to-ports 0\n", "restore probe must validate the candidate DNS redirect")
 			}
 		})
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -18,6 +17,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFindPagesAndFilters(t *testing.T) {
@@ -30,27 +31,19 @@ func TestFindPagesAndFilters(t *testing.T) {
 		j.Add(Entry{Host: "h" + string(rune('a'+i%26)) + ".example", Outbound: out, Client: "192.168.7.10:5000" + string(rune('0'+i%10))})
 	}
 	p := j.Find(Query{Limit: 10}, Fields[Routes])
-	if len(p.Entries) != 10 || !p.HasMore || p.Entries[0].ID != 30 {
-		t.Fatalf("first page: %d entries, more=%v, first ID %d", len(p.Entries), p.HasMore, p.Entries[0].ID)
-	}
+	require.Len(t, p.Entries, 10)
+	require.True(t, p.HasMore)
+	require.Equal(t, uint64(30), p.Entries[0].ID)
+
 	next := j.Find(Query{Limit: 10, Before: p.Entries[9].ID}, nil)
-	if next.Entries[0].ID != 20 {
-		t.Errorf("second page starts at %d", next.Entries[0].ID)
-	}
+	assert.Equal(t, uint64(20), next.Entries[0].ID)
 	direct := j.Find(Query{Limit: 100, Filters: map[string]string{"outbound": "direct"}}, nil)
-	if len(direct.Entries) != 10 {
-		t.Errorf("direct: %d", len(direct.Entries))
-	}
+	assert.Len(t, direct.Entries, 10)
 	// Device filters ignore the source port.
-	if n := len(j.Find(Query{Limit: 100, Filters: map[string]string{"client": "192.168.7.10"}}, nil).Entries); n != 30 {
-		t.Errorf("by device: %d", n)
-	}
-	if n := len(j.Find(Query{Limit: 100, Text: "HB.EXAMPLE"}, nil).Entries); n != 2 {
-		t.Errorf("search: %d", n)
-	}
-	if strings.Join(p.Facets["outbound"], ",") != "direct,fi" || strings.Join(p.Facets["client"], ",") != "192.168.7.10" {
-		t.Errorf("filter values: %v", p.Facets)
-	}
+	assert.Len(t, j.Find(Query{Limit: 100, Filters: map[string]string{"client": "192.168.7.10"}}, nil).Entries, 30)
+	assert.Len(t, j.Find(Query{Limit: 100, Text: "HB.EXAMPLE"}, nil).Entries, 2)
+	assert.Equal(t, []string{"direct", "fi"}, p.Facets["outbound"])
+	assert.Equal(t, []string{"192.168.7.10"}, p.Facets["client"])
 }
 
 func TestMemoryLimit(t *testing.T) {
@@ -59,8 +52,9 @@ func TestMemoryLimit(t *testing.T) {
 		j.Add(Entry{Message: "x"})
 	}
 	p := j.Find(Query{Limit: 100}, nil)
-	if len(p.Entries) > 8 || p.Entries[0].ID != 50 {
-		t.Errorf("in memory %d entries, latest %d", len(p.Entries), p.Entries[0].ID)
+	assert.LessOrEqual(t, len(p.Entries), 8)
+	if assert.NotEmpty(t, p.Entries) {
+		assert.Equal(t, uint64(50), p.Entries[0].ID)
 	}
 }
 
@@ -71,8 +65,8 @@ func TestDedup(t *testing.T) {
 	}
 	j.Add(Entry{Level: "INFO", Message: "other"})
 	p := j.Find(Query{}, nil)
-	if len(p.Entries) != 2 || p.Entries[1].Count != 5 {
-		t.Errorf("duplicates were not collapsed: %+v", p.Entries)
+	if assert.Len(t, p.Entries, 2, "duplicates were not collapsed") {
+		assert.Equal(t, 5, p.Entries[1].Count, "duplicates were not collapsed")
 	}
 }
 
@@ -86,47 +80,35 @@ func TestFileRotationAndReload(t *testing.T) {
 	// Restart preserves numbering and restores entries from disk.
 	j2 := New(Options{File: path, MaxBytes: 2000})
 	e := j2.Add(Entry{Host: "after.restart"})
-	if e.ID != 61 {
-		t.Errorf("ID after restart %d", e.ID)
-	}
-	if got := j2.Find(Query{Limit: 1000}, nil); len(got.Entries) < 10 {
-		t.Errorf("read from disk %d entries", len(got.Entries))
-	}
+	assert.Equal(t, uint64(61), e.ID)
+	assert.GreaterOrEqual(t, len(j2.Find(Query{Limit: 1000}, nil).Entries), 10)
 	var buf bytes.Buffer
-	if err := j2.Export(&buf, Routes, time.Now().Add(-time.Hour), nil); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(buf.String(), "after.restart") || !strings.Contains(buf.String(), "group «Video»") {
-		t.Errorf("export:\n%s", buf.String())
-	}
+	require.NoError(t, j2.Export(&buf, Routes, time.Now().Add(-time.Hour), nil))
+	assert.Contains(t, buf.String(), "after.restart")
+	assert.Contains(t, buf.String(), "group «Video»")
 }
 
 func TestPersistenceRetriesAfterStorageRecovers(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(dir, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(dir, nil, 0o600))
 	path := filepath.Join(dir, "audit.jsonl")
 	synctest.Test(t, func(t *testing.T) {
 		j := New(Options{File: path})
 		defer j.Close()
 		j.Add(Entry{Message: "storage unavailable"})
-		if err := os.Remove(dir); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(dir))
 		time.Sleep(time.Minute - time.Nanosecond)
 		skipped := j.Add(Entry{Message: "still in backoff"})
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("journal wrote before retry deadline: %v", err)
-		}
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, "journal wrote before retry deadline")
 		time.Sleep(time.Nanosecond)
 		saved := j.Add(Entry{Message: "storage recovered"})
-		if entries := j.Find(Query{}, nil).Entries; len(entries) != 3 || entries[1].ID != skipped.ID {
-			t.Fatalf("memory lost entries during backoff: %+v", entries)
-		}
-		if entries := New(Options{File: path}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
-			t.Fatalf("persisted entries after recovery: %+v", entries)
-		}
+		entries := j.Find(Query{}, nil).Entries
+		require.Len(t, entries, 3, "memory lost entries during backoff")
+		require.Equal(t, skipped.ID, entries[1].ID, "memory lost entries during backoff")
+		entries = New(Options{File: path}).Find(Query{}, nil).Entries
+		require.Len(t, entries, 1, "persisted entries after recovery")
+		require.Equal(t, saved.ID, entries[0].ID, "persisted entries after recovery")
 	})
 }
 
@@ -144,47 +126,36 @@ func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
 			backup := opt.File + ".1"
 			const backupData = `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
 			held := backup + ".held"
-			if err := os.WriteFile(held, []byte(backupData), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(held, []byte(backupData), 0o600))
 			if tc.active != "" {
-				if err := os.WriteFile(opt.File, []byte(tc.active), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(opt.File, []byte(tc.active), 0o600))
 			}
-			if err := os.Symlink(backup, backup); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Symlink(backup, backup))
 			j := New(opt)
 			defer j.Close()
 			first := j.Add(Entry{Message: "first new entry"})
 			second := j.Add(Entry{Message: "second new entry"})
-			if err := j.Visit(func(Entry) error { return nil }); !errors.Is(err, syscall.ELOOP) {
-				t.Fatalf("export did not report the unreadable backup: %v", err)
-			}
-			if first.ID != tc.next || second.ID != first.ID+1 {
-				t.Fatalf("new IDs = %d, %d; want %d, %d", first.ID, second.ID, tc.next, tc.next+1)
-			}
+			require.ErrorIs(t, j.Visit(func(Entry) error { return nil }), syscall.ELOOP, "export did not report the unreadable backup")
+			require.Equal(t, tc.next, first.ID)
+			require.Equal(t, first.ID+1, second.ID)
 			j.Close()
-			if target, err := os.Readlink(backup); err != nil || target != backup {
-				t.Fatalf("unreadable backup changed without rotation: %q, %v", target, err)
-			}
-			if err := os.Rename(held, backup); err != nil {
-				t.Fatal(err)
-			}
-			if raw, err := os.ReadFile(backup); err != nil || string(raw) != backupData {
-				t.Fatalf("backup changed without rotation: %q, %v", raw, err)
-			}
+			target, err := os.Readlink(backup)
+			require.NoError(t, err, "unreadable backup changed without rotation")
+			require.Equal(t, backup, target, "unreadable backup changed without rotation")
+			require.NoError(t, os.Rename(held, backup))
+			raw, err := os.ReadFile(backup)
+			require.NoError(t, err, "backup changed without rotation")
+			require.Equal(t, backupData, string(raw), "backup changed without rotation")
 			restored := New(opt)
 			defer restored.Close()
 			page := restored.Find(Query{Limit: 1}, nil).Entries
-			if len(page) != 1 || page[0].ID != second.ID || page[0].Message != second.Message {
-				t.Fatalf("last append was not restored: %+v", page)
-			}
+			require.Len(t, page, 1, "last append was not restored")
+			require.Equal(t, second.ID, page[0].ID)
+			require.Equal(t, second.Message, page[0].Message)
 			page = restored.Find(Query{Before: second.ID, Limit: 1}, nil).Entries
-			if len(page) != 1 || page[0].ID != first.ID || page[0].Message != first.Message {
-				t.Fatalf("previous append was not paged in order: %+v", page)
-			}
+			require.Len(t, page, 1, "previous append was not paged in order")
+			require.Equal(t, first.ID, page[0].ID)
+			require.Equal(t, first.Message, page[0].Message)
 			want := []string{"old entry", "last backup"}
 			if tc.active != "" {
 				want = append(want, "last active")
@@ -192,19 +163,14 @@ func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
 			want = append(want, first.Message, second.Message)
 			for _, instance := range []*Journal{j, restored} {
 				var history []string
-				if err := instance.Visit(func(e Entry) error {
+				require.NoError(t, instance.Visit(func(e Entry) error {
 					history = append(history, e.Message)
 					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				if strings.Join(history, "|") != strings.Join(want, "|") {
-					t.Fatalf("merged history = %q, want %q", history, want)
-				}
+				}))
+				require.Equal(t, want, history, "merged history")
 			}
-			if fresh := restored.Add(Entry{Message: "after backup access returns"}); fresh.ID != max(20, second.ID)+1 {
-				t.Fatalf("ID after restoring backup = %d, want %d", fresh.ID, max(20, second.ID)+1)
-			}
+			fresh := restored.Add(Entry{Message: "after backup access returns"})
+			require.Equal(t, max(uint64(20), second.ID)+1, fresh.ID, "ID after restoring backup")
 		})
 	}
 }
@@ -213,34 +179,27 @@ func TestPersistenceWaitsForUnreadableActiveFile(t *testing.T) {
 	opt := Options{File: filepath.Join(t.TempDir(), "routes.jsonl")}
 	const old = `{"id":25,"message":"last active"}` + "\n"
 	held := opt.File + ".held"
-	if err := os.WriteFile(held, []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(opt.File, opt.File); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(held, []byte(old), 0o600))
+	require.NoError(t, os.Symlink(opt.File, opt.File))
 	synctest.Test(t, func(t *testing.T) {
 		j := New(opt)
 		defer j.Close()
 		live := j.Add(Entry{Message: "in memory during outage"})
-		if target, err := os.Readlink(opt.File); err != nil || target != opt.File {
-			t.Fatalf("unreadable active file changed before recovery: %q, %v", target, err)
-		}
-		if err := os.Rename(held, opt.File); err != nil {
-			t.Fatal(err)
-		}
-		if raw, err := os.ReadFile(opt.File); err != nil || string(raw) != old {
-			t.Fatalf("journal wrote before checking active history: %q, %v", raw, err)
-		}
+		target, err := os.Readlink(opt.File)
+		require.NoError(t, err, "unreadable active file changed before recovery")
+		require.Equal(t, opt.File, target, "unreadable active file changed before recovery")
+		require.NoError(t, os.Rename(held, opt.File))
+		raw, err := os.ReadFile(opt.File)
+		require.NoError(t, err, "journal wrote before checking active history")
+		require.Equal(t, old, string(raw), "journal wrote before checking active history")
 		time.Sleep(time.Minute)
 		fresh := j.Add(Entry{Message: "active recovered"})
-		if fresh.ID != 26 || live.ID >= 25 {
-			t.Fatalf("unexpected recovery IDs: live %d, persisted %d", live.ID, fresh.ID)
-		}
+		require.Equal(t, uint64(26), fresh.ID)
+		require.Less(t, live.ID, uint64(25))
 		entries := New(opt).Find(Query{}, nil).Entries
-		if len(entries) != 2 || entries[0].ID != fresh.ID || entries[1].ID != 25 {
-			t.Fatalf("active history is out of order after recovery: %+v", entries)
-		}
+		require.Len(t, entries, 2, "active history is out of order after recovery")
+		require.Equal(t, fresh.ID, entries[0].ID)
+		require.Equal(t, uint64(25), entries[1].ID)
 	})
 }
 
@@ -250,72 +209,46 @@ func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {
 		j := New(opt)
 		active := j.Add(Entry{Message: "active entry"})
 		j.Close()
-		if err := os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600))
 		held := opt.File + ".held"
-		if err := os.Rename(opt.File, held); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(opt.File, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Rename(opt.File, held))
+		require.NoError(t, os.Mkdir(opt.File, 0o700))
 		j.Add(Entry{Message: "cannot open active file"})
 		time.Sleep(time.Minute)
 		j.Add(Entry{Message: "cannot rescan active file"})
-		if err := os.Remove(opt.File); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(held, opt.File); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(opt.File))
+		require.NoError(t, os.Rename(held, opt.File))
 		var overlap []string
-		if err := j.Visit(func(e Entry) error {
+		require.NoError(t, j.Visit(func(e Entry) error {
 			if e.ID == active.ID {
 				overlap = append(overlap, e.Message)
 			}
 			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if got := strings.Join(overlap, "|"); got != "backup entry|active entry" {
-			t.Fatalf("export lost or duplicated overlapping records: %q", got)
-		}
+		}))
+		require.Equal(t, []string{"backup entry", "active entry"}, overlap, "export lost or duplicated overlapping records")
 	})
 }
 
 func TestPersistenceKeepsOverlappingHistoryWhenActiveFileReturns(t *testing.T) {
 	opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl")}
-	if err := os.Mkdir(opt.File, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(opt.File, 0o700))
+	require.NoError(t, os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600))
 	synctest.Test(t, func(t *testing.T) {
 		j := New(opt)
 		defer j.Close()
 		j.Add(Entry{Message: "cannot read active file"})
-		if err := os.Remove(opt.File); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(opt.File, []byte("{\"id\":1,\"message\":\"active entry\"}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(opt.File))
+		require.NoError(t, os.WriteFile(opt.File, []byte("{\"id\":1,\"message\":\"active entry\"}\n"), 0o600))
 		time.Sleep(time.Minute)
 		j.Add(Entry{Message: "new after recovery"})
 		var overlap []string
-		if err := j.Visit(func(e Entry) error {
+		require.NoError(t, j.Visit(func(e Entry) error {
 			if e.ID == 1 {
 				overlap = append(overlap, e.Message)
 			}
 			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if got := strings.Join(overlap, "|"); got != "backup entry|active entry" {
-			t.Fatalf("export lost or duplicated overlapping records: %q", got)
-		}
+		}))
+		require.Equal(t, []string{"backup entry", "active entry"}, overlap, "export lost or duplicated overlapping records")
 	})
 }
 
@@ -325,25 +258,21 @@ func TestPersistenceRetriesAfterAnAppendFailure(t *testing.T) {
 		j := New(opt)
 		defer j.Close()
 		old := j.Add(Entry{Message: "saved before failure"})
-		if err := j.file.Close(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, j.file.Close())
 		f, err := os.Open(opt.File)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		// Fail the next append without changing the saved history.
 		j.file = f
 		live := j.Add(Entry{Message: "append failed"})
 		time.Sleep(time.Minute)
 		repeat := j.Add(Entry{Message: live.Message})
-		if repeat.ID != live.ID || repeat.Count != 2 {
-			t.Fatalf("failed append changed the live repeat: %+v", repeat)
-		}
+		require.Equal(t, live.ID, repeat.ID, "failed append changed the live repeat")
+		require.Equal(t, 2, repeat.Count, "failed append changed the live repeat")
 		entries := New(opt).Find(Query{}, nil).Entries
-		if len(entries) != 2 || entries[0].ID != live.ID || entries[0].Count != 2 || entries[1].ID != old.ID {
-			t.Fatalf("saved history after append recovery: %+v", entries)
-		}
+		require.Len(t, entries, 2, "saved history after append recovery")
+		require.Equal(t, live.ID, entries[0].ID)
+		require.Equal(t, 2, entries[0].Count)
+		require.Equal(t, old.ID, entries[1].ID)
 	})
 }
 
@@ -361,68 +290,54 @@ func TestPersistenceKeepsOldHistoryWhenStorageReturns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			hidden := filepath.Join(dir, "retained")
-			if err := os.Mkdir(hidden, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Mkdir(hidden, 0o700))
 			const name = "system.jsonl"
 			backup := `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
-			if err := os.WriteFile(filepath.Join(hidden, name+".1"), []byte(backup), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(filepath.Join(hidden, name+".1"), []byte(backup), 0o600))
 			if tc.active != "" {
-				if err := os.WriteFile(filepath.Join(hidden, name), []byte(tc.active), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(filepath.Join(hidden, name), []byte(tc.active), 0o600))
 			}
 			unavailable := filepath.Join(dir, "journal")
 			if !tc.failOnOpen {
-				if err := os.WriteFile(unavailable, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(unavailable, nil, 0o600))
 			}
 			synctest.Test(t, func(t *testing.T) {
 				opt := Options{File: filepath.Join(unavailable, name), Dedup: true}
 				j := New(opt)
 				defer j.Close()
 				if tc.failOnOpen {
-					if err := os.WriteFile(unavailable, nil, 0o600); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, os.WriteFile(unavailable, nil, 0o600))
 				}
 				ch, cancel := j.Subscribe()
 				defer cancel()
 				live := j.Add(Entry{Message: "live during outage"})
-				if err := os.Remove(unavailable); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(hidden, unavailable); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Remove(unavailable))
+				require.NoError(t, os.Rename(hidden, unavailable))
 				time.Sleep(time.Minute)
 				repeat := j.Add(Entry{Message: live.Message})
 				fresh := j.Add(Entry{Message: "new after recovery"})
-				if first, update := <-ch, <-ch; first.ID != live.ID || update.ID != live.ID || update.Count != 2 || repeat.ID != live.ID || fresh.ID != tc.last+1 {
-					t.Fatalf("recovery changed a published ID or reused a disk ID: %+v %+v %+v", first, update, fresh)
-				}
+				first, update := <-ch, <-ch
+				require.Equal(t, live.ID, first.ID, "recovery changed a published ID")
+				require.Equal(t, live.ID, update.ID, "recovery changed a published ID")
+				require.Equal(t, 2, update.Count)
+				require.Equal(t, live.ID, repeat.ID)
+				require.Equal(t, tc.last+1, fresh.ID, "recovery reused a disk ID")
 				var history []string
-				if err := j.Visit(func(e Entry) error {
+				require.NoError(t, j.Visit(func(e Entry) error {
 					history = append(history, e.Message)
 					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				}))
 				want := []string{"old entry", live.Message, "last backup"}
 				if tc.active != "" {
 					want = append(want, "last active")
 				}
 				want = append(want, fresh.Message)
-				if strings.Join(history, "|") != strings.Join(want, "|") {
-					t.Fatalf("merged history = %q, want %q", history, want)
-				}
+				require.Equal(t, want, history, "merged history")
 				entries := New(opt).Find(Query{}, nil).Entries
-				if len(entries) != len(want)-1 || entries[0].ID != fresh.ID || entries[1].ID != tc.last || entries[len(entries)-1].Message != "old entry" {
-					t.Fatalf("restored history is out of order or a conflicting repeat reached disk: %+v", entries)
-				}
+				require.Len(t, entries, len(want)-1, "restored history is out of order or a conflicting repeat reached disk")
+				require.Equal(t, fresh.ID, entries[0].ID)
+				require.Equal(t, tc.last, entries[1].ID)
+				require.Equal(t, "old entry", entries[len(entries)-1].Message)
 			})
 		})
 	}
@@ -430,43 +345,32 @@ func TestPersistenceKeepsOldHistoryWhenStorageReturns(t *testing.T) {
 
 func TestPersistenceRescansAfterOversizedRetry(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(dir, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(dir, nil, 0o600))
 	synctest.Test(t, func(t *testing.T) {
 		opt := Options{File: filepath.Join(dir, "system.jsonl"), MaxBytes: 512}
 		j := New(opt)
 		defer j.Close()
 		j.Add(Entry{Message: "live during outage"})
-		if err := os.Remove(dir); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(dir))
+		require.NoError(t, os.Mkdir(dir, 0o700))
 		time.Sleep(time.Minute)
 		j.Add(Entry{Message: strings.Repeat("x", 512)})
-		if err := os.WriteFile(opt.File, []byte("{\"id\":25,\"message\":\"old entry\"}\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(opt.File, []byte("{\"id\":25,\"message\":\"old entry\"}\n"), 0o600))
 		fresh := j.Add(Entry{Message: "new after recovery"})
 		entries := New(opt).Find(Query{}, nil).Entries
-		if fresh.ID != 26 || len(entries) != 2 || entries[0].ID != 26 || entries[1].ID != 25 {
-			t.Fatalf("recovered history is out of order: %+v", entries)
-		}
+		require.Equal(t, uint64(26), fresh.ID)
+		require.Len(t, entries, 2, "recovered history is out of order")
+		require.Equal(t, uint64(26), entries[0].ID)
+		require.Equal(t, uint64(25), entries[1].ID)
 	})
 }
 
 func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "system.jsonl")
-	if err := os.Mkdir(path+".1", 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(path+".1", 0o700))
 	diag, err := os.Create(filepath.Join(dir, "stderr"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	stderr := os.Stderr
 	os.Stderr = diag
 	defer func() {
@@ -484,38 +388,28 @@ func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
 		skipped := j.Add(Entry{Message: strings.Repeat("b", 100)})
 		select {
 		case e := <-ch:
-			if e.ID != skipped.ID {
-				t.Fatalf("subscriber received ID %d, want %d", e.ID, skipped.ID)
-			}
+			require.Equal(t, skipped.ID, e.ID)
 		default:
-			t.Fatal("rotation failure prevented delivery to subscriber")
+			require.Fail(t, "rotation failure prevented delivery to subscriber")
 		}
 		time.Sleep(time.Minute)
 		for range 10 {
 			j.Add(skipped)
 		}
 		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if int64(len(raw)) > opt.MaxBytes || bytes.Contains(raw, []byte(skipped.Message)) {
-			t.Fatalf("failed rotation appended to the active file: %q", raw)
-		}
-		if err := os.Remove(path + ".1"); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
+		require.LessOrEqual(t, int64(len(raw)), opt.MaxBytes, "failed rotation appended to the active file")
+		require.NotContains(t, string(raw), skipped.Message, "failed rotation appended to the active file")
+		require.NoError(t, os.Remove(path+".1"))
 		time.Sleep(time.Minute)
 		last := j.Add(Entry{Message: strings.Repeat("c", 100)})
-		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != last.ID || entries[1].ID != first.ID {
-			t.Fatalf("persisted entries after rotation recovered: %+v", entries)
-		}
+		entries := New(opt).Find(Query{}, nil).Entries
+		require.Len(t, entries, 2, "persisted entries after rotation recovered")
+		require.Equal(t, last.ID, entries[0].ID)
+		require.Equal(t, first.ID, entries[1].ID)
 		log, err := os.ReadFile(diag.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := bytes.Count(log, []byte("journal persistence paused")); n != 1 {
-			t.Fatalf("got %d warnings during one storage outage: %s", n, log)
-		}
+		require.NoError(t, err)
+		require.Equal(t, 1, bytes.Count(log, []byte("journal persistence paused")), "warnings during one storage outage: %s", log)
 	})
 }
 
@@ -529,93 +423,82 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 		defer routes.Close()
 		routePath := filepath.Join(dir, "routes.jsonl")
 		systemPath := filepath.Join(dir, "system.jsonl")
-		if err := os.Mkdir(routePath, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Mkdir(routePath, 0o700))
 		routes.Add(Entry{Host: "example.com"})
 		// If the route warning went through persistence, system.jsonl now
 		// exists as a file and cannot be blocked by this directory.
-		if err := os.Mkdir(systemPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Mkdir(systemPath, 0o700))
 		sys.Add(Entry{Message: "system write fails too"})
 		time.Sleep(time.Minute)
 		routes.Add(Entry{Host: "example.net"})
 		pending := sys.Add(Entry{Message: "system retry still fails"})
 		warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
-		if len(warnings) != 2 || !strings.Contains(warnings[0].Message, systemPath) || !strings.Contains(warnings[1].Message, routePath) {
-			t.Fatalf("expected one warning for each failed journal: %+v", warnings)
-		}
-		if err := os.Remove(systemPath); err != nil {
-			t.Fatal(err)
-		}
+		require.Len(t, warnings, 2, "expected one warning for each failed journal")
+		require.Contains(t, warnings[0].Message, systemPath)
+		require.Contains(t, warnings[1].Message, routePath)
+		require.NoError(t, os.Remove(systemPath))
 		time.Sleep(time.Minute)
 		ch, cancel := sys.Subscribe()
 		defer cancel()
 		// A busy System journal can repeat the last message throughout an outage.
 		saved := sys.Add(Entry{Message: pending.Message})
-		if update := <-ch; saved.ID != pending.ID || saved.Count != 2 || update.ID != saved.ID || update.Count != 2 {
-			t.Fatalf("retry replaced the repeated System entry: %+v %+v", saved, update)
-		}
-		if entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID || entries[0].Count != 2 {
-			t.Fatalf("system warnings persisted or blocked recovery: %+v", entries)
-		}
+		update := <-ch
+		require.Equal(t, pending.ID, saved.ID, "retry replaced the repeated System entry")
+		require.Equal(t, 2, saved.Count)
+		require.Equal(t, saved.ID, update.ID)
+		require.Equal(t, 2, update.Count)
+		entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries
+		require.Len(t, entries, 1, "system warnings persisted or blocked recovery")
+		require.Equal(t, saved.ID, entries[0].ID)
+		require.Equal(t, 2, entries[0].Count)
 		sys.Close()
-		if err := os.Remove(systemPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(systemPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(systemPath))
+		require.NoError(t, os.Mkdir(systemPath, 0o700))
 		sys.Add(Entry{Message: "new storage outage"})
-		if warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries; len(warnings) != 3 || !strings.Contains(warnings[0].Message, systemPath) {
-			t.Fatalf("new outage was not reported after recovery: %+v", warnings)
-		}
+		warnings = sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
+		require.Len(t, warnings, 3, "new outage was not reported after recovery")
+		require.Contains(t, warnings[0].Message, systemPath)
 	})
 }
 
 func TestPersistenceSkipsOversizedEntriesAndRecoversFromPartialLine(t *testing.T) {
 	opt := Options{File: filepath.Join(t.TempDir(), "audit.jsonl"), MaxBytes: 200}
-	if err := os.WriteFile(opt.File, []byte(`{"id":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(opt.File, []byte(`{"id":`), 0o600))
 	j := New(opt)
 	defer j.Close()
 	large := j.Add(Entry{Message: strings.Repeat("x", 300)})
 	normal := j.Add(Entry{Message: "fits"})
-	if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[1].ID != large.ID {
-		t.Fatalf("oversized entry not retained in memory: %+v", entries)
-	}
-	if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != normal.ID {
-		t.Fatalf("persisted entries after partial line and oversized entry: %+v", entries)
-	}
+	entries := j.Find(Query{}, nil).Entries
+	require.Len(t, entries, 2, "oversized entry not retained in memory")
+	require.Equal(t, large.ID, entries[1].ID)
+	entries = New(opt).Find(Query{}, nil).Entries
+	require.Len(t, entries, 1, "persisted entries after partial line and oversized entry")
+	require.Equal(t, normal.ID, entries[0].ID)
 }
 
 func TestPersistenceKeepsOversizedRepeatsDeduplicatedAfterBackoff(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(dir, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(dir, nil, 0o600))
 	synctest.Test(t, func(t *testing.T) {
 		opt := Options{File: filepath.Join(dir, "system.jsonl"), Memory: 4, MaxBytes: 200, Dedup: true}
 		j := New(opt)
 		defer j.Close()
 		old := j.Add(Entry{Message: "older message"})
 		large := j.Add(Entry{Message: strings.Repeat("x", 300)})
-		if err := os.Remove(dir); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(dir))
 		time.Sleep(time.Minute)
 		for range 20 {
 			j.Add(Entry{Message: large.Message})
 		}
-		if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != large.ID || entries[0].Count != 21 || entries[1].ID != old.ID {
-			t.Fatalf("oversized repeats displaced history or changed ID: %+v", entries)
-		}
+		entries := j.Find(Query{}, nil).Entries
+		require.Len(t, entries, 2, "oversized repeats displaced history or changed ID")
+		require.Equal(t, large.ID, entries[0].ID)
+		require.Equal(t, 21, entries[0].Count)
+		require.Equal(t, old.ID, entries[1].ID)
 		saved := j.Add(Entry{Message: "fits"})
-		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
-			t.Fatalf("persisted entries after oversized repeats: %+v", entries)
-		}
+		entries = New(opt).Find(Query{}, nil).Entries
+		require.Len(t, entries, 1, "persisted entries after oversized repeats")
+		require.Equal(t, saved.ID, entries[0].ID)
 	})
 }
 
@@ -626,11 +509,9 @@ func TestSubscribe(t *testing.T) {
 	j.Add(Entry{Message: "hello"})
 	select {
 	case e := <-ch:
-		if e.Message != "hello" {
-			t.Errorf("%+v", e)
-		}
+		assert.Equal(t, "hello", e.Message)
 	case <-time.After(time.Second):
-		t.Fatal("entry was not received")
+		require.Fail(t, "entry was not received")
 	}
 }
 
@@ -652,9 +533,7 @@ networks:
 
 func TestDescribeRule(t *testing.T) {
 	cfg, err := model.Parse([]byte(strings.Replace(rulesYAML, "name: All except Russia", `name: "All except Russia"`, 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for raw, want := range map[string]string{
 		"":                   "no rule matched — direct",
 		"ip_is_private=true": "private address — always direct",
@@ -669,9 +548,7 @@ func TestDescribeRule(t *testing.T) {
 		"source_ip_cidr=10.1.30.0/24":                                   "network «Guests» excluded",
 		"source_ip_cidr=[10.1.30.0/24 192.168.7.0/24] rule_set=group-0": "network «Guests»: group «Video»",
 	} {
-		if got := DescribeRule(cfg, raw); got != want {
-			t.Errorf("%q:\n  got %q\n  want    %q", raw, got, want)
-		}
+		assert.Equal(t, want, DescribeRule(cfg, raw), "rule %q", raw)
 	}
 }
 
@@ -700,9 +577,7 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 		"source_ip_cidr=192.168.7.0/24 rule_set=bound-direct && rule_set=group-1": "device in full Direct mode: group «Assigned»",
 		"source_ip_cidr=192.168.7.0/24 rule_set=group-1":                          "network 192.168.7.0/24: group «Assigned»",
 	} {
-		if got := DescribeRuleWithClientClasses(cfg, raw, classes); got != want {
-			t.Errorf("%q: got %q; want %q", raw, got, want)
-		}
+		assert.Equal(t, want, DescribeRuleWithClientClasses(cfg, raw, classes), "rule %q", raw)
 	}
 }
 
@@ -738,9 +613,7 @@ func TestDescribeNativeSRSRule(t *testing.T) {
 		{"partial progress then later match", "rule_set=[" + firstTag + " " + secondTag + "]", "native SRS: group «Alias»"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := DescribeRule(cfg, tc.rule); got != tc.want {
-				t.Fatalf("DescribeRule(%q) = %q, want %q", tc.rule, got, tc.want)
-			}
+			require.Equal(t, tc.want, DescribeRule(cfg, tc.rule), "rule %q", tc.rule)
 		})
 	}
 }
@@ -801,23 +674,18 @@ func TestDescribeRuleGroupEligibility(t *testing.T) {
 		{"geo nil cfg with profile", nil, "rule_set=clients-profile-0 && rule_set=geoip-us", "device: countries US"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := DescribeRuleWithClientClasses(tc.cfg, tc.rule, nil); got != tc.want {
-				t.Fatalf("DescribeRuleWithClientClasses(%q) = %q, want %q", tc.rule, got, tc.want)
-			}
+			require.Equal(t, tc.want, DescribeRuleWithClientClasses(tc.cfg, tc.rule, nil), "rule %q", tc.rule)
 		})
 	}
 }
 
 func TestMasker(t *testing.T) {
 	cfg, err := model.Parse([]byte(strings.Replace(rulesYAML, "name: All except Russia", `name: "All except Russia"`, 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	mask := Masker(cfg, "panel-token-123")
 	got := mask("dial socks5://user:s3cr3tpass@203.0.113.9:1080 failed; pass s3cr3tpass; token panel-token-123")
-	if strings.Contains(got, "s3cr3tpass") || strings.Contains(got, "panel-token-123") {
-		t.Errorf("secret remains: %s", got)
-	}
+	assert.NotContains(t, got, "s3cr3tpass", "secret remains")
+	assert.NotContains(t, got, "panel-token-123", "secret remains")
 }
 
 func TestTextExportPreservesRecordBoundaries(t *testing.T) {
@@ -827,17 +695,15 @@ func TestTextExportPreservesRecordBoundaries(t *testing.T) {
 	j.Add(Entry{Message: "second event"})
 
 	var out bytes.Buffer
-	if err := j.Export(&out, System, time.Time{}, func(line string) string {
+	require.NoError(t, j.Export(&out, System, time.Time{}, func(line string) string {
 		return strings.ReplaceAll(line, secret, "[redacted]")
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	got := out.String()
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "value=[redacted]") ||
-		!strings.Contains(lines[1], "second event") || strings.ContainsAny(got, "\r\u2028\u001b") {
-		t.Fatalf("unexpected text export: %q", got)
-	}
+	require.Len(t, lines, 2, "unexpected text export: %q", got)
+	require.Contains(t, lines[0], "value=[redacted]")
+	require.Contains(t, lines[1], "second event")
+	require.False(t, strings.ContainsAny(got, "\r\u2028\u001b"), "unexpected control chars in export: %q", got)
 }
 
 func TestFindSearchMatchesDisplayedMessage(t *testing.T) {
@@ -853,10 +719,10 @@ func TestFindSearchMatchesDisplayedMessage(t *testing.T) {
 			log.Warn("before\tafter", "id", "x")
 			log.Warn("before\tafter", "id", "x")
 			p := j.Find(Query{Text: tt.query}, nil)
-			if len(p.Entries) != 1 || p.Entries[0].ID != 2 || p.Entries[0].Count != 2 ||
-				p.Entries[0].Message != "before\uFFFDafter id=x" {
-				t.Fatalf("entries = %+v, want event 2 at count 2", p.Entries)
-			}
+			require.Len(t, p.Entries, 1)
+			require.Equal(t, uint64(2), p.Entries[0].ID)
+			require.Equal(t, 2, p.Entries[0].Count)
+			require.Equal(t, "before\uFFFDafter id=x", p.Entries[0].Message)
 		})
 	}
 }
@@ -872,9 +738,9 @@ func TestFindKeepsLiteralSearchInUnchangedFields(t *testing.T) {
 			j.Add(Entry{Action: "Firewall recovery", Details: details})
 			j.Add(Entry{Action: "Firewall recovery", Details: "line one line two"})
 			p := j.Find(Query{Text: "One" + tt.sep + "line"}, nil)
-			if len(p.Entries) != 1 || p.Entries[0].ID != 1 || p.Entries[0].Details != details {
-				t.Fatalf("entries = %+v, want audit event 1 with unchanged details", p.Entries)
-			}
+			require.Len(t, p.Entries, 1)
+			require.Equal(t, uint64(1), p.Entries[0].ID)
+			require.Equal(t, details, p.Entries[0].Details)
 		})
 	}
 }
@@ -888,15 +754,13 @@ func TestMirroredExportRedactsBeforeJoiningLines(t *testing.T) {
 	log.Info("second event")
 
 	var out bytes.Buffer
-	if err := j.Export(&out, System, time.Time{}, Masker(cfg)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, j.Export(&out, System, time.Time{}, Masker(cfg)))
 	got := out.String()
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "server rejected "+masked) ||
-		!strings.HasSuffix(lines[1], "second event") || strings.Contains(got, "synthetic") {
-		t.Fatalf("unexpected text export: %q", got)
-	}
+	require.Len(t, lines, 2, "unexpected text export: %q", got)
+	require.Contains(t, lines[0], "server rejected "+masked)
+	require.True(t, strings.HasSuffix(lines[1], "second event"), "line[1]=%q", lines[1])
+	require.NotContains(t, got, "synthetic")
 }
 
 func TestReadSingBox(t *testing.T) {
@@ -907,12 +771,12 @@ func TestReadSingBox(t *testing.T) {
 	var mirror bytes.Buffer
 	ReadSingBox(strings.NewReader(in), j, &mirror)
 	p := j.Find(Query{}, nil)
-	if len(p.Entries) != 2 || p.Entries[1].Level != "WARN" || p.Entries[1].Message != "outbound/fi: dial tcp: i/o timeout" || p.Entries[0].Source != "sing-box" {
-		t.Errorf("%+v", p.Entries)
+	if assert.Len(t, p.Entries, 2) {
+		assert.Equal(t, "WARN", p.Entries[1].Level)
+		assert.Equal(t, "outbound/fi: dial tcp: i/o timeout", p.Entries[1].Message)
+		assert.Equal(t, "sing-box", p.Entries[0].Source)
 	}
-	if !strings.Contains(mirror.String(), "DEBUG") {
-		t.Error("stderr lines must remain unchanged")
-	}
+	assert.Contains(t, mirror.String(), "DEBUG", "stderr lines must remain unchanged")
 }
 
 func TestReadSingBoxQUICCancelFilter(t *testing.T) {
@@ -920,15 +784,11 @@ func TestReadSingBoxQUICCancelFilter(t *testing.T) {
 	const line = "+0300 2026-11-05 23:24:50 ERROR [1234 5ms] connection: connection upload closed: stream 276 canceled by remote with error code 0\n"
 	var mirror bytes.Buffer
 	ReadSingBox(strings.NewReader(line), j, &mirror)
-	if got := j.Find(Query{}, nil).Entries; len(got) != 1 || got[0].Level != "ERROR" {
-		t.Fatalf("unfiltered parsed log: %+v", got)
-	}
-	if got := j.Find(Query{HideQUICCancel: true}, nil).Entries; len(got) != 0 {
-		t.Fatalf("filtered parsed log: %+v", got)
-	}
-	if got := mirror.String(); got != line {
-		t.Fatalf("stderr mirror = %q", got)
-	}
+	got := j.Find(Query{}, nil).Entries
+	require.Len(t, got, 1, "unfiltered parsed log")
+	require.Equal(t, "ERROR", got[0].Level)
+	require.Empty(t, j.Find(Query{HideQUICCancel: true}, nil).Entries, "filtered parsed log")
+	require.Equal(t, line, mirror.String(), "stderr mirror")
 }
 
 func TestJournalSearchSimpleLowercase(t *testing.T) {
@@ -944,9 +804,7 @@ func TestJournalSearchSimpleLowercase(t *testing.T) {
 	} {
 		j := New(Options{})
 		j.Add(Entry{Message: tc.message})
-		if got := len(j.Find(Query{Text: tc.query}, nil).Entries) != 0; got != tc.found {
-			t.Errorf("message %q, query %q: found = %t, want %t", tc.message, tc.query, got, tc.found)
-		}
+		assert.Equal(t, tc.found, len(j.Find(Query{Text: tc.query}, nil).Entries) != 0, "message %q, query %q", tc.message, tc.query)
 	}
 }
 
@@ -958,8 +816,9 @@ func TestHandler(t *testing.T) {
 	log.Warn("upstream is unavailable", "addr", "1.1.1.1:53")
 	log.Handler().Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelError, "error", 0))
 	p := j.Find(Query{}, nil)
-	if len(p.Entries) != 2 || p.Entries[1].Message != "upstream is unavailable component=dns addr=1.1.1.1:53" || p.Entries[0].Level != "ERROR" {
-		t.Errorf("%+v", p.Entries)
+	if assert.Len(t, p.Entries, 2) {
+		assert.Equal(t, "upstream is unavailable component=dns addr=1.1.1.1:53", p.Entries[1].Message)
+		assert.Equal(t, "ERROR", p.Entries[0].Level)
 	}
 }
 
@@ -975,9 +834,8 @@ func TestFindKeepsMirroredEventsOnOneLine(t *testing.T) {
 			slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j)).Info("before"+tt.sep+"after", "id", "x"+tt.sep+"y")
 			p := j.Find(Query{}, nil)
 			const want = "before\uFFFDafter id=x\uFFFDy"
-			if len(p.Entries) != 1 || p.Entries[0].Message != want {
-				t.Fatalf("entries = %+v, want one message %q", p.Entries, want)
-			}
+			require.Len(t, p.Entries, 1)
+			require.Equal(t, want, p.Entries[0].Message)
 		})
 	}
 }
@@ -985,9 +843,7 @@ func TestFindKeepsMirroredEventsOnOneLine(t *testing.T) {
 func TestClientFilterPreservesIPv6Identity(t *testing.T) {
 	for _, value := range []string{"[2001:db8::1]:5000", "2001:db8::1", "[2001:db8::1]"} {
 		e := Entry{Client: value}
-		if got := e.field("client"); got != "2001:db8::1" {
-			t.Fatalf("%s -> %s", value, got)
-		}
+		require.Equal(t, "2001:db8::1", e.field("client"), "client %s", value)
 	}
 }
 
@@ -1004,18 +860,15 @@ func TestMaskerRedactsAmneziaWGKeys(t *testing.T) {
 	}}}
 	got := Masker(cfg)("handshake used " + privateKey + " and " + psk + " and " + hpk)
 	for _, secret := range []string{privateKey, psk, hpk} {
-		if strings.Contains(got, secret) {
-			t.Fatalf("journal mask left %s in %s", secret, got)
-		}
+		require.NotContains(t, got, secret, "journal mask left secret")
 	}
 }
 
 func TestMaskerRedactsHeaderProtectionKeyHex(t *testing.T) {
 	const encoded = "pBNbQ3vIFMTZCbCkQtLObNUtsM9hAi+ZhlrgZbH0Xgc="
 	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(raw) != 32 {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.Len(t, raw, 32)
 	lower := hex.EncodeToString(raw)
 	upper := strings.ToUpper(lower)
 	for _, key := range []struct{ name, value string }{{"base64", encoded}, {"hex", lower}} {
@@ -1034,9 +887,7 @@ func TestMaskerRedactsHeaderProtectionKeyHex(t *testing.T) {
 					cfg := &model.Config{Connections: []model.Connection{tc.conn}}
 					got := Masker(cfg)("uapi header_protection_key=" + lower + " HEADER=" + upper + " conf " + key.value)
 					want := "uapi header_protection_key=" + masked + " HEADER=" + masked + " conf " + masked
-					if got != want {
-						t.Fatalf("journal redaction = %q, want %q", got, want)
-					}
+					require.Equal(t, want, got)
 				})
 			}
 		})

@@ -2,10 +2,11 @@ package api
 
 import (
 	"encoding/json"
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOutboundFieldValidationRegression(t *testing.T) {
@@ -20,9 +21,7 @@ func TestOutboundFieldValidationRegression(t *testing.T) {
 			connections := make([]model.Connection, 0, len(profiles))
 			for _, p := range profiles {
 				c := model.Connection{Subscription: p.subscription}
-				if err := json.Unmarshal([]byte(p.outbound), &c.Outbound); err != nil {
-					t.Fatalf("%s: invalid fixture: %v", name, err)
-				}
+				require.NoError(t, json.Unmarshal([]byte(p.outbound), &c.Outbound), "%s: invalid fixture", name)
 				connections = append(connections, c)
 			}
 			return connections
@@ -31,15 +30,11 @@ func TestOutboundFieldValidationRegression(t *testing.T) {
 		want := decode()
 		err := validateProfileFields(cfg)
 		if field == "" {
-			if err != nil {
-				t.Errorf("%s: unexpected field error: %v", name, err)
-			}
-		} else if message := "invalid connection field format: " + field; err == nil || err.Error() != message {
-			t.Errorf("%s: error = %v, want %q", name, err, message)
+			assert.NoError(t, err, "%s: unexpected field error", name)
+		} else {
+			assert.EqualError(t, err, "invalid connection field format: "+field, "%s", name)
 		}
-		if !reflect.DeepEqual(cfg.Connections, want) {
-			t.Errorf("%s: validation changed its input: got %#v, want %#v", name, cfg.Connections, want)
-		}
+		assert.Equal(t, want, cfg.Connections, "%s: validation changed its input", name)
 	}
 
 	t.Run("required fields", func(t *testing.T) {

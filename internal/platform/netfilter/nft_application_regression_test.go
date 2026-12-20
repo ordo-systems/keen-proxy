@@ -1,10 +1,12 @@
 package netfilter
 
 import (
-	"maps"
 	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -63,9 +65,7 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 	)
 	t.Run("with participants", func(t *testing.T) {
 		batch, err := p.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, tc := range []struct {
 			name, want string
 		}{
@@ -76,16 +76,12 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 			{"quic_guard", quicHook + conntrack + commonReturns +
 				strings.ReplaceAll(participantRules, "ACTION", "udp dport 443 reject with icmp type port-unreachable")},
 		} {
-			if got := nftTestChain(t, batch, tc.name); got != tc.want {
-				t.Errorf("%s rendered:\n%s\nwant:\n%s", tc.name, got, tc.want)
-			}
+			assert.Equal(t, tc.want, nftTestChain(t, batch, tc.name), "%s rendered", tc.name)
 		}
 	})
 	t.Run("without participants", func(t *testing.T) {
 		batch, err := empty.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for _, tc := range []struct {
 			name, hook string
 		}{
@@ -93,9 +89,7 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 			{"udp_tproxy", udpHook},
 			{"quic_guard", quicHook},
 		} {
-			if got := nftTestChain(t, batch, tc.name); got != tc.hook {
-				t.Errorf("%s rendered rules without participants:\n%s\nwant only:\n%s", tc.name, got, tc.hook)
-			}
+			assert.Equal(t, tc.hook, nftTestChain(t, batch, tc.name), "%s rendered rules without participants", tc.name)
 		}
 	})
 	t.Run("one ingress participant", func(t *testing.T) {
@@ -105,14 +99,10 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 			SourcesIngress: []IngressSource{{IP: addr("192.0.2.55"), Interface: "lan-a"}},
 		}
 		batch, err := ingressOnly.NFTBatch()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		want := tcpHook + conntrack + "fib daddr type local return\n" + "tcp dport 53 return\n" +
 			"iifname \"lan-a\" ip saddr 192.0.2.55 meta l4proto tcp redirect to :65535\n"
-		if got := nftTestChain(t, batch, "tcp_redirect"); got != want {
-			t.Errorf("tcp_redirect rendered:\n%s\nwant:\n%s", got, want)
-		}
+		assert.Equal(t, want, nftTestChain(t, batch, "tcp_redirect"), "tcp_redirect rendered")
 	})
 	t.Run("stale live application rules", func(t *testing.T) {
 		dnsPrio, tcpPrio, udpPrio, quicPrio := -99, -98, -97, -5
@@ -134,9 +124,7 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 		}{{"with participants", p}, {"without participants", empty}} {
 			t.Run(fixture.name, func(t *testing.T) {
 				wantChains, err := fixture.plan.nftChains()
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				for _, tc := range []struct {
 					exact bool
 					want  map[string]bool
@@ -145,9 +133,9 @@ iifname "lan-a" ip saddr 198.51.100.32/28 ACTION
 					{false, map[string]bool{"dns": false, "tcp_redirect": true, "udp_tproxy": true, "quic_guard": true}},
 				} {
 					got := make(map[string]bool)
-					if err := live.markActive(wantChains, got, tc.exact); err != nil || !maps.Equal(got, tc.want) {
-						t.Errorf("exact=%t hook status = (%v, %v); want (%v, nil)", tc.exact, got, err, tc.want)
-					}
+					err := live.markActive(wantChains, got, tc.exact)
+					assert.NoError(t, err, "exact=%t hook status", tc.exact)
+					assert.Equal(t, tc.want, got, "exact=%t hook status", tc.exact)
 				}
 			})
 		}

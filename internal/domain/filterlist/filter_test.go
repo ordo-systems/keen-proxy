@@ -11,13 +11,15 @@ import (
 	"testing/iotest"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFormatsAndLastGood(t *testing.T) {
 	p, err := Parse(strings.NewReader("# test\n0.0.0.0 ads.test tracker.test\n||bad.test^\n@@||safe.bad.test^\nsite.test/path\n"))
-	if err != nil || len(p.Domains) != 3 || len(p.Allow) != 1 || p.Skipped != 1 {
-		t.Fatal(p, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, p.Domains, 3)
+	require.Len(t, p.Allow, 1)
+	require.Equal(t, 1, p.Skipped)
 	bad := false
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if bad {
@@ -31,39 +33,26 @@ func TestFormatsAndLastGood(t *testing.T) {
 	m := New(dir, srv.Client())
 	cfg := model.Filters{Sources: []model.FilterSource{{ID: "test", URL: srv.URL, Enabled: true}}, Exceptions: []string{"except.bad.test"}}
 	m.Configure(cfg)
-	if err := m.Refresh(context.Background(), false); err != nil {
-		t.Fatal(err)
-	}
-	if m.Match("sub.ads.test.") == "" || m.Match("safe.bad.test") != "" || m.Match("except.bad.test") != "" {
-		t.Fatal("match/exception")
-	}
+	require.NoError(t, m.Refresh(context.Background(), false))
+	require.NotEmpty(t, m.Match("sub.ads.test."), "match/exception")
+	require.Empty(t, m.Match("safe.bad.test"), "match/exception")
+	require.Empty(t, m.Match("except.bad.test"), "match/exception")
 	bad = true
-	if err := m.Refresh(context.Background(), false); err == nil {
-		t.Fatal("bad update accepted")
-	}
-	if m.Match("ads.test") == "" {
-		t.Fatal("last good lost")
-	}
+	require.Error(t, m.Refresh(context.Background(), false), "bad update accepted")
+	require.NotEmpty(t, m.Match("ads.test"), "last good lost")
 	restart := New(dir, srv.Client())
 	restart.Configure(cfg)
-	if restart.Match("ads.test") == "" {
-		t.Fatal("snapshot lost at restart")
-	}
+	require.NotEmpty(t, restart.Match("ads.test"), "snapshot lost at restart")
 	cfg.Sources[0].Enabled = false
 	m.Configure(cfg)
-	if m.Match("ads.test") != "" {
-		t.Fatal("disabled list active")
-	}
+	require.Empty(t, m.Match("ads.test"), "disabled list active")
 }
 
 func TestCosmeticRuleDoesNotBlockWholeSite(t *testing.T) {
 	p, err := Parse(strings.NewReader("ads.test\nexample.org##.sponsor\nexample.net#@#.ad\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Domains) != 1 || p.Skipped != 2 {
-		t.Fatal(p)
-	}
+	require.NoError(t, err)
+	require.Len(t, p.Domains, 1)
+	require.Equal(t, 2, p.Skipped)
 }
 
 // TestParseFieldBoundariesAndReuse pins the 8-field scratch limit, 9-field
@@ -74,28 +63,21 @@ func TestParseFieldBoundariesAndReuse(t *testing.T) {
 		"bad-prefix skip.test\n" +
 		"tail.test\n"
 	p, err := Parse(strings.NewReader(input))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	const want = "d1.test d2.test d3.test d4.test d5.test d6.test d7.test " +
 		"e1.test e2.test e3.test e4.test e5.test e6.test e7.test e8.test tail.test"
-	if got := strings.Join(p.Domains, " "); got != want {
-		t.Fatalf("domains = %q, want %q", got, want)
-	}
-	if len(p.Allow) != 0 || p.Skipped != 1 {
-		t.Fatalf("allow = %v, skipped = %d, want [] and 1", p.Allow, p.Skipped)
-	}
+	require.Equal(t, want, strings.Join(p.Domains, " "), "domains")
+	require.Empty(t, p.Allow, "allow")
+	require.Equal(t, 1, p.Skipped, "skipped")
 }
 
 func TestParseInlineComments(t *testing.T) {
 	input := "ads.test # space comment\ntracker.test\t# tab comment\n@@||safe.test^ # allow comment\n"
 	p, err := Parse(strings.NewReader(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(p.Domains, " ") != "ads.test tracker.test" || strings.Join(p.Allow, " ") != "safe.test" || p.Skipped != 0 {
-		t.Fatalf("Parse() = %#v", p)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "ads.test tracker.test", strings.Join(p.Domains, " "), "Parse() = %#v", p)
+	require.Equal(t, "safe.test", strings.Join(p.Allow, " "), "Parse() = %#v", p)
+	require.Zero(t, p.Skipped, "Parse() = %#v", p)
 }
 
 func TestParseMarkerSemantics(t *testing.T) {
@@ -131,18 +113,10 @@ func TestParseMarkerSemantics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(strings.NewReader(tc.input))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := strings.Join(p.Domains, " "); got != tc.domains {
-				t.Fatalf("domains = %q, want %q", got, tc.domains)
-			}
-			if got := strings.Join(p.Allow, " "); got != tc.allow {
-				t.Fatalf("allow = %q, want %q", got, tc.allow)
-			}
-			if p.Skipped != tc.skipped {
-				t.Fatalf("skipped = %d, want %d", p.Skipped, tc.skipped)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.domains, strings.Join(p.Domains, " "), "domains")
+			require.Equal(t, tc.allow, strings.Join(p.Allow, " "), "allow")
+			require.Equal(t, tc.skipped, p.Skipped, "skipped")
 		})
 	}
 }
@@ -152,19 +126,15 @@ func TestParseRuleLimit(t *testing.T) {
 	allow := strings.Repeat("@@||allow.test^\n", 2)
 	atLimit := block + allow
 	p, err := Parse(strings.NewReader(atLimit))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Domains) != 1 || p.Domains[0] != "a.test" || len(p.Allow) != 1 || p.Allow[0] != "allow.test" || p.Skipped != 0 {
-		t.Fatalf("at MaxRules: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"a.test"}, p.Domains, "at MaxRules domains")
+	require.Equal(t, []string{"allow.test"}, p.Allow, "at MaxRules allow")
+	require.Zero(t, p.Skipped, "at MaxRules skipped")
 	p, err = Parse(io.MultiReader(strings.NewReader(atLimit), strings.NewReader("a.test\n")))
-	if err == nil || err.Error() != "at most 200000 rules" {
-		t.Fatalf("over MaxRules error = %v", err)
-	}
-	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
-		t.Fatalf("over MaxRules returned partial result: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
-	}
+	require.EqualError(t, err, "at most 200000 rules", "over MaxRules error")
+	require.Empty(t, p.Domains, "over MaxRules returned partial domains")
+	require.Empty(t, p.Allow, "over MaxRules returned partial allow")
+	require.Zero(t, p.Skipped, "over MaxRules returned partial skipped")
 }
 
 func TestParseByteLimit(t *testing.T) {
@@ -178,29 +148,23 @@ func TestParseByteLimit(t *testing.T) {
 		return io.LimitReader(io.MultiReader(readers...), n)
 	}
 	p, err := Parse(stream(MaxBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Domains) != 1 || p.Domains[0] != "ads.test" || len(p.Allow) != 0 || p.Skipped != 0 {
-		t.Fatalf("at MaxBytes: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"ads.test"}, p.Domains, "at MaxBytes domains")
+	require.Empty(t, p.Allow, "at MaxBytes allow")
+	require.Zero(t, p.Skipped, "at MaxBytes skipped")
 	p, err = Parse(stream(MaxBytes + 1))
-	if err == nil || err.Error() != "list exceeds 8 MiB" {
-		t.Fatalf("over MaxBytes error = %v", err)
-	}
-	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
-		t.Fatalf("over MaxBytes returned partial result: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
-	}
+	require.EqualError(t, err, "list exceeds 8 MiB", "over MaxBytes error")
+	require.Empty(t, p.Domains, "over MaxBytes returned partial domains")
+	require.Empty(t, p.Allow, "over MaxBytes returned partial allow")
+	require.Zero(t, p.Skipped, "over MaxBytes returned partial skipped")
 }
 
 func TestParseLateReadError(t *testing.T) {
 	readErr := errors.New("late read failure")
 	input := "ads.test\nbad-prefix skip.test\n@@||allowed.test^\n"
 	p, err := Parse(io.MultiReader(strings.NewReader(input), iotest.ErrReader(readErr)))
-	if !errors.Is(err, readErr) {
-		t.Fatalf("err = %v, want %v", err, readErr)
-	}
-	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
-		t.Fatalf("returned partial result: %#v", p)
-	}
+	require.ErrorIs(t, err, readErr)
+	require.Empty(t, p.Domains, "returned partial result: %#v", p)
+	require.Empty(t, p.Allow, "returned partial result: %#v", p)
+	require.Zero(t, p.Skipped, "returned partial result: %#v", p)
 }

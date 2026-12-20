@@ -24,6 +24,8 @@ import (
 
 	. "github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var testNets = map[string]string{
@@ -37,9 +39,7 @@ var testNets = map[string]string{
 func writeDB(t *testing.T, nets map[string]string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "c.mmdb")
-	if err := geoiptest.WriteTestDB(p, nets); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(p, nets))
 	return p
 }
 
@@ -48,9 +48,7 @@ func testDB(t *testing.T) string { return writeDB(t, testNets) }
 func openDB(t *testing.T, path string) *DB {
 	t.Helper()
 	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return db
 }
 
@@ -74,17 +72,13 @@ func TestLookupAndPrefixes(t *testing.T) {
 	db := openDB(t, testDB(t))
 	defer db.Close()
 	for ip, want := range map[string]string{"77.88.8.8": "RU", "8.8.8.8": "US", "1.1.1.1": "", "::ffff:5.255.255.242": "RU", "2a02:6b8::1": "RU"} {
-		if got := db.Country(netip.MustParseAddr(ip)); got != want {
-			t.Errorf("Country(%s) = %q, want %q", ip, got, want)
-		}
+		assert.Equal(t, want, db.Country(netip.MustParseAddr(ip)), "Country(%s)", ip)
 	}
 	p, err := db.Prefixes([]string{"ru", "NL"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prefixes(p["RU"]) != "5.255.255.0/24,77.88.0.0/18,2a02:6b8::/32" || len(p["NL"]) != 1 || p["US"] != nil {
-		t.Errorf("Prefixes: RU=%v NL=%v US=%v", p["RU"], p["NL"], p["US"])
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "5.255.255.0/24,77.88.0.0/18,2a02:6b8::/32", prefixes(p["RU"]))
+	assert.Len(t, p["NL"], 1)
+	assert.Nil(t, p["US"])
 }
 
 // The first database that knows an address decides its country, both for
@@ -96,18 +90,12 @@ func TestSetPriority(t *testing.T) {
 	defer set.Close()
 	for ip, want := range map[string]string{"10.0.0.1": "RU/a", "10.0.1.1": "FI/b", "10.0.2.1": "DE/a", "10.0.4.1": "RU/b", "10.0.9.1": "/"} {
 		cc, id := set.Country(netip.MustParseAddr(ip))
-		if cc+"/"+id != want {
-			t.Errorf("Country(%s) = %s/%s, want %s", ip, cc, id, want)
-		}
+		assert.Equal(t, want, cc+"/"+id, "Country(%s)", ip)
 	}
 	p, err := set.Prefixes([]string{"RU", "FI", "DE"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for cc, want := range map[string]string{"RU": "10.0.0.0/24,10.0.4.0/24", "FI": "10.0.1.0/24,10.0.3.0/24", "DE": "10.0.2.0/24"} {
-		if got := prefixes(p[cc]); got != want {
-			t.Errorf("Prefixes[%s] = %s, want %s", cc, got, want)
-		}
+		assert.Equal(t, want, prefixes(p[cc]), "Prefixes[%s]", cc)
 	}
 }
 
@@ -118,27 +106,22 @@ func TestSetUnionAndLabels(t *testing.T) {
 	set := NewSet(Member{ID: "a", DB: a}, Member{ID: "b", DB: b})
 	defer set.Close()
 	p, err := set.Union([]string{"RU-BLOCKED", "RE-FILTER"})
-	if err != nil || prefixes(p["RU-BLOCKED"]) != "10.0.0.0/23" || prefixes(p["RE-FILTER"]) != "10.0.2.0/24" {
-		t.Fatalf("Union: %v %v", p, err)
-	}
-	if got := strings.Join(set.Labels(netip.MustParseAddr("10.0.2.1")), ","); got != "GOOGLE,RE-FILTER" {
-		t.Errorf("Labels = %s", got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.0/23", prefixes(p["RU-BLOCKED"]))
+	require.Equal(t, "10.0.2.0/24", prefixes(p["RE-FILTER"]))
+	assert.Equal(t, "GOOGLE,RE-FILTER", strings.Join(set.Labels(netip.MustParseAddr("10.0.2.1")), ","))
 }
 
 func TestSourceIntervals(t *testing.T) {
-	if Interval(URLSource{URL: "https://x"}) != CheckInterval || Interval(GitHubRelease{Every: 6 * time.Hour}) != 6*time.Hour {
-		t.Fatal("Interval")
-	}
+	require.Equal(t, CheckInterval, Interval(URLSource{URL: "https://x"}))
+	require.Equal(t, 6*time.Hour, Interval(GitHubRelease{Every: 6 * time.Hour}))
 	now := time.Now()
 	st := State{Checked: now, Failures: 9}
-	if st.Next(6*time.Hour) != now.Add(6*time.Hour) {
-		t.Error("failure backoff must not exceed the source interval")
-	}
+	assert.Equal(t, now.Add(6*time.Hour), st.Next(6*time.Hour), "failure backoff must not exceed the source interval")
 	b, _ := FindBuiltin("runetfreedom-ru")
-	if b.Kind != KindCategory || len(b.Categories) == 0 || Interval(b.Source) != 6*time.Hour {
-		t.Errorf("runetfreedom-ru: %+v", b)
-	}
+	assert.Equal(t, KindCategory, b.Kind)
+	assert.NotEmpty(t, b.Categories)
+	assert.Equal(t, 6*time.Hour, Interval(b.Source))
 }
 
 // server serves fixed paths over TLS and counts requests per path.
@@ -187,21 +170,19 @@ func TestMonthlyURLFallsBackAndSkipsKnownMonth(t *testing.T) {
 	store := newStore(t, srv, time.Date(2026, 3, 31, 12, 0, 0, 0, time.UTC))
 	src := URLSource{URL: srv.URL + "/db-{month}.mmdb.gz"}
 	changed, err := store.Update(context.Background(), "dbip", src, UpdateOptions{})
-	if err != nil || !changed {
-		t.Fatalf("Update: changed=%v err=%v", changed, err)
-	}
-	if st := store.State("dbip"); st.Version != "month:2026-02" || st.Failures != 0 {
-		t.Errorf("state %+v", st)
-	}
+	require.NoError(t, err)
+	require.True(t, changed)
+	st := store.State("dbip")
+	assert.Equal(t, "month:2026-02", st.Version)
+	assert.Equal(t, 0, st.Failures)
 	changed, err = store.Update(context.Background(), "dbip", src, UpdateOptions{})
-	if err != nil || changed || srv.hits["/db-2026-02.mmdb.gz"] != 1 || srv.hits["/db-2026-03.mmdb.gz"] != 2 {
-		t.Errorf("repeat check: changed=%v err=%v hits=%v", changed, err, srv.hits)
-	}
+	assert.NoError(t, err)
+	assert.False(t, changed)
+	assert.Equal(t, 1, srv.hits["/db-2026-02.mmdb.gz"])
+	assert.Equal(t, 2, srv.hits["/db-2026-03.mmdb.gz"])
 	db := openDB(t, store.Path("dbip"))
 	defer db.Close()
-	if db.Country(netip.MustParseAddr("8.8.8.8")) != "US" {
-		t.Error("database not installed")
-	}
+	assert.Equal(t, "US", db.Country(netip.MustParseAddr("8.8.8.8")), "database not installed")
 }
 
 func releaseJSON(tag, asset, url string, digest string) []byte {
@@ -216,28 +197,28 @@ func TestGitHubReleaseVerifiesDigest(t *testing.T) {
 	srv.files["/repos/o/r/releases/latest"] = releaseJSON("v1", "Country.mmdb", srv.URL+"/dl/Country.mmdb", "sha256:"+hex.EncodeToString(sum[:]))
 	store := newStore(t, srv, time.Now())
 	src := GitHubRelease{Repo: "o/r", Asset: "Country.mmdb", API: srv.URL}
-	if changed, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err != nil || !changed {
-		t.Fatalf("Update: changed=%v err=%v", changed, err)
-	}
+	changed, err := store.Update(context.Background(), "gh", src, UpdateOptions{})
+	require.NoError(t, err)
+	require.True(t, changed)
 	// The same release digest is not downloaded again.
-	if changed, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err != nil || changed || srv.hits["/dl/Country.mmdb"] != 1 {
-		t.Fatalf("repeat: changed=%v err=%v hits=%v", changed, err, srv.hits)
-	}
+	changed, err = store.Update(context.Background(), "gh", src, UpdateOptions{})
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, 1, srv.hits["/dl/Country.mmdb"])
 	// A tampered asset is rejected and the installed database stays.
 	srv.files["/repos/o/r/releases/latest"] = releaseJSON("v2", "Country.mmdb", srv.URL+"/dl/Country.mmdb", "sha256:"+strings.Repeat("0", 64))
-	if _, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Fatalf("want checksum error, got %v", err)
-	}
-	if st := store.State("gh"); st.Version != "v1/sha256:"+hex.EncodeToString(sum[:]) || st.Failures != 1 || st.Error == "" {
-		t.Errorf("state %+v", st)
-	}
+	_, err = store.Update(context.Background(), "gh", src, UpdateOptions{})
+	require.ErrorContains(t, err, "checksum")
+	st := store.State("gh")
+	assert.Equal(t, "v1/sha256:"+hex.EncodeToString(sum[:]), st.Version)
+	assert.Equal(t, 1, st.Failures)
+	assert.NotEmpty(t, st.Error)
 	db := openDB(t, store.Path("gh"))
 	db.Close()
 	// A release without the asset is an error, not an empty database.
 	srv.files["/repos/o/r/releases/latest"] = []byte(`{"tag_name":"v3","assets":[]}`)
-	if _, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err == nil {
-		t.Error("want error: release has no asset")
-	}
+	_, err = store.Update(context.Background(), "gh", src, UpdateOptions{})
+	assert.Error(t, err, "want error: release has no asset")
 }
 
 func TestStaticURLUsesConditionalRequests(t *testing.T) {
@@ -247,15 +228,13 @@ func TestStaticURLUsesConditionalRequests(t *testing.T) {
 	srv.files["/country.mmdb"] = raw
 	store := newStore(t, srv, time.Now())
 	src := URLSource{URL: srv.URL + "/country.mmdb"}
-	if changed, err := store.Update(context.Background(), "c", src, UpdateOptions{}); err != nil || !changed {
-		t.Fatalf("Update: changed=%v err=%v", changed, err)
-	}
-	if changed, err := store.Update(context.Background(), "c", src, UpdateOptions{}); err != nil || changed {
-		t.Fatalf("304: changed=%v err=%v", changed, err)
-	}
-	if st := store.State("c"); st.ETag != `"v1"` {
-		t.Errorf("state %+v", st)
-	}
+	changed, err := store.Update(context.Background(), "c", src, UpdateOptions{})
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = store.Update(context.Background(), "c", src, UpdateOptions{})
+	require.NoError(t, err)
+	require.False(t, changed)
+	assert.Equal(t, `"v1"`, store.State("c").ETag)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -264,18 +243,14 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestGeoRedirectOmitsReferer(t *testing.T) {
 	raw, err := os.ReadFile(testDB(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	const first = "https://geo.example/db"
 	const second = "https://geo.example/next"
 	const final = "https://mirror.example/db"
 	var requests []string
 	store := NewStore(t.TempDir())
 	store.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if len(r.Header.Values("Referer")) != 0 {
-			t.Errorf("request to %s sent a Referer header", r.URL)
-		}
+		assert.Empty(t, r.Header.Values("Referer"), "request to %s sent a Referer header", r.URL)
 		target := r.URL.String()
 		requests = append(requests, target)
 		switch target {
@@ -286,17 +261,17 @@ func TestGeoRedirectOmitsReferer(t *testing.T) {
 		case final:
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(raw))}, nil
 		default:
-			t.Fatalf("unexpected request to %s", target)
+			require.Failf(t, "unexpected request", "unexpected request to %s", target)
 			return nil, nil
 		}
 	})
 	changed, err := store.Update(t.Context(), "db", URLSource{URL: first}, UpdateOptions{})
-	if err != nil || !changed || strings.Join(requests, " ") != first+" "+second+" "+final {
-		t.Fatalf("redirect chain %v: changed=%v err=%v", requests, changed, err)
-	}
-	if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, raw) {
-		t.Fatalf("redirected database was not installed intact: %v", err)
-	}
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, []string{first, second, final}, requests)
+	got, err := os.ReadFile(store.Path("db"))
+	require.NoError(t, err)
+	require.Equal(t, raw, got, "redirected database was not installed intact")
 }
 
 func TestGeoDownloadDiagnosticOmitsURLs(t *testing.T) {
@@ -359,20 +334,17 @@ func TestGeoDownloadDiagnosticOmitsURLs(t *testing.T) {
 				return tt.response, tt.transport
 			})
 			changed, err := store.Update(t.Context(), "db", tt.src, UpdateOptions{})
-			if changed || err == nil || !strings.Contains(err.Error(), tt.wantMessage) {
-				t.Fatalf("changed=%v error=%v, want %q", changed, err, tt.wantMessage)
-			}
-			if tt.wantCause != nil && !errors.Is(err, tt.wantCause) {
-				t.Errorf("error %v does not preserve %v", err, tt.wantCause)
+			require.False(t, changed)
+			require.ErrorContains(t, err, tt.wantMessage)
+			if tt.wantCause != nil {
+				assert.ErrorIs(t, err, tt.wantCause)
 			}
 			st := store.State("db")
-			if st.Failures != 1 || st.Error != err.Error() {
-				t.Errorf("saved diagnostics: failures=%d error=%q, want %q", st.Failures, st.Error, err)
-			}
+			assert.Equal(t, 1, st.Failures)
+			assert.Equal(t, err.Error(), st.Error)
 			for _, detail := range []string{"fixture-path-value", "fixture-query-value", "fixture-transport-value"} {
-				if strings.Contains(err.Error(), detail) || strings.Contains(st.Error, detail) {
-					t.Errorf("diagnostics include private URL component %q", detail)
-				}
+				assert.NotContains(t, err.Error(), detail, "diagnostics include private URL component %q", detail)
+				assert.NotContains(t, st.Error, detail, "diagnostics include private URL component %q", detail)
 			}
 		})
 	}
@@ -386,16 +358,13 @@ func TestGeoStateOmitsLegacyErrorURL(t *testing.T) {
 	store.Now = func() time.Time { return now }
 	raw := fmt.Appendf(nil, `{"source":%q,"url":%q,"error":%q,"checked":%q,"failures":1}`,
 		src.Key(), artifact, artifact+": HTTP 404", now.Format(time.RFC3339))
-	if err := os.WriteFile(filepath.Join(store.Dir, "db.json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(store.Dir, "db.json"), raw, 0o600))
 	st := store.State("db")
-	if st.Error == "" || strings.Contains(st.Error, "fixture-value") {
-		t.Errorf("legacy diagnostic not replaced: %q", st.Error)
-	}
-	if st.URL != artifact || st.Failures != 1 || store.Due("db", src) {
-		t.Error("legacy cache identity or retry backoff changed")
-	}
+	assert.NotEmpty(t, st.Error, "legacy diagnostic not replaced")
+	assert.NotContains(t, st.Error, "fixture-value", "legacy diagnostic not replaced")
+	assert.Equal(t, artifact, st.URL, "legacy cache identity or retry backoff changed")
+	assert.Equal(t, 1, st.Failures, "legacy cache identity or retry backoff changed")
+	assert.False(t, store.Due("db", src), "legacy cache identity or retry backoff changed")
 }
 
 func TestUnpacksTarGz(t *testing.T) {
@@ -410,9 +379,8 @@ func TestUnpacksTarGz(t *testing.T) {
 	srv := newServer(t)
 	srv.files["/db.tar.gz"] = gzipped(b.Bytes())
 	store := newStore(t, srv, time.Now())
-	if _, err := store.Update(context.Background(), "tar", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := store.Update(context.Background(), "tar", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{})
+	require.NoError(t, err)
 	db := openDB(t, store.Path("tar"))
 	db.Close()
 }
@@ -423,41 +391,31 @@ func TestRejectsGarbageAndPlainHTTP(t *testing.T) {
 	srv.files["/asn.mmdb"], _ = os.ReadFile(writeDB(t, map[string]string{}))
 	store := newStore(t, srv, time.Now())
 	for _, u := range []string{srv.URL + "/x.mmdb", srv.URL + "/asn.mmdb", "http://example.com/country.mmdb"} {
-		if _, err := store.Update(context.Background(), "bad", URLSource{URL: u}, UpdateOptions{}); err == nil {
-			t.Errorf("%s: want error", u)
-		}
+		_, err := store.Update(context.Background(), "bad", URLSource{URL: u}, UpdateOptions{})
+		assert.Error(t, err, "%s: want error", u)
 	}
-	if _, err := os.Stat(store.Path("bad")); err == nil {
-		t.Error("database file must not be created")
-	}
+	_, err := os.Stat(store.Path("bad"))
+	assert.Error(t, err, "database file must not be created")
 	// Each URL is a new source, so the failure count restarts.
-	if st := store.State("bad"); st.Failures != 1 || !strings.Contains(st.Error, "HTTPS") {
-		t.Errorf("state %+v", st)
-	}
+	st := store.State("bad")
+	assert.Equal(t, 1, st.Failures)
+	assert.Contains(t, st.Error, "HTTPS")
 }
 
 func TestDueAndBackoff(t *testing.T) {
-	if Backoff(1) != 10*time.Minute || Backoff(2) != 20*time.Minute || Backoff(20) != 6*time.Hour {
-		t.Errorf("Backoff: %v %v %v", Backoff(1), Backoff(2), Backoff(20))
-	}
+	assert.Equal(t, 10*time.Minute, Backoff(1))
+	assert.Equal(t, 20*time.Minute, Backoff(2))
+	assert.Equal(t, 6*time.Hour, Backoff(20))
 	srv := newServer(t)
 	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
 	store := newStore(t, srv, now)
 	src := URLSource{URL: srv.URL + "/missing.mmdb"}
-	if !store.Due("m", src) {
-		t.Error("a new database is checked immediately")
-	}
+	assert.True(t, store.Due("m", src), "a new database is checked immediately")
 	store.Update(context.Background(), "m", src, UpdateOptions{})
-	if store.Due("m", src) {
-		t.Error("after a failure, wait for backoff")
-	}
+	assert.False(t, store.Due("m", src), "after a failure, wait for backoff")
 	store.Now = func() time.Time { return now.Add(11 * time.Minute) }
-	if !store.Due("m", src) {
-		t.Error("retry after backoff")
-	}
-	if !store.Due("m", URLSource{URL: srv.URL + "/other.mmdb"}) {
-		t.Error("a changed source is checked immediately")
-	}
+	assert.True(t, store.Due("m", src), "retry after backoff")
+	assert.True(t, store.Due("m", URLSource{URL: srv.URL + "/other.mmdb"}), "a changed source is checked immediately")
 }
 
 func TestPruneRemovesOnlyManagedFiles(t *testing.T) {
@@ -466,37 +424,35 @@ func TestPruneRemovesOnlyManagedFiles(t *testing.T) {
 	srv.files["/a.mmdb"] = raw
 	store := newStore(t, srv, time.Now())
 	for _, id := range []string{"keep", "gone"} {
-		if _, err := store.Update(context.Background(), id, URLSource{URL: srv.URL + "/a.mmdb"}, UpdateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+		_, err := store.Update(context.Background(), id, URLSource{URL: srv.URL + "/a.mmdb"}, UpdateOptions{})
+		require.NoError(t, err)
 	}
 	foreign := filepath.Join(store.Dir, "user.mmdb")
 	os.WriteFile(foreign, raw, 0o644)
 	store.Prune(map[string]bool{"keep": true})
 	for path, want := range map[string]bool{store.Path("keep"): true, store.Path("gone"): false, foreign: true} {
-		if _, err := os.Stat(path); (err == nil) != want {
-			t.Errorf("%s: exists=%v, want %v", path, err == nil, want)
-		}
+		_, err := os.Stat(path)
+		assert.Equal(t, want, err == nil, "%s: exists", path)
 	}
 }
 
 func TestBuiltinsAreHTTPS(t *testing.T) {
 	seen := map[string]bool{}
 	for _, b := range Builtins {
-		if b.ID == "" || seen[b.ID] || b.Source == nil || b.License == "" {
-			t.Errorf("builtin %+v", b)
-		}
+		assert.NotEmpty(t, b.ID, "builtin %+v", b)
+		assert.False(t, seen[b.ID], "builtin %+v", b)
+		assert.NotNil(t, b.Source, "builtin %+v", b)
+		assert.NotEmpty(t, b.License, "builtin %+v", b)
 		seen[b.ID] = true
-		if u, ok := b.Source.(URLSource); ok && !strings.HasPrefix(u.URL, "https://") {
-			t.Errorf("%s: %s", b.ID, u.URL)
+		if u, ok := b.Source.(URLSource); ok {
+			assert.True(t, strings.HasPrefix(u.URL, "https://"), "%s: %s", b.ID, u.URL)
 		}
 	}
 }
 
 func TestFlag(t *testing.T) {
-	if Flag("ru") != "🇷🇺" || Flag("") != "" {
-		t.Errorf("Flag: %q", Flag("ru"))
-	}
+	assert.Equal(t, "🇷🇺", Flag("ru"))
+	assert.Equal(t, "", Flag(""))
 }
 
 // Skipped tar entries count against the decompression limit too.
@@ -514,9 +470,8 @@ func TestUnpackBoundsSkippedEntries(t *testing.T) {
 	srv := newServer(t)
 	srv.files["/db.tar.gz"] = gzipped(b.Bytes())
 	store := newStore(t, srv, time.Now())
-	if _, err := store.Update(context.Background(), "big", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{}); err == nil || !strings.Contains(err.Error(), "size limit") {
-		t.Fatalf("want size limit error, got %v", err)
-	}
+	_, err := store.Update(context.Background(), "big", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{})
+	require.ErrorContains(t, err, "size limit")
 }
 
 // State may contain tokens from custom URLs, so only the owner can read it.
@@ -527,13 +482,11 @@ func TestStateIsOwnerOnly(t *testing.T) {
 	store := newStore(t, srv, time.Now())
 	os.MkdirAll(store.Dir, 0o755)
 	os.WriteFile(filepath.Join(store.Dir, "a.json.tmp"), nil, 0o644) // left by an interrupted write
-	if _, err := store.Update(context.Background(), "a", URLSource{URL: srv.URL + "/a.mmdb?token=secret"}, UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := store.Update(context.Background(), "a", URLSource{URL: srv.URL + "/a.mmdb?token=secret"}, UpdateOptions{})
+	require.NoError(t, err)
 	fi, err := os.Stat(filepath.Join(store.Dir, "a.json"))
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("state mode %v %v", fi.Mode().Perm(), err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
 }
 
 func TestUpdatePublicationGuardKeepsLastGood(t *testing.T) {
@@ -542,9 +495,8 @@ func TestUpdatePublicationGuardKeepsLastGood(t *testing.T) {
 	srv.files["/new.mmdb"], _ = os.ReadFile(writeDB(t, map[string]string{"8.0.0.0/8": "DE"}))
 	store := newStore(t, srv, time.Now())
 	old := URLSource{URL: srv.URL + "/old.mmdb"}
-	if _, err := store.Update(t.Context(), "db", old, UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := store.Update(t.Context(), "db", old, UpdateOptions{})
+	require.NoError(t, err)
 	before := store.State("db")
 	next := URLSource{URL: srv.URL + "/new.mmdb"}
 	for _, cancelDuringCommit := range []bool{false, true} {
@@ -559,18 +511,14 @@ func TestUpdatePublicationGuardKeepsLastGood(t *testing.T) {
 		}}
 		changed, err := store.Update(ctx, "db", next, opt)
 		cancel(nil)
-		if changed || !errors.Is(err, stale) {
-			t.Fatalf("changed=%t err=%v, want stale error", changed, err)
-		}
+		require.False(t, changed)
+		require.ErrorIs(t, err, stale)
 		got, err := os.ReadFile(store.Path("db"))
-		if err != nil || !bytes.Equal(got, srv.files["/old.mmdb"]) || store.State("db") != before {
-			t.Fatalf("superseded attempt changed the last good database or state: %v", err)
-		}
-		if _, err := os.Stat(store.Path("db") + ".tmp"); !os.IsNotExist(err) {
-			t.Fatalf("staging file was not removed: %v", err)
-		}
+		require.NoError(t, err)
+		require.Equal(t, srv.files["/old.mmdb"], got, "superseded attempt changed the last good database")
+		require.Equal(t, before, store.State("db"), "superseded attempt changed state")
+		_, err = os.Stat(store.Path("db") + ".tmp")
+		require.ErrorIs(t, err, os.ErrNotExist, "staging file was not removed")
 	}
-	if got := srv.hits["/new.mmdb"]; got != 2 {
-		t.Fatalf("stale candidates were not downloaded before publication: %d", got)
-	}
+	require.Equal(t, 2, srv.hits["/new.mmdb"], "stale candidates were not downloaded before publication")
 }

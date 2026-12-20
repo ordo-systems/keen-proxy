@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestBackgroundVictimKeepsLiveClientInOverflow(t *testing.T) {
@@ -19,37 +21,31 @@ func TestBackgroundVictimKeepsLiveClientInOverflow(t *testing.T) {
 	now = start.Add(time.Second)
 	c.Observe(protected, answer(protected+". 60 IN A "+reserveIP), "observed")
 	before, ok := recordNamed(c.Snapshot([]string{protected}), protected)
-	if !ok || len(before.Addresses) != maxAddresses || !before.OpeningAt.Equal(start.Add(2*time.Second)) {
-		t.Fatal("fixture did not fill the visible slots and reserve a longer-lived client address")
-	}
-	if _, visible := addressExpiry(before, reserveIP); visible {
-		t.Fatal("reserve address was visible before the slots expired")
-	}
+	require.True(t, ok, "fixture did not fill the visible slots and reserve a longer-lived client address")
+	require.Len(t, before.Addresses, maxAddresses, "fixture did not fill the visible slots and reserve a longer-lived client address")
+	require.True(t, before.OpeningAt.Equal(start.Add(2*time.Second)), "fixture did not fill the visible slots and reserve a longer-lived client address")
+	_, visible := addressExpiry(before, reserveIP)
+	require.False(t, visible, "reserve address was visible before the slots expired")
 
 	// The visible client horizons expire before any pruning read promotes the
 	// longer-lived observation. The protected name is older than every filler.
 	now = start.Add(2 * time.Second)
 	fillResolved(c, MaxRecords-1)
 	res, ok := c.Reserve(probe, true)
-	if !ok || !res.TakesSlot() {
-		t.Fatal("full cache refused the probe despite eligible alternatives")
-	}
-	if _, stored := c.CommitAttempt(res, nil, "synthetic failure", now); !stored {
-		t.Fatal("admitted attempt did not commit")
-	}
+	require.True(t, ok, "full cache refused the probe despite eligible alternatives")
+	require.True(t, res.TakesSlot(), "full cache refused the probe despite eligible alternatives")
+	_, stored := c.CommitAttempt(res, nil, "synthetic failure", now)
+	require.True(t, stored, "admitted attempt did not commit")
 	records := c.Snapshot([]string{protected, probe, "n00000.test"})
 	protectedRecord, ok := recordNamed(records, protected)
-	if !ok {
-		t.Fatalf("overflow-only protected name %q was evicted", protected)
-	}
-	if expiry, visible := addressExpiry(protectedRecord, reserveIP); !visible || !expiry.Equal(start.Add(61*time.Second)) {
-		t.Fatalf("surviving reserve address: visible=%v, expiry=%v; want original expiry %v", visible, expiry, start.Add(61*time.Second))
-	}
-	stored, ok := recordNamed(records, probe)
-	if !ok || stored.Error != "synthetic failure" || c.Size() != MaxRecords {
-		t.Fatalf("probe result or bounded size changed: result=%+v, size=%d", stored, c.Size())
-	}
-	if _, ok := recordNamed(records, "n00000.test"); ok {
-		t.Fatal("first eligible tied record was not evicted")
-	}
+	require.True(t, ok, "overflow-only protected name %q was evicted", protected)
+	expiry, visible := addressExpiry(protectedRecord, reserveIP)
+	require.True(t, visible, "surviving reserve address not visible")
+	require.True(t, expiry.Equal(start.Add(61*time.Second)), "surviving reserve address expiry=%v, want original expiry %v", expiry, start.Add(61*time.Second))
+	storedRec, ok := recordNamed(records, probe)
+	require.True(t, ok, "probe result missing")
+	require.Equal(t, "synthetic failure", storedRec.Error, "probe result changed: %+v", storedRec)
+	require.Equal(t, MaxRecords, c.Size(), "bounded size changed")
+	_, ok = recordNamed(records, "n00000.test")
+	require.False(t, ok, "first eligible tied record was not evicted")
 }

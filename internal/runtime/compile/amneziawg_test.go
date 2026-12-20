@@ -8,6 +8,8 @@ import (
 
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
@@ -18,39 +20,41 @@ const compileAWGProfile = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAA
 func TestAmneziaWGCompilerPreservesConsumerValues(t *testing.T) {
 	c := &model.Config{Connections: []model.Connection{{ID: "awg-stable", Type: model.ConnAmneziaWG, AmneziaWG: compileAWGProfile}}}
 	out, err := connections(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.outbounds) != 0 || len(out.endpoints) != 1 {
-		t.Fatalf("incorrect endpoint placement: %#v", out)
-	}
-	if out.hosts["awg-stable"] != "2001:db8::1" || len(out.servers) != 0 {
-		t.Fatalf("IPv6 peer must be tracked without an IPv4 bypass: %#v", out)
-	}
+	require.NoError(t, err)
+	require.Empty(t, out.outbounds, "incorrect endpoint placement: %#v", out)
+	require.Len(t, out.endpoints, 1, "incorrect endpoint placement: %#v", out)
+	assert.Equal(t, "2001:db8::1", out.hosts["awg-stable"], "IPv6 peer must be tracked without an IPv4 bypass: %#v", out)
+	assert.Empty(t, out.servers, "IPv6 peer must be tracked without an IPv4 bypass: %#v", out)
 	raw, err := json.Marshal(map[string]any{"endpoints": out.endpoints})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	options, err := sjson.UnmarshalExtendedContext[option.Options](engine.Context(context.Background()), raw)
-	if err != nil {
-		t.Fatalf("consumer rejected endpoint: %v", err)
-	}
-	if len(options.Endpoints) != 1 || options.Endpoints[0].Tag != "awg-stable" {
-		t.Fatal("stable tag lost")
-	}
-	wg := options.Endpoints[0].Options.(*option.WireGuardEndpointOptions)
-	if wg.Jc != 3 || wg.S4 != 12 || string(wg.H1) != "100-110" || wg.I1 != "<b 0xAbCd><r 12>" || string(wg.ContentPaddingAddition) != "0-10" || !wg.RandomTrailers || !wg.DisableCookies || wg.HeaderProtectionKey == "" || string(wg.RekeyAfterTime) != "100-120" || string(wg.RekeyTimeout) != "3-7" || string(wg.RejectAfterTime) != "150-180" || string(wg.KeepaliveTimeout) != "5-15" || string(wg.MaxHandshakeAttempts) != "15-20" {
-		t.Fatalf("consumer lost AWG values: %#v", wg)
-	}
-	if wg.MTU != 1280 || len(wg.Address) != 2 || len(wg.Peers) != 1 || wg.Peers[0].PreSharedKey == "" || len(wg.Peers[0].AllowedIPs) != 2 || string(wg.Peers[0].PersistentKeepaliveInterval) != "25-35" {
-		t.Fatalf("consumer lost WG values: %#v", wg)
-	}
-	if strings.Contains(string(raw), "9.9.9.9") || strings.Contains(string(raw), "[Interface]") {
-		t.Fatal("profile metadata/text leaked into endpoint")
-	}
-	if c.Connections[0].AmneziaWG != compileAWGProfile {
-		t.Fatal("compiler mutated profile")
-	}
+	require.NoError(t, err, "consumer rejected endpoint")
+	require.Len(t, options.Endpoints, 1, "stable tag lost")
+	require.Equal(t, "awg-stable", options.Endpoints[0].Tag, "stable tag lost")
+	wg, ok := options.Endpoints[0].Options.(*option.WireGuardEndpointOptions)
+	require.True(t, ok)
+	assert.Equal(t, uint32(3), wg.Jc)
+	assert.Equal(t, uint32(12), wg.S4)
+	assert.Equal(t, "100-110", string(wg.H1))
+	assert.Equal(t, "<b 0xAbCd><r 12>", wg.I1)
+	assert.Equal(t, "0-10", string(wg.ContentPaddingAddition))
+	assert.True(t, wg.RandomTrailers)
+	assert.True(t, wg.DisableCookies)
+	assert.NotEmpty(t, wg.HeaderProtectionKey)
+	assert.Equal(t, "100-120", string(wg.RekeyAfterTime))
+	assert.Equal(t, "3-7", string(wg.RekeyTimeout))
+	assert.Equal(t, "150-180", string(wg.RejectAfterTime))
+	assert.Equal(t, "5-15", string(wg.KeepaliveTimeout))
+	assert.Equal(t, "15-20", string(wg.MaxHandshakeAttempts))
+	assert.Equal(t, uint32(1280), wg.MTU)
+	assert.Len(t, wg.Address, 2)
+	require.Len(t, wg.Peers, 1)
+	assert.NotEmpty(t, wg.Peers[0].PreSharedKey)
+	assert.Len(t, wg.Peers[0].AllowedIPs, 2)
+	assert.Equal(t, "25-35", string(wg.Peers[0].PersistentKeepaliveInterval))
+	assert.NotContains(t, string(raw), "9.9.9.9", "profile metadata/text leaked into endpoint")
+	assert.NotContains(t, string(raw), "[Interface]", "profile metadata/text leaked into endpoint")
+	assert.Equal(t, compileAWGProfile, c.Connections[0].AmneziaWG, "compiler mutated profile")
 }
 
 func TestTunnelRuntimeLimitsWireGuardReceiveBatch(t *testing.T) {
@@ -61,29 +65,22 @@ func TestTunnelRuntimeLimitsWireGuardReceiveBatch(t *testing.T) {
 		cfg := &model.Config{Connections: []model.Connection{c}}
 		cfg.Defaults()
 		out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		options, err := sjson.UnmarshalExtendedContext[option.Options](engine.Context(context.Background()), out.SingBox)
-		if err != nil {
-			t.Fatalf("%s: engine rejected configuration: %v", c.ID, err)
-		}
-		if options.LX == nil || options.LX.WG == nil || options.LX.WG.Buffers == nil ||
-			options.LX.WG.Buffers.ReadDatagramCount == nil || *options.LX.WG.Buffers.ReadDatagramCount != 32 {
-			t.Fatalf("%s: engine did not receive the 32-datagram limit", c.ID)
-		}
+		require.NoError(t, err, "%s: engine rejected configuration", c.ID)
+		require.NotNil(t, options.LX, "%s: engine did not receive the 32-datagram limit", c.ID)
+		require.NotNil(t, options.LX.WG, "%s: engine did not receive the 32-datagram limit", c.ID)
+		require.NotNil(t, options.LX.WG.Buffers, "%s: engine did not receive the 32-datagram limit", c.ID)
+		require.NotNil(t, options.LX.WG.Buffers.ReadDatagramCount, "%s: engine did not receive the 32-datagram limit", c.ID)
+		assert.Equal(t, 32, *options.LX.WG.Buffers.ReadDatagramCount, "%s: engine did not receive the 32-datagram limit", c.ID)
 	}
 }
 
 func TestAmneziaWGCompilerRejectsInvalidProfile(t *testing.T) {
 	for _, profile := range []string{"", strings.Replace(compileAWGProfile, "Jc = 3", "Jc = -1", 1), compileAWGProfile + "[Peer]\n", strings.Replace(compileAWGProfile, "MTU = 1280", "PostUp = PRIVATE-hook", 1)} {
 		_, err := connections(&model.Config{Connections: []model.Connection{{ID: "bad-awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}})
-		if err == nil || !strings.Contains(err.Error(), `connection "bad-awg"`) {
-			t.Fatalf("invalid connection error: %v", err)
-		}
-		if strings.Contains(err.Error(), "PRIVATE-hook") {
-			t.Fatal("error leaked profile")
-		}
+		require.ErrorContains(t, err, `connection "bad-awg"`)
+		assert.NotContains(t, err.Error(), "PRIVATE-hook", "error leaked profile")
 	}
 }
 
@@ -91,14 +88,11 @@ func TestAmneziaWGCompilerCollectsHostnameAndIPv4(t *testing.T) {
 	for _, host := range []string{"vpn.example", "203.0.113.9"} {
 		profile := strings.Replace(compileAWGProfile, "[2001:db8::1]", host, 1)
 		out, err := connections(&model.Config{Connections: []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out.hosts["awg"] != host {
-			t.Fatal("hostname not collected")
-		}
-		if host == "203.0.113.9" && (len(out.servers) != 1 || out.servers[0].String() != host) {
-			t.Fatal("IPv4 bypass not collected")
+		require.NoError(t, err)
+		assert.Equal(t, host, out.hosts["awg"], "hostname not collected")
+		if host == "203.0.113.9" {
+			require.Len(t, out.servers, 1, "IPv4 bypass not collected")
+			assert.Equal(t, host, out.servers[0].String(), "IPv4 bypass not collected")
 		}
 	}
 }

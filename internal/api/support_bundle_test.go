@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -18,6 +17,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const bundlePath = "/api/diagnostics/bundle"
@@ -36,35 +37,26 @@ func (d bundleStatusFixture) Status(ctx context.Context) daemon.Status {
 func TestSupportBundleAuthorization(t *testing.T) {
 	s, _ := newServer()
 	h := s.Handler()
-	if got := do(t, h, "GET", bundlePath, "", "", lan).Code; got != http.StatusUnauthorized {
-		t.Errorf("unauthenticated status = %d", got)
-	}
-	if got := do(t, h, "GET", bundlePath, "", s.Token, "8.8.8.8:1234").Code; got != http.StatusForbidden {
-		t.Errorf("non-LAN status = %d", got)
-	}
+	assert.Equal(t, http.StatusUnauthorized, do(t, h, "GET", bundlePath, "", "", lan).Code, "unauthenticated status")
+	assert.Equal(t, http.StatusForbidden, do(t, h, "GET", bundlePath, "", s.Token, "8.8.8.8:1234").Code, "non-LAN status")
 }
 
 func readSupportBundle(t *testing.T, s *Server) map[string]string {
 	t.Helper()
 	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
-	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/zip" || w.Header().Get("Cache-Control") != "no-store" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") {
-		t.Fatalf("unexpected download: %d %v", w.Code, w.Header())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "unexpected download: %v", w.Header())
+	require.Equal(t, "application/zip", w.Header().Get("Content-Type"), "unexpected download: %v", w.Header())
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "unexpected download: %v", w.Header())
+	require.True(t, strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;"), "unexpected download: %v", w.Header())
 	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	files := map[string]string{}
 	for _, f := range z.File {
 		r, err := f.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		raw, err := io.ReadAll(r)
 		r.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		files[f.Name] = string(raw)
 	}
 	return files
@@ -85,9 +77,7 @@ func TestSupportBundlePreservesDNSUDPFallbackEventsWithoutPrivateDetails(t *test
 	files := readSupportBundle(t, s)
 	for name, data := range files {
 		for _, private := range []string{"10.20.0.54", "private-query.example", "private-resolver.example"} {
-			if strings.Contains(data, private) {
-				t.Errorf("%s exposes %q", name, private)
-			}
+			assert.NotContains(t, data, private, "%s exposes %q", name, private)
 		}
 	}
 	details := map[string]string{
@@ -97,18 +87,15 @@ func TestSupportBundlePreservesDNSUDPFallbackEventsWithoutPrivateDetails(t *test
 	dec := json.NewDecoder(strings.NewReader(files["journals/audit.jsonl"]))
 	for dec.More() {
 		var event journal.Entry
-		if err := dec.Decode(&event); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, dec.Decode(&event))
 		want, ok := details[event.Action]
-		if !ok || event.Actor != "dns" || event.Target != "dns" || event.Details != want {
-			t.Fatalf("unexpected support event: %+v", event)
-		}
+		require.True(t, ok, "unexpected support event: %+v", event)
+		require.Equal(t, "dns", event.Actor, "unexpected support event: %+v", event)
+		require.Equal(t, "dns", event.Target, "unexpected support event: %+v", event)
+		require.Equal(t, want, event.Details, "unexpected support event: %+v", event)
 		delete(details, event.Action)
 	}
-	if len(details) != 0 {
-		t.Fatalf("missing support events: %v", details)
-	}
+	require.Empty(t, details, "missing support events")
 }
 
 func TestSupportBundleInterceptionBypass(t *testing.T) {
@@ -135,9 +122,7 @@ func TestSupportBundleInterceptionBypass(t *testing.T) {
 			files := readSupportBundle(t, s)
 			for name, data := range files {
 				for _, value := range []string{"private-", "192.0.2.", "198.51.100.", "203.0.113."} {
-					if strings.Contains(data, value) {
-						t.Errorf("%s exposes %q", name, value)
-					}
+					assert.NotContains(t, data, value, "%s exposes %q", name, value)
 				}
 			}
 			var cfg struct {
@@ -147,13 +132,11 @@ func TestSupportBundleInterceptionBypass(t *testing.T) {
 				} `json:"lan"`
 				Bypass map[string]any `json:"interception_bypass"`
 			}
-			if err := json.Unmarshal([]byte(files["config.json"]), &cfg); err != nil {
-				t.Fatal(err)
-			}
-			if cfg.LAN.Interface == "" || len(cfg.LAN.AdditionalInterfaces) != 1 ||
-				cfg.LAN.AdditionalInterfaces[0] == "" || cfg.LAN.AdditionalInterfaces[0] == cfg.LAN.Interface {
-				t.Fatalf("invalid LAN aliases: %+v", cfg.LAN)
-			}
+			require.NoError(t, json.Unmarshal([]byte(files["config.json"]), &cfg))
+			require.NotEmpty(t, cfg.LAN.Interface, "invalid LAN aliases: %+v", cfg.LAN)
+			require.Len(t, cfg.LAN.AdditionalInterfaces, 1, "invalid LAN aliases: %+v", cfg.LAN)
+			require.NotEmpty(t, cfg.LAN.AdditionalInterfaces[0], "invalid LAN aliases: %+v", cfg.LAN)
+			require.NotEqual(t, cfg.LAN.Interface, cfg.LAN.AdditionalInterfaces[0], "invalid LAN aliases: %+v", cfg.LAN)
 			want := map[string]any{"rule_count": float64(0), "rules": []any{}}
 			if tc.name == "configured" {
 				want = map[string]any{"rule_count": float64(4), "rules": []any{
@@ -163,9 +146,7 @@ func TestSupportBundleInterceptionBypass(t *testing.T) {
 					map[string]any{"enabled": false, "interface": "", "protocols": []any{}},
 				}}
 			}
-			if !reflect.DeepEqual(cfg.Bypass, want) {
-				t.Errorf("interception_bypass = %#v; want %#v", cfg.Bypass, want)
-			}
+			assert.Equal(t, want, cfg.Bypass, "interception_bypass")
 		})
 	}
 }
@@ -204,9 +185,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.journals[journal.Routes].Add(e)
 	// Seed retained history in the backup and reopen for current entries.
 	d.journals[journal.Routes].Close()
-	if err := os.Rename(path, path+".1"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Rename(path, path+".1"))
 	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 2})
 	defer d.journals[journal.Routes].Close()
 	e.Time = time.Now()
@@ -220,74 +199,67 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
 	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
 	d.journals[journal.System].AddConnectionError(netip.MustParseAddr("192.0.2.10"), "connection: open connection to 203.0.113.22:22 using outbound/direct[direct]: certificate error")
-	if page := d.journals[journal.System].Find(journal.Query{Text: "192.0.2.10"}, nil); len(page.Entries) != 1 {
-		t.Fatal("expected the client diagnostic in the System panel before export")
-	}
+	require.Len(t, d.journals[journal.System].Find(journal.Query{Text: "192.0.2.10"}, nil).Entries, 1, "expected the client diagnostic in the System panel before export")
 	archives := []map[string]string{readSupportBundle(t, s), readSupportBundle(t, s)}
 	var previous string
 	for _, files := range archives {
 		for _, name := range []string{"README.txt", "config.json", "status.json", "journals/routes.jsonl", "journals/audit.jsonl", "journals/system.jsonl"} {
-			if files[name] == "" {
-				t.Errorf("missing %s", name)
-			}
+			assert.NotEmpty(t, files[name], "missing %s", name)
 		}
 		var status struct {
 			Build struct {
 				Arch string `json:"arch"`
 			} `json:"build"`
 		}
-		if err := json.Unmarshal([]byte(files["status.json"]), &status); err != nil || status.Build.Arch != runtime.GOARCH {
-			t.Errorf("archive missing build identity: %s", files["status.json"])
+		if assert.NoError(t, json.Unmarshal([]byte(files["status.json"]), &status), "archive missing build identity: %s", files["status.json"]) {
+			assert.Equal(t, runtime.GOARCH, status.Build.Arch, "archive missing build identity: %s", files["status.json"])
 		}
 		for name, data := range files {
 			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
 				"203.0.113.9", "vless://", "example.net", `"client_name"`, source4, source6, "192.0.2.10", "certificate error"} {
-				if strings.Contains(data, secret) {
-					t.Errorf("%s contains raw value %q", name, secret)
-				}
+				assert.NotContains(t, data, secret, "%s contains raw value %q", name, secret)
 			}
 		}
 		var config struct{ Groups []map[string]any }
-		if err := json.Unmarshal([]byte(files["config.json"]), &config); err != nil || len(config.Groups) != 5 {
-			t.Fatalf("invalid archived groups: %v", err)
-		}
+		require.NoError(t, json.Unmarshal([]byte(files["config.json"]), &config))
+		require.Len(t, config.Groups, 5, "invalid archived groups")
 		available, stale, whole, inactive := config.Groups[1], config.Groups[2], config.Groups[3], config.Groups[4]
-		if available["pinned"] != true || available["pin_blocked"] != false ||
-			stale["pinned"] != true || stale["pin_blocked"] != true ||
-			inactive["pinned"] != true || inactive["pin_blocked"] != false ||
-			whole["pinned"] != nil || whole["pin_blocked"] != nil ||
-			whole["target"] == nil || available["target"] != whole["target"] || stale["target"] != whole["target"] {
-			t.Errorf("incorrect preset pin state in config.json: %v", config.Groups)
-		}
+		assert.Equal(t, true, available["pinned"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, false, available["pin_blocked"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, true, stale["pinned"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, true, stale["pin_blocked"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, true, inactive["pinned"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, false, inactive["pin_blocked"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Nil(t, whole["pinned"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Nil(t, whole["pin_blocked"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.NotNil(t, whole["target"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, whole["target"], available["target"], "incorrect preset pin state in config.json: %v", config.Groups)
+		assert.Equal(t, whole["target"], stale["target"], "incorrect preset pin state in config.json: %v", config.Groups)
 		routeLines := strings.Split(strings.TrimSpace(files["journals/routes.jsonl"]), "\n")
-		if len(routeLines) != 3 {
-			t.Fatalf("expected rotated and current routes, got %d", len(routeLines))
-		}
+		require.Len(t, routeLines, 3, "expected rotated and current routes")
 		var first, second, blocked journal.Entry
-		if json.Unmarshal([]byte(routeLines[0]), &first) != nil || json.Unmarshal([]byte(routeLines[1]), &second) != nil ||
-			json.Unmarshal([]byte(routeLines[2]), &blocked) != nil {
-			t.Fatal("invalid JSONL")
-		}
-		if blocked.Network != "dns" || blocked.Outbound != "block" || blocked.Rule != "DNS blocked" || blocked.Host != first.Host {
-			t.Errorf("DNS blocking context missing: %+v", blocked)
-		}
-		if first.Rule != "DNS IP fallback: "+second.Rule || !strings.Contains(files["config.json"], second.Rule) {
-			t.Errorf("DNS IP fallback context missing: %+v %+v", first, second)
-		}
-		if first.Client == "" || first.Client != second.Client || first.Outbound == "" || first.Outbound == previous ||
-			first.DestinationPort != 443 || first.Network != "tcp" || first.Time.After(time.Now().Add(-48*time.Hour)) ||
-			!strings.Contains(files["config.json"], first.Outbound) {
-			t.Errorf("routing correlation or anonymization failed: %+v %+v", first, second)
-		}
+		require.NoError(t, json.Unmarshal([]byte(routeLines[0]), &first), "invalid JSONL")
+		require.NoError(t, json.Unmarshal([]byte(routeLines[1]), &second), "invalid JSONL")
+		require.NoError(t, json.Unmarshal([]byte(routeLines[2]), &blocked), "invalid JSONL")
+		assert.Equal(t, "dns", blocked.Network, "DNS blocking context: %+v", blocked)
+		assert.Equal(t, "block", blocked.Outbound, "DNS blocking context: %+v", blocked)
+		assert.Equal(t, "DNS blocked", blocked.Rule, "DNS blocking context: %+v", blocked)
+		assert.Equal(t, first.Host, blocked.Host, "DNS blocking context: %+v", blocked)
+		assert.Equal(t, "DNS IP fallback: "+second.Rule, first.Rule, "DNS IP fallback context: %+v %+v", first, second)
+		assert.Contains(t, files["config.json"], second.Rule, "DNS IP fallback context: %+v %+v", first, second)
+		assert.NotEmpty(t, first.Client, "routing correlation: %+v %+v", first, second)
+		assert.Equal(t, second.Client, first.Client, "routing correlation: %+v %+v", first, second)
+		assert.NotEmpty(t, first.Outbound, "routing correlation: %+v %+v", first, second)
+		assert.NotEqual(t, previous, first.Outbound, "routing correlation: %+v %+v", first, second)
+		assert.Equal(t, uint16(443), first.DestinationPort, "routing correlation: %+v %+v", first, second)
+		assert.Equal(t, "tcp", first.Network, "routing correlation: %+v %+v", first, second)
+		assert.False(t, first.Time.After(time.Now().Add(-48*time.Hour)), "routing correlation: %+v %+v", first, second)
+		assert.Contains(t, files["config.json"], first.Outbound, "routing correlation: %+v %+v", first, second)
 		previous = first.Outbound
-		if lines := strings.Count(files["journals/system.jsonl"], "\n"); lines != 2 {
-			t.Errorf("expected only the two ordinary System records, got %d", lines)
-		}
-		if !strings.Contains(files["journals/audit.jsonl"], "Configuration rejected") ||
-			!strings.Contains(files["journals/system.jsonl"], "timeout") ||
-			!strings.Contains(files["journals/system.jsonl"], "journal persistence paused: out of storage") ||
-			!strings.Contains(files["journals/system.jsonl"], `"count":4`) {
-			t.Errorf("diagnostic event classes missing")
-		}
+		assert.Equal(t, 2, strings.Count(files["journals/system.jsonl"], "\n"), "expected only the two ordinary System records")
+		assert.Contains(t, files["journals/audit.jsonl"], "Configuration rejected", "diagnostic event classes missing")
+		assert.Contains(t, files["journals/system.jsonl"], "timeout", "diagnostic event classes missing")
+		assert.Contains(t, files["journals/system.jsonl"], "journal persistence paused: out of storage", "diagnostic event classes missing")
+		assert.Contains(t, files["journals/system.jsonl"], `"count":4`, "diagnostic event classes missing")
 	}
 }

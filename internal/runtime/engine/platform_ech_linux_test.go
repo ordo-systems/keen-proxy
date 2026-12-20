@@ -30,6 +30,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -85,13 +86,9 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	if iptables == "" && restore == "" {
 		t.Skip("requires the native platform container")
 	}
-	if !filepath.IsAbs(iptables) || !filepath.IsAbs(restore) {
-		t.Fatal("native iptables and iptables-restore paths are required")
-	}
+	require.True(t, filepath.IsAbs(iptables) && filepath.IsAbs(restore), "native iptables and iptables-restore paths are required")
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "origin.der")
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -103,16 +100,14 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	}
 	origin := inNamespace("wan", "origin")
 	origin.Stdout, origin.Stderr = os.Stdout, os.Stderr
-	if err := origin.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, origin.Start())
 	originDone := make(chan error, 1)
 	go func() { originDone <- origin.Wait(); close(originDone) }()
 	t.Cleanup(func() { _ = origin.Process.Kill(); <-originDone })
 	waitPlatformECH(t, ctx, "WAN DNS and TLS listeners", func() error {
 		select {
 		case err := <-originDone:
-			t.Fatalf("WAN fixture exited before readiness: %v", err)
+			require.FailNowf(t, "WAN fixture exited before readiness", "%v", err)
 		default:
 		}
 		_, err := os.Stat(certPath)
@@ -135,22 +130,14 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		cfg.GeoIP.Databases[i].Enabled = false
 	}
 	raw, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configPath, raw, 0o600))
+	require.NoError(t, os.WriteFile(tokenPath, []byte(token+"\n"), 0o600))
 	done := startPlatformDetourDaemon(t, dir, configPath, iptables, restore)
 	probeLAN := func(role string) []byte {
 		t.Helper()
 		out, err := inNamespace("lan", role).CombinedOutput()
-		if err != nil {
-			t.Fatalf("LAN DNS/TLS probe (%s): %v\n%s", role, err, out)
-		}
+		require.NoError(t, err, "LAN DNS/TLS probe (%s)\n%s", role, out)
 		t.Logf("%s", out)
 		return out
 	}
@@ -185,7 +172,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	waitPlatformECH(t, ctx, "active interception", func() error {
 		select {
 		case <-done:
-			t.Fatal("daemon exited before activating interception")
+			require.FailNow(t, "daemon exited before activating interception")
 		default:
 		}
 		var status struct {
@@ -215,9 +202,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 				probes = append(probes, [3]string(fields[1:]))
 			}
 		}
-		if want := len(platformECHOrders) * len(platformECHNames); len(probes) != want {
-			t.Fatalf("got %d TLS probes, want %d", len(probes), want)
-		}
+		require.Len(t, probes, len(platformECHOrders)*len(platformECHNames), "TLS probes")
 		var routes []journal.Entry
 		waitPlatformECH(t, ctx, "a route for each TLS probe", func() error {
 			var page struct{ Entries []journal.Entry }
@@ -232,16 +217,14 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 			}
 			return nil
 		})
-		if len(routes) != len(probes) {
-			t.Fatalf("got %d TLS routes for %d probes: %+v", len(routes), len(probes), routes)
-		}
+		require.Len(t, routes, len(probes), "TLS routes: %+v", routes)
 		slices.SortFunc(routes, func(a, b journal.Entry) int { return cmp.Compare(a.ID, b.ID) })
 		for i, probe := range probes {
 			row := routes[i]
-			if platformECHHost(t, row.Client) != platformECHHost(t, probe[1]) || row.Outbound != probe[2] {
-				t.Fatalf("probe %d, %s from %s: route from %s (host %q) used %q, want %q",
-					i+1, probe[0], probe[1], row.Client, row.Host, row.Outbound, probe[2])
-			}
+			require.Equal(t, platformECHHost(t, probe[1]), platformECHHost(t, row.Client),
+				"probe %d, %s from %s: route from %s (host %q)", i+1, probe[0], probe[1], row.Client, row.Host)
+			require.Equal(t, probe[2], row.Outbound,
+				"probe %d, %s from %s: route from %s (host %q)", i+1, probe[0], probe[1], row.Client, row.Host)
 			if row.Client != probe[1] {
 				t.Logf("probe %d, %s: the kernel changed source %s to %s after REDIRECT", i+1, probe[0], probe[1], row.Client)
 			}
@@ -252,20 +235,13 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	t.Log("same IPv4: each rule-matched TLS connection used its explicit route; each unrelated name kept real TLS ECH and used Direct")
 
 	var applied model.Config
-	if err := apiRequest(http.MethodGet, "config", nil, &applied); err != nil {
-		t.Fatal(err)
-	}
-	if len(applied.Groups) != 1 || applied.Groups[0].Name != "ECH route" {
-		t.Fatalf("unexpected applied routing rules: %+v", applied.Groups)
-	}
+	require.NoError(t, apiRequest(http.MethodGet, "config", nil, &applied))
+	require.Len(t, applied.Groups, 1, "unexpected applied routing rules: %+v", applied.Groups)
+	require.Equal(t, "ECH route", applied.Groups[0].Name, "unexpected applied routing rules: %+v", applied.Groups)
 	applied.Groups[0].Disabled = true
 	body, err := json.Marshal(applied)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := apiRequest(http.MethodPut, "config", bytes.NewReader(body), nil); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, apiRequest(http.MethodPut, "config", bytes.NewReader(body), nil))
 	checkRoutes(last, probeLAN("lan-disabled"))
 	t.Log("disabling the rule via Apply restores ECH and Direct for the previously matched names")
 }
@@ -274,9 +250,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 func platformECHHost(t *testing.T, address string) string {
 	t.Helper()
 	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		t.Fatalf("client address %q: %v", address, err)
-	}
+	require.NoError(t, err, "client address %q", address)
 	return host
 }
 
@@ -289,7 +263,7 @@ func waitPlatformECH(t *testing.T, ctx context.Context, label string, probe func
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("waiting for %s: %v", label, err)
+			require.FailNowf(t, "wait timed out", "waiting for %s: %v", label, err)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -297,22 +271,16 @@ func waitPlatformECH(t *testing.T, ctx context.Context, label string, probe func
 
 func servePlatformECHOrigin(t *testing.T, certPath string) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	now := time.Now()
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 		DNSNames: []string{"media.routed.test", "unrelated.test", "alias.routed.test", "alias.unrelated.test", "edge.cdn.test", platformECHPublic},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, key.Public(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	echKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ech := platformECHConfig(echKey.PublicKey().Bytes())
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -322,14 +290,10 @@ func servePlatformECHOrigin(t *testing.T, certPath string) {
 		}},
 	}
 	listener, err := tls.Listen("tcp4", net.JoinHostPort(platformECHService, platformECHPort), tlsConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer listener.Close()
 	packetConn, err := net.ListenPacket("udp4", platformECHService+":53")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer packetConn.Close()
 	resolver := dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		m := new(dns.Msg).SetReply(req)
@@ -355,16 +319,12 @@ func servePlatformECHOrigin(t *testing.T, certPath string) {
 		_ = w.WriteMsg(m)
 	})}
 	go func() { _ = resolver.ActivateAndServe() }()
-	if err := os.WriteFile(certPath+".tmp", der, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(certPath+".tmp", certPath); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(certPath+".tmp", der, 0o600))
+	require.NoError(t, os.Rename(certPath+".tmp", certPath))
 	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, r.TLS.ServerName)
 	})}
-	t.Fatal(server.Serve(listener))
+	require.FailNowf(t, "origin server exited", "%v", server.Serve(listener))
 }
 
 func platformECHConfig(publicKey []byte) []byte {
@@ -387,13 +347,9 @@ func platformECHConfig(publicKey []byte) []byte {
 // prints its client socket and expected outbound for the route check.
 func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 	der, err := os.ReadFile(certPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
 	for _, name := range platformECHNames {
@@ -403,8 +359,11 @@ func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 		cache := &platformDNSCache{records: map[platformCacheKey][]dns.RR{}}
 		for _, name := range order.warm {
 			_, flattened := platformECHExpectation(name, ruleEnabled)
-			if answer := cache.lookup(t, name, order.warmType); (len(answer) == 0) != flattened {
-				t.Fatalf("%s question for %s: %v, want empty = %t", dns.TypeToString[order.warmType], name, answer, flattened)
+			answer := cache.lookup(t, name, order.warmType)
+			if flattened {
+				require.Empty(t, answer, "%s question for %s", dns.TypeToString[order.warmType], name)
+			} else {
+				require.NotEmpty(t, answer, "%s question for %s", dns.TypeToString[order.warmType], name)
 			}
 		}
 		for _, name := range order.names {
@@ -425,9 +384,8 @@ func platformECHExchange(t *testing.T, network, name string, rrType uint16) *dns
 	t.Helper()
 	c := dns.Client{Net: network, Timeout: 2 * time.Second}
 	reply, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, rrType), platformECHRouter)
-	if err != nil || reply.Rcode != dns.RcodeSuccess {
-		t.Fatalf("DNS %s %s type %d: %v, %v", network, name, rrType, reply, err)
-	}
+	require.NoError(t, err, "DNS %s %s type %d", network, name, rrType)
+	require.Equal(t, dns.RcodeSuccess, reply.Rcode, "DNS %s %s type %d: %v", network, name, rrType, reply)
 	return reply
 }
 
@@ -447,26 +405,27 @@ func checkPlatformECHReplies(t *testing.T, name string, ruleEnabled bool) {
 	for _, network := range []string{"udp", "tcp"} {
 		for _, rrType := range []uint16{dns.TypeA, dns.TypeHTTPS} {
 			reply := platformECHExchange(t, network, name, rrType)
-			if len(reply.Answer) != wantLen {
-				t.Fatalf("%s type %d via %s: %d answers, want %d: %v", name, rrType, network, len(reply.Answer), wantLen, reply)
-			}
+			require.Len(t, reply.Answer, wantLen, "%s type %d via %s: %v", name, rrType, network, reply)
 			rr := reply.Answer[wantLen-1]
-			if rr.Header().Name != wantOwner {
-				t.Fatalf("%s type %d via %s: owner %s, want %s", name, rrType, network, rr.Header().Name, wantOwner)
-			}
-			if address, ok := rr.(*dns.A); rrType == dns.TypeA && (!ok || address.A.String() != platformECHService) {
-				t.Fatalf("%s did not resolve to the shared address: %v", name, rr)
-			}
-			if rrType != dns.TypeHTTPS {
+			require.Equal(t, wantOwner, rr.Header().Name, "%s type %d via %s", name, rrType, network)
+			if rrType == dns.TypeA {
+				address, ok := rr.(*dns.A)
+				require.True(t, ok, "%s did not resolve to the shared address: %v", name, rr)
+				require.Equal(t, platformECHService, address.A.String(), "%s did not resolve to the shared address", name)
 				continue
 			}
 			binding, ok := rr.(*dns.HTTPS)
-			if !ok || binding.Priority != 1 || binding.Target != wantTarget {
-				t.Fatalf("%s HTTPS via %s: %v, want target %s", name, network, rr, wantTarget)
-			}
+			require.True(t, ok, "%s HTTPS via %s: %v", name, network, rr)
+			require.Equal(t, uint16(1), binding.Priority, "%s HTTPS via %s: %v", name, network, rr)
+			require.Equal(t, wantTarget, binding.Target, "%s HTTPS via %s: %v", name, network, rr)
 			config := platformECHParameter(binding)
-			if (config != nil) != wantECH || ech != nil && !bytes.Equal(ech, config) {
-				t.Fatalf("%s HTTPS via %s: ECH %x, want present = %t and identical over UDP/TCP", name, network, config, wantECH)
+			if wantECH {
+				require.NotNil(t, config, "%s HTTPS via %s: want ECH present", name, network)
+			} else {
+				require.Nil(t, config, "%s HTTPS via %s: want ECH absent", name, network)
+			}
+			if ech != nil {
+				require.Equal(t, ech, config, "%s HTTPS via %s: want identical ECH over UDP/TCP", name, network)
 			}
 			ech = config
 		}
@@ -491,20 +450,19 @@ func checkPlatformECHConnection(t *testing.T, roots *x509.CertPool, cache *platf
 	wantECH, _ := platformECHExpectation(name, ruleEnabled)
 	addresses := cache.lookup(t, name, dns.TypeA)
 	address, ok := addresses[len(addresses)-1].(*dns.A)
-	if !ok || address.A.String() != platformECHService {
-		t.Fatalf("cached %s did not resolve to the shared address: %v", name, addresses)
-	}
+	require.True(t, ok, "cached %s did not resolve to the shared address: %v", name, addresses)
+	require.Equal(t, platformECHService, address.A.String(), "cached %s did not resolve to the shared address", name)
 	var ech []byte
 	for _, rr := range cache.lookup(t, name, dns.TypeHTTPS) {
 		if binding, ok := rr.(*dns.HTTPS); ok {
 			ech = platformECHParameter(binding)
 		}
 	}
-	if (ech != nil) != wantECH {
-		t.Fatalf("cached %s HTTPS: ECH present = %t, want %t", name, ech != nil, wantECH)
-	}
-	if !wantECH && !slices.Contains(cache.forwarded, name+" HTTPS") {
-		t.Fatalf("the HTTPS question for %s did not reach KeenProxy: %v", name, cache.forwarded)
+	if wantECH {
+		require.NotNil(t, ech, "cached %s HTTPS: want ECH present", name)
+	} else {
+		require.Nil(t, ech, "cached %s HTTPS: want ECH absent", name)
+		require.Contains(t, cache.forwarded, name+" HTTPS", "the HTTPS question for %s did not reach KeenProxy", name)
 	}
 	host := name[:len(name)-1]
 	var client net.Addr
@@ -522,14 +480,12 @@ func checkPlatformECHConnection(t *testing.T, roots *x509.CertPool, cache *platf
 		},
 	}
 	resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Get("https://" + net.JoinHostPort(address.A.String(), platformECHPort))
-	if err != nil {
-		t.Fatalf("TLS to %s: %v", host, err)
-	}
+	require.NoError(t, err, "TLS to %s", host)
 	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if err != nil || string(body) != host || resp.TLS.ECHAccepted != wantECH {
-		t.Fatalf("%s TLS: origin saw %q, accepted ECH = %t, error: %v", host, body, resp.TLS.ECHAccepted, err)
-	}
+	require.NoError(t, err, "%s TLS", host)
+	require.Equal(t, host, string(body), "%s TLS", host)
+	require.Equal(t, wantECH, resp.TLS.ECHAccepted, "%s TLS", host)
 	outbound := "direct"
 	if !wantECH {
 		outbound = "selected"
@@ -573,6 +529,6 @@ func (c *platformDNSCache) lookup(t *testing.T, name string, qtype uint16) []dns
 			c.records[key] = append(c.records[key], rr)
 		}
 	}
-	t.Fatalf("cached lookup of %s type %d did not finish", name, qtype)
+	require.FailNowf(t, "lookup did not finish", "cached lookup of %s type %d did not finish", name, qtype)
 	return nil
 }

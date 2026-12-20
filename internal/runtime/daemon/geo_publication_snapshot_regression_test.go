@@ -8,8 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +15,9 @@ import (
 
 	"github.com/maxmind/mmdbwriter"
 	"github.com/maxmind/mmdbwriter/mmdbtype"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -29,62 +30,45 @@ func writeGeoPublicationFixture(t *testing.T, path string, networks map[string]s
 		BuildEpoch: geoPublicationFixtureEpoch, DatabaseType: "geo-publication-fixture",
 		RecordSize: 24, IncludeReservedNetworks: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for cidr, label := range networks {
 		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tree.Insert(network, mmdbtype.Map{"country": mmdbtype.Map{"iso_code": mmdbtype.String(label)}}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
+		require.NoError(t, tree.Insert(network, mmdbtype.Map{"country": mmdbtype.Map{"iso_code": mmdbtype.String(label)}}))
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	_, writeErr := tree.WriteTo(file)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, errors.Join(writeErr, file.Close()))
 }
 
 func openGeoPublicationFixture(t *testing.T, path string) *geoip.DB {
 	t.Helper()
 	db, err := geoip.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return db
 }
 
 func requireGeoPublishedPrefixes(t *testing.T, path string, want ...string) {
 	t.Helper()
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var document struct {
 		Version int
 		Rules   []struct {
 			CIDRs []string `json:"ip_cidr"`
 		}
 	}
-	if err := json.Unmarshal(raw, &document); err != nil {
-		t.Fatal(err)
-	}
-	if document.Version != 3 || len(document.Rules) != 1 || !slices.Equal(document.Rules[0].CIDRs, want) {
-		t.Fatalf("%s = %s; want one version-3 rule for %v", filepath.Base(path), raw, want)
-	}
+	require.NoError(t, json.Unmarshal(raw, &document))
+	require.Equal(t, 3, document.Version, "%s = %s", filepath.Base(path), raw)
+	require.Len(t, document.Rules, 1, "%s = %s", filepath.Base(path), raw)
+	require.Equal(t, want, document.Rules[0].CIDRs, "%s = %s", filepath.Base(path), raw)
 }
 
 func requireGeoPublicationAbsent(t *testing.T, path string) {
 	t.Helper()
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("%s: want no publication, stat error = %v", filepath.Base(path), err)
-	}
+	_, err := os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist, "%s: want no publication", filepath.Base(path))
 }
 
 func TestGeoRuleSetPublication(t *testing.T) {
@@ -103,12 +87,8 @@ func TestGeoRuleSetPublication(t *testing.T) {
 		d.geo.cats = openSet("category", "198.51.100.0/24")
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		if err := d.writeCountrySetsLocked([]string{"US"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.writeCategorySetsLocked([]string{"US"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.writeCountrySetsLocked([]string{"US"}))
+		require.NoError(t, d.writeCategorySetsLocked([]string{"US"}))
 		requireGeoPublishedPrefixes(t, filepath.Join(dir, "geoip-us.json"), "192.0.2.0/24")
 		requireGeoPublishedPrefixes(t, filepath.Join(dir, "geocat-us.json"), "198.51.100.0/24")
 	})
@@ -163,17 +143,13 @@ func TestGeoRuleSetPublication(t *testing.T) {
 			write := func(keys ...string) error { return tc.write(d, keys) }
 			remove := func(path string) {
 				t.Helper()
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Remove(path))
 			}
 
 			// A category with overlap is unioned; an unrequested country
 			// still masks a lower-priority country's prefix. Neither writer
 			// publishes files from the other kind or unrequested keys.
-			if err := write(tc.target, tc.empty); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, write(tc.target, tc.empty))
 			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
 			requireGeoPublishedPrefixes(t, pathOf(tc.empty), "255.255.255.255/32")
 			requireGeoPublicationAbsent(t, pathOf(tc.other))
@@ -181,12 +157,8 @@ func TestGeoRuleSetPublication(t *testing.T) {
 
 			treeErr := errors.New("requested kind failed tree validation")
 			*ownErr = treeErr
-			if err := write(); err != nil {
-				t.Fatalf("no requested sets: %v", err)
-			}
-			if err := write(tc.target); !errors.Is(err, treeErr) {
-				t.Fatalf("tree preflight with cached output: got %v; want %v", err, treeErr)
-			}
+			require.NoError(t, write(), "no requested sets")
+			require.ErrorIs(t, write(tc.target), treeErr, "tree preflight with cached output")
 			requireGeoPublicationAbsent(t, pathOf(tc.target))
 			*ownErr = nil
 
@@ -194,28 +166,22 @@ func TestGeoRuleSetPublication(t *testing.T) {
 			// earlier cached item or the missing one. A cache-only retry
 			// can still republish from the previously rendered bytes.
 			*activeSet = bad
-			if err := write(tc.target, tc.other); !errors.Is(err, geoip.ErrInvalidTree) {
-				t.Fatalf("cache miss: got %v; want invalid tree", err)
-			}
+			require.ErrorIs(t, write(tc.target, tc.other), geoip.ErrInvalidTree, "cache miss")
 			requireGeoPublicationAbsent(t, pathOf(tc.target))
 			requireGeoPublicationAbsent(t, pathOf(tc.other))
-			if err := write(tc.target); err != nil {
-				t.Fatalf("cache-only retry: %v", err)
-			}
+			require.NoError(t, write(tc.target), "cache-only retry")
 			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
 			remove(pathOf(tc.target))
 
 			// A destination that is a directory fails after the earlier
 			// request, before the later one. In particular do not sort.
 			*activeSet = active
-			if err := os.Mkdir(pathOf(tc.other), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Mkdir(pathOf(tc.other), 0o700))
 			err := write(tc.target, tc.other, tc.unwritten)
 			var pathErr *os.PathError
-			if !errors.As(err, &pathErr) || pathErr.Path != pathOf(tc.other) || pathErr.Op != "publish rule set" {
-				t.Fatalf("failed publication: got %v; want destination error for %s", err, tc.other)
-			}
+			require.ErrorAs(t, err, &pathErr, "failed publication: want destination error for %s", tc.other)
+			require.Equal(t, pathOf(tc.other), pathErr.Path)
+			require.Equal(t, "publish rule set", pathErr.Op)
 			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
 			requireGeoPublicationAbsent(t, pathOf(tc.unwritten))
 		})
@@ -239,20 +205,16 @@ func geoPublicationSnapshotDaemon(t *testing.T, databases ...model.GeoIPDatabase
 func writeGeoPublicationState(t *testing.T, d *Daemon, id string, state geoip.State) {
 	t.Helper()
 	raw, err := json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(d.geoStore.Dir, id+".json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(d.geoStore.Dir, id+".json"), raw, 0o600))
 }
 
 func TestGeoDatabaseSnapshotProjection(t *testing.T) {
 	t.Run("no_config", func(t *testing.T) {
 		d := &Daemon{}
-		if raw, err := json.Marshal(d.GeoDatabases()); err != nil || string(raw) != "[]" {
-			t.Fatalf("unconfigured database list = %s, %v; want []", raw, err)
-		}
+		raw, err := json.Marshal(d.GeoDatabases())
+		require.NoError(t, err)
+		require.Equal(t, "[]", string(raw))
 	})
 	t.Run("ordered_metadata_and_source_state", func(t *testing.T) {
 		local := filepath.Join(t.TempDir(), "local.mmdb")
@@ -286,9 +248,7 @@ func TestGeoDatabaseSnapshotProjection(t *testing.T) {
 		d.mu.Lock()
 		d.reloadGeoLocked(d.cfg)
 		d.mu.Unlock()
-		if err := os.Remove(d.geoStore.Path("dbip")); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(d.geoStore.Path("dbip")))
 		// Metadata for an active reader must still be present after its
 		// on-disk path disappears. A later real lookup must still work.
 		start := time.Now()
@@ -304,24 +264,20 @@ func TestGeoDatabaseSnapshotProjection(t *testing.T) {
 			{ID: "replacement", Name: "replacement", Kind: "country", Enabled: true, Error: "database not downloaded yet"},
 			{ID: "unchecked", Name: "unchecked", Kind: "country", Enabled: true, Error: "database not downloaded yet"},
 		}
-		if len(got) != len(want) {
-			t.Fatalf("got %d rows, want %d", len(got), len(want))
-		}
+		require.Len(t, got, len(want))
 		for i, row := range got {
 			if want[i].ID == "replacement" || want[i].ID == "unchecked" {
-				if row.Next.Before(start) || row.Next.After(end) {
-					t.Errorf("%s next = %v; want immediate eligibility in [%v, %v]", want[i].ID, row.Next, start, end)
-				}
+				assert.False(t, row.Next.Before(start), "%s next = %v; want immediate eligibility in [%v, %v]", want[i].ID, row.Next, start, end)
+				assert.False(t, row.Next.After(end), "%s next = %v; want immediate eligibility in [%v, %v]", want[i].ID, row.Next, start, end)
 				row.Next = time.Time{}
 			}
-			if !reflect.DeepEqual(row, want[i]) {
-				t.Errorf("row %d: got %+v; want %+v", i, row, want[i])
-			}
+			assert.Equal(t, want[i], row, "row %d", i)
 		}
 		gotLookup, err := d.LookupGeo(netip.MustParseAddr("192.0.2.1"), "")
-		if err != nil || gotLookup.Database != "dbip" || gotLookup.Country != "US" || !slices.Equal(gotLookup.Categories, []string{"ZULU"}) {
-			t.Fatalf("lookup after metadata snapshot = %+v, %v; want both live readers", gotLookup, err)
-		}
+		require.NoError(t, err)
+		require.Equal(t, "dbip", gotLookup.Database)
+		require.Equal(t, "US", gotLookup.Country)
+		require.Equal(t, []string{"ZULU"}, gotLookup.Categories)
 	})
 	t.Run("snapshot_during_reload", func(t *testing.T) {
 		local := filepath.Join(t.TempDir(), "local.mmdb")
@@ -342,9 +298,11 @@ func TestGeoDatabaseSnapshotProjection(t *testing.T) {
 		defer worker.Wait()
 		for range 12 {
 			got := d.GeoDatabases()
-			if len(got) != 1 || got[0].ID != "local" || !got[0].Loaded || !got[0].Present || got[0].Type != "geo-publication-fixture" {
-				t.Fatalf("snapshot during reload = %+v; want loaded local database", got)
-			}
+			require.Len(t, got, 1, "snapshot during reload = %+v; want loaded local database", got)
+			require.Equal(t, "local", got[0].ID)
+			require.True(t, got[0].Loaded)
+			require.True(t, got[0].Present)
+			require.Equal(t, "geo-publication-fixture", got[0].Type)
 		}
 	})
 }

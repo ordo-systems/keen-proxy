@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFetchUserAgentHeader(t *testing.T) {
@@ -26,23 +28,19 @@ func TestFetchUserAgentHeader(t *testing.T) {
 		case got := <-headers:
 			return got
 		default:
-			t.Fatal("feed received no request")
+			require.FailNow(t, "feed received no request")
 			return ""
 		}
 	}
 	fetch := func(t *testing.T, userAgent string) {
 		t.Helper()
-		if _, _, err := FetchWithUserAgent(context.Background(), feed.URL, "", userAgent, AllowLocalLiteral); err != nil {
-			t.Fatalf("FetchWithUserAgent(%q): %v", userAgent, err)
-		}
+		_, _, err := FetchWithUserAgent(context.Background(), feed.URL, "", userAgent, AllowLocalLiteral)
+		require.NoError(t, err, "FetchWithUserAgent(%q)", userAgent)
 	}
 	t.Run("default", func(t *testing.T) {
-		if _, _, err := Fetch(context.Background(), feed.URL, "", AllowLocalLiteral); err != nil {
-			t.Fatal(err)
-		}
-		if got := nextHeader(t); got != "KeenProxy" {
-			t.Fatalf("default User-Agent = %q", got)
-		}
+		_, _, err := Fetch(context.Background(), feed.URL, "", AllowLocalLiteral)
+		require.NoError(t, err)
+		assert.Equal(t, "KeenProxy", nextHeader(t), "default User-Agent")
 	})
 	for _, tc := range []struct{ name, input, want string }{
 		{"custom", "ProviderClient/1.2", "ProviderClient/1.2"},
@@ -52,9 +50,7 @@ func TestFetchUserAgentHeader(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetch(t, tc.input)
-			if got := nextHeader(t); got != tc.want {
-				t.Fatalf("User-Agent = %q, want %q", got, tc.want)
-			}
+			assert.Equal(t, tc.want, nextHeader(t))
 		})
 	}
 	before := calls.Load()
@@ -64,16 +60,12 @@ func TestFetchUserAgentHeader(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("reject %d", i), func(t *testing.T) {
 			body, _, err := FetchWithUserAgent(context.Background(), feed.URL, "", userAgent, AllowLocalLiteral)
-			if err == nil || body != nil || !strings.Contains(err.Error(), "control characters") ||
-				!strings.Contains(err.Error(), "user_agent") {
-				t.Fatalf("FetchWithUserAgent(%q) = %q, %v; want safe user_agent control-character error", userAgent, body, err)
-			}
-			if strings.Contains(err.Error(), "secret-token") || strings.Contains(err.Error(), "Provider") {
-				t.Fatalf("error echoed the submitted User-Agent: %v", err)
-			}
+			require.ErrorContains(t, err, "control characters")
+			assert.ErrorContains(t, err, "user_agent")
+			assert.Nil(t, body)
+			assert.NotContains(t, err.Error(), "secret-token", "error echoed the submitted User-Agent")
+			assert.NotContains(t, err.Error(), "Provider", "error echoed the submitted User-Agent")
 		})
 	}
-	if got := calls.Load(); got != before {
-		t.Fatalf("invalid User-Agent contacted the feed: calls %d -> %d", before, got)
-	}
+	assert.Equal(t, before, calls.Load(), "invalid User-Agent contacted the feed")
 }

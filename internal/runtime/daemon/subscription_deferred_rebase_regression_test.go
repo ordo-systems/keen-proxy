@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +14,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDeferredRefreshRebasesUnrelatedUserEdit pins a staged update while an
@@ -37,9 +37,7 @@ func TestDeferredRefreshRebasesUnrelatedUserEdit(t *testing.T) {
 		ID: "feed", Name: "Feed", URL: feed.URL, Mode: model.SubscriptionAuto, AutoUpdate: true, RefreshInterval: 600,
 	}}
 	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 
 	client, inbound := net.Pipe()
 	defer client.Close()
@@ -49,67 +47,49 @@ func TestDeferredRefreshRebasesUnrelatedUserEdit(t *testing.T) {
 	closeFlow := sync.OnceFunc(func() { flow.Close() })
 	defer closeFlow()
 
-	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatalf("deferred refresh failed: %v", err)
-	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("provider requests after staging = %d, want 1", got)
-	}
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed"), "deferred refresh failed")
+	require.Equal(t, int32(1), fetches.Load(), "provider requests after staging")
 	stagedStatus := d.Status(t.Context()).Subscriptions["feed"]
-	if !stagedStatus.Pending || stagedStatus.PendingRevision == "" || stagedStatus.Error != "" || !stagedStatus.LastUpdated.IsZero() {
-		t.Fatal("deferred staging did not publish a clean pending revision")
-	}
+	require.True(t, stagedStatus.Pending, "deferred staging did not publish a clean pending revision")
+	require.NotEmpty(t, stagedStatus.PendingRevision)
+	require.Empty(t, stagedStatus.Error)
+	require.True(t, stagedStatus.LastUpdated.IsZero())
 	pendingRevision := stagedStatus.PendingRevision
 	staged := d.Config()
-	if links := membersByLink(t, staged); len(links) != 1 {
-		t.Fatal("staging changed the live feed list before activation")
-	} else if _, ok := links[linkB]; !ok {
-		t.Fatal("staging replaced the old live feed link before activation")
-	}
+	links := membersByLink(t, staged)
+	require.Len(t, links, 1, "staging changed the live feed list before activation")
+	require.Contains(t, links, linkB, "staging replaced the old live feed link before activation")
 
 	// Edit unrelated configuration while the staged update waits for idle.
 	staged.API.NoTokenFrom = []string{"192.0.2.0/24"}
-	if err := d.Apply(t.Context(), staged); err != nil {
-		t.Fatalf("unrelated user edit failed: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), staged), "unrelated user edit failed")
 	edited := d.Config()
 	editedRevision := edited.Revision
-	if !slices.Equal(edited.API.NoTokenFrom, []string{"192.0.2.0/24"}) {
-		t.Fatal("unrelated user edit was not applied")
-	}
-	if links := membersByLink(t, edited); len(links) != 1 {
-		t.Fatal("unrelated edit changed the live feed list")
-	} else if _, ok := links[linkB]; !ok {
-		t.Fatal("unrelated edit dropped the old live feed link")
-	}
+	require.Equal(t, []string{"192.0.2.0/24"}, edited.API.NoTokenFrom, "unrelated user edit was not applied")
+	links = membersByLink(t, edited)
+	require.Len(t, links, 1, "unrelated edit changed the live feed list")
+	require.Contains(t, links, linkB, "unrelated edit dropped the old live feed link")
 	editedStatus := d.Status(t.Context()).Subscriptions["feed"]
-	if !editedStatus.Pending || editedStatus.PendingRevision != pendingRevision || editedStatus.Error != "" || !editedStatus.LastUpdated.IsZero() {
-		t.Fatal("unrelated edit changed pending status or applied the staged list")
-	}
+	require.True(t, editedStatus.Pending, "unrelated edit changed pending status or applied the staged list")
+	require.Equal(t, pendingRevision, editedStatus.PendingRevision)
+	require.Empty(t, editedStatus.Error)
+	require.True(t, editedStatus.LastUpdated.IsZero())
 
 	closeFlow()
 	d.subscriptionTick(t.Context())
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("provider requests after idle retry = %d, want 1", got)
-	}
+	require.Equal(t, int32(1), fetches.Load(), "provider requests after idle retry")
 	applied := d.Config()
-	if !slices.Equal(applied.API.NoTokenFrom, []string{"192.0.2.0/24"}) {
-		t.Fatal("idle retry lost the unrelated user edit")
-	}
-	if links := membersByLink(t, applied); len(links) != 1 {
-		t.Fatal("idle retry did not replace the feed list with one member")
-	} else if _, ok := links[linkA]; !ok {
-		t.Fatal("idle retry did not apply the staged feed link")
-	}
-	if applied.Revision == "" || applied.Revision == editedRevision {
-		t.Fatal("idle retry did not publish a new revision")
-	}
+	require.Equal(t, []string{"192.0.2.0/24"}, applied.API.NoTokenFrom, "idle retry lost the unrelated user edit")
+	links = membersByLink(t, applied)
+	require.Len(t, links, 1, "idle retry did not replace the feed list with one member")
+	require.Contains(t, links, linkA, "idle retry did not apply the staged feed link")
+	require.NotEmpty(t, applied.Revision, "idle retry did not publish a new revision")
+	require.NotEqual(t, editedRevision, applied.Revision, "idle retry did not publish a new revision")
 	status := d.Status(t.Context())
-	if status.ConfigRevision != applied.Revision {
-		t.Fatal("status and config revisions disagree after idle retry")
-	}
+	require.Equal(t, applied.Revision, status.ConfigRevision, "status and config revisions disagree after idle retry")
 	feedStatus := status.Subscriptions["feed"]
-	if feedStatus.Pending || feedStatus.PendingRevision != "" || feedStatus.Error != "" || feedStatus.LastUpdated.IsZero() {
-		t.Fatal("idle retry did not finish the staged update cleanly")
-	}
+	require.False(t, feedStatus.Pending, "idle retry did not finish the staged update cleanly")
+	require.Empty(t, feedStatus.PendingRevision)
+	require.Empty(t, feedStatus.Error)
+	require.False(t, feedStatus.LastUpdated.IsZero())
 }

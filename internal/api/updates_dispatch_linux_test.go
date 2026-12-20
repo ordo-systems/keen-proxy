@@ -16,6 +16,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 	"github.com/ordo-systems/keen-proxy/tools"
+	"github.com/stretchr/testify/require"
 )
 
 type packageDefaultReleaseTransport func(*http.Request) (*http.Response, error)
@@ -26,12 +27,8 @@ func (f packageDefaultReleaseTransport) RoundTrip(r *http.Request) (*http.Respon
 
 func writePackageDefaultAPIFixtureFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+	require.NoError(t, os.WriteFile(path, []byte(content), mode))
 }
 
 func newPackageDefaultDispatchServer(t *testing.T, optOut bool) (*Server, string) {
@@ -40,9 +37,7 @@ func newPackageDefaultDispatchServer(t *testing.T, optOut bool) (*Server, string
 	share := filepath.Join(root, "share/keenproxy")
 	dir := filepath.Join(root, "var/lib/keenproxy/updates")
 	metadata := filepath.Join(share, "release")
-	if err := os.MkdirAll(share, 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(share, 0700))
 	writePackageDefaultAPIFixtureFile(t, metadata, "current v0.4.0\nprevious v0.3.0\nvariant full\n", 0644)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/keenproxy/config.yaml"), "mode: redirect\n", 0600)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/keenproxy"), "", 0755)
@@ -51,16 +46,12 @@ func newPackageDefaultDispatchServer(t *testing.T, optOut bool) (*Server, string
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/init.d/S99keenproxy"),
 		"# KeenProxy Entware service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
 	shell := filepath.Join(root, "bin/sh")
-	if err := os.Symlink("/bin/sh", shell); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("/bin/sh", shell))
 	if optOut {
 		writePackageDefaultAPIFixtureFile(t, filepath.Join(share, "raw-only"), "1\n", 0600)
 	}
 	m := update.NewAt(metadata, dir, root, shell, "arm64", "entware", slog.New(slog.DiscardHandler))
-	if m == nil {
-		t.Fatal("NewAt returned nil for the fixture installation")
-	}
+	require.NotNil(t, m, "NewAt returned nil for the fixture installation")
 	s, _ := newDemoHTTP()
 	s.Updates = m
 	return s, root
@@ -114,22 +105,18 @@ func waitForPackageDefaultHTTPJob(t *testing.T, h http.Handler, target string) {
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET updates while waiting for job: %d %s", w.Code, w.Body)
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
-			t.Fatalf("decode update status: %v: %s", err, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET updates while waiting for job: %s", w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status), "decode update status: %s", w.Body)
 		if status.Job != nil && status.Job.Target == target {
 			if status.Job.State == "success" {
 				return
 			}
 			if status.Job.State == "failed" {
-				t.Fatalf("worker job failed: %+v", status.Job)
+				require.Failf(t, "worker job failed", "%+v", status.Job)
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("worker job did not finish: %+v", status.Job)
+			require.Failf(t, "worker job did not finish", "%+v", status.Job)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -182,40 +169,30 @@ func TestPackageDefaultLinuxHTTPInstallDispatch(t *testing.T) {
 			h := s.Handler()
 
 			w := do(t, h, "POST", "/api/updates/check", `{}`, "secret", lan)
-			if w.Code != 200 {
-				t.Fatalf("POST check: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, 200, w.Code, "POST check: %s", w.Body)
 			var checked struct {
 				Latest                    string `json:"latest"`
 				PackageMigrationAvailable bool   `json:"package_migration_available"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &checked); err != nil {
-				t.Fatal(err)
-			}
-			if checked.Latest != "v0.5.0" || !checked.PackageMigrationAvailable {
-				t.Fatalf("checked release not eligible: %+v", checked)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &checked))
+			require.Equal(t, "v0.5.0", checked.Latest, "checked release not eligible: %+v", checked)
+			require.True(t, checked.PackageMigrationAvailable, "checked release not eligible: %+v", checked)
 
 			w = do(t, h, "POST", "/api/updates/install", tc.body, "secret", lan)
-			if w.Code != http.StatusAccepted {
-				t.Fatalf("POST install %s: %d %s, want 202", tc.body, w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusAccepted, w.Code, "POST install %s: %s", tc.body, w.Body)
 			waitForPackageDefaultHTTPJob(t, h, "v0.5.0")
 			args, err := os.ReadFile(filepath.Join(root, tc.wantArgsFile))
-			if err != nil || string(args) != tc.wantArgs {
-				t.Fatalf("%s = %q, %v; want %q", tc.wantArgsFile, args, err, tc.wantArgs)
-			}
-			if _, err := os.Stat(filepath.Join(root, tc.absentArgs)); !os.IsNotExist(err) {
-				t.Fatalf("%s exists unexpectedly: %v", tc.absentArgs, err)
-			}
+			require.NoError(t, err, "%s", tc.wantArgsFile)
+			require.Equal(t, tc.wantArgs, string(args), "%s", tc.wantArgsFile)
+			_, err = os.Stat(filepath.Join(root, tc.absentArgs))
+			require.ErrorIs(t, err, os.ErrNotExist, "%s exists unexpectedly", tc.absentArgs)
 			marker := filepath.Join(root, "share/keenproxy/raw-only")
 			rawMarker, markerErr := os.ReadFile(marker)
 			if tc.optOut {
-				if markerErr != nil || string(rawMarker) != "1\n" {
-					t.Fatalf("opt-out marker = %q, %v; want preserved 1\\n", rawMarker, markerErr)
-				}
-			} else if !os.IsNotExist(markerErr) {
-				t.Fatalf("marker created unexpectedly: %v", markerErr)
+				require.NoError(t, markerErr, "opt-out marker")
+				require.Equal(t, "1\n", string(rawMarker), "opt-out marker")
+			} else {
+				require.ErrorIs(t, markerErr, os.ErrNotExist, "marker created unexpectedly")
 			}
 		})
 	}

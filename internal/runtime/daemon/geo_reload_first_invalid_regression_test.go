@@ -1,14 +1,15 @@
 package daemon
 
 import (
-	"errors"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -19,36 +20,31 @@ func TestReloadGeoKeepsFirstInvalidTreePerKind(t *testing.T) {
 	shared, malformed, good := filepath.Join(dir, "shared.mmdb"), filepath.Join(dir, "malformed.mmdb"), filepath.Join(dir, "good.mmdb")
 	writeSharedTreeMMDB(t, shared)
 	raw, err := os.ReadFile(shared)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Reuse the synthetic metadata and data from the shared-tree fixture.
 	// Change only the root's left pointer to 10000 (a 24-bit record offset
 	// past all data), as in geoip's malformed-traversal fixture.
 	copy(raw[:3], []byte{0, 0x27, 0x10})
-	if err := os.WriteFile(malformed, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(malformed, raw, 0o600))
 	writeGeo(t, good, map[string]string{"192.0.2.0/24": "FI"})
 
 	checkFixture := func(path string, sharedTree bool) string {
 		t.Helper()
 		db, err := geoip.Open(path)
-		if err != nil {
-			t.Fatalf("fixture must open before tree validation: %v", err)
-		}
+		require.NoError(t, err, "fixture must open before tree validation")
 		defer db.Close()
 		err = db.CheckTree(t.Context())
-		if !errors.Is(err, geoip.ErrInvalidTree) || errors.Is(err, geoip.ErrTooManyNetworks) != sharedTree {
-			t.Fatalf("%s tree error = %v; want invalid tree, shared=%t", filepath.Base(path), err, sharedTree)
+		require.ErrorIs(t, err, geoip.ErrInvalidTree, "%s tree error", filepath.Base(path))
+		if sharedTree {
+			require.ErrorIs(t, err, geoip.ErrTooManyNetworks, "%s tree error", filepath.Base(path))
+		} else {
+			require.NotErrorIs(t, err, geoip.ErrTooManyNetworks, "%s tree error", filepath.Base(path))
 		}
 		return err.Error()
 	}
 	sharedError := checkFixture(shared, true)
 	malformedError := checkFixture(malformed, false)
-	if sharedError == malformedError {
-		t.Fatal("invalid trees must expose distinguishable diagnostics")
-	}
+	require.NotEqual(t, sharedError, malformedError, "invalid trees must expose distinguishable diagnostics")
 	t.Logf("synthetic tree errors: shared=%q malformed=%q", sharedError, malformedError)
 	cat := model.GeoIPKindCategory
 	dbs := []model.GeoIPDatabase{
@@ -82,32 +78,26 @@ func TestReloadGeoKeepsFirstInvalidTreePerKind(t *testing.T) {
 			d.mu.Unlock()
 			checkFirst := func(kind string, got error, want string) {
 				t.Helper()
-				if !errors.Is(got, geoip.ErrInvalidTree) || got.Error() != want {
-					t.Errorf("%s first tree error = %v; want %q", kind, got, want)
-				}
+				assert.ErrorIs(t, got, geoip.ErrInvalidTree, "%s first tree error", kind)
+				assert.EqualError(t, got, want, "%s first tree error", kind)
 			}
 			checkFirst("country", d.geo.countryErr, tt.countryErr)
 			checkFirst("category", d.geo.categoryErr, tt.catsErr)
-			if !maps.Equal(d.geo.invalid, wantInvalid) {
-				t.Errorf("invalid databases = %v; want %v", d.geo.invalid, wantInvalid)
-			}
-			if len(d.geo.errs) != 5 || !strings.HasPrefix(d.geo.errs["missing"], "database failed to open: ") {
-				t.Errorf("expected exactly four tree errors and one open error: %v", d.geo.errs)
-			}
+			assert.Equal(t, wantInvalid, d.geo.invalid, "invalid databases")
+			assert.Len(t, d.geo.errs, 5, "expected exactly four tree errors and one open error: %v", d.geo.errs)
+			assert.True(t, strings.HasPrefix(d.geo.errs["missing"], "database failed to open: "), "missing error: %v", d.geo.errs)
 			for _, id := range []string{"country-shared", "country-malformed", "category-shared", "category-malformed"} {
 				want := malformedError
 				if strings.HasSuffix(id, "-shared") {
 					want = sharedError
 				}
-				if got := d.geo.errs[id]; got != "database failed validation: "+want {
-					t.Errorf("%s diagnostic = %q; want its own tree error %q", id, got, want)
-				}
+				assert.Equal(t, "database failed validation: "+want, d.geo.errs[id], "%s diagnostic", id)
 			}
-			if got := d.geo.set.Members(); len(got) != 1 || got[0].ID != "country-good" {
-				t.Errorf("loaded country databases = %v; want only country-good", got)
+			if got := d.geo.set.Members(); assert.Len(t, got, 1, "loaded country databases = %v; want only country-good", got) {
+				assert.Equal(t, "country-good", got[0].ID)
 			}
-			if got := d.geo.cats.Members(); len(got) != 1 || got[0].ID != "category-good" {
-				t.Errorf("loaded category databases = %v; want only category-good", got)
+			if got := d.geo.cats.Members(); assert.Len(t, got, 1, "loaded category databases = %v; want only category-good", got) {
+				assert.Equal(t, "category-good", got[0].ID)
 			}
 		})
 	}

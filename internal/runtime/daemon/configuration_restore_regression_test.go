@@ -4,13 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +15,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
@@ -63,37 +61,44 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 			reads := 0
 			d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 				reads++
-				if candidate != cfg {
-					t.Error("discovery used the draft instead of the rollback configuration")
-				}
+				assert.Same(t, cfg, candidate, "discovery used the draft instead of the rollback configuration")
 				return topology.Topology{PrimaryIfIndex: 43, ScopeUnavailable: tt.scope,
 					Ingress: topology.IngressSelection{Interfaces: []string{"br-observed"}}}, tt.readErr
 			}
 			d.mu.Lock()
 			err := d.restoreConfigurationLocked(ctx, cfg, d.apply.rollbackIngress, d.plan.Interfaces)
 			d.mu.Unlock()
-			if err == nil || tt.wantCause != nil && !errors.Is(err, tt.wantCause) ||
-				tt.wantStage != "" && configFailureStage(err) != tt.wantStage ||
-				tt.wantDetail != "" && !strings.Contains(err.Error(), tt.wantDetail) {
-				t.Errorf("restore error = %v, want cause %v, stage %q, detail %q", err, tt.wantCause, tt.wantStage, tt.wantDetail)
+			assert.Error(t, err)
+			if tt.wantCause != nil {
+				assert.ErrorIs(t, err, tt.wantCause)
 			}
-			if got, want := reads, 1; tt.cancel && got != 0 || !tt.cancel && got != want {
-				t.Errorf("topology read count = %d, canceled=%t", got, tt.cancel)
+			if tt.wantStage != "" {
+				assert.Equal(t, tt.wantStage, configFailureStage(err))
 			}
+			if tt.wantDetail != "" {
+				assert.ErrorContains(t, err, tt.wantDetail)
+			}
+			wantReads := 1
+			if tt.cancel {
+				wantReads = 0
+			}
+			assert.Equal(t, wantReads, reads, "topology read count (canceled=%t)", tt.cancel)
 			wantPlan := netfilter.Plan{Mode: model.InterceptRedirect, Interfaces: []string{"br-draft"}}
 			wantTopology := topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{
 				Interfaces: []string{"br-draft"},
 			}}
-			if d.cfg.Revision != "draft" || d.live.Load() != cfg || d.apply.rollbackPending != cfg ||
-				!slices.Equal(d.apply.rollbackIngress, []string{rollbackInterface}) || !reflect.DeepEqual(d.topology, wantTopology) ||
-				!reflect.DeepEqual(d.plan, wantPlan) || !d.planOn || !d.planPending || d.planDetachPending ||
-				d.dnsResumeAfterFirewall || d.dependenciesPending {
-				t.Errorf("failure disturbed accepted recovery state: config=%s topology=%+v plan=%+v rollback ingress=%v",
-					d.cfg.Revision, d.topology, d.plan, d.apply.rollbackIngress)
-			}
-			if want := configurationRestoreAcceptedNeighbors(); !reflect.DeepEqual(d.neighbors, want) {
-				t.Errorf("routing neighbors = %+v, want %+v", d.neighbors, want)
-			}
+			assert.Equal(t, "draft", d.cfg.Revision, "failure disturbed accepted recovery state")
+			assert.Same(t, cfg, d.live.Load(), "failure disturbed accepted recovery state")
+			assert.Same(t, cfg, d.apply.rollbackPending, "failure disturbed accepted recovery state")
+			assert.Equal(t, []string{rollbackInterface}, d.apply.rollbackIngress, "failure disturbed accepted recovery state")
+			assert.Equal(t, wantTopology, d.topology, "failure disturbed accepted recovery state")
+			assert.Equal(t, wantPlan, d.plan, "failure disturbed accepted recovery state")
+			assert.True(t, d.planOn, "failure disturbed accepted recovery state")
+			assert.True(t, d.planPending, "failure disturbed accepted recovery state")
+			assert.False(t, d.planDetachPending, "failure disturbed accepted recovery state")
+			assert.False(t, d.dnsResumeAfterFirewall, "failure disturbed accepted recovery state")
+			assert.False(t, d.dependenciesPending, "failure disturbed accepted recovery state")
+			assert.Equal(t, configurationRestoreAcceptedNeighbors(), d.neighbors, "routing neighbors")
 			wantOwners := map[netip.Addr]string{netip.MustParseAddr("192.0.2.11"): "02:00:00:00:00:11"}
 			if tt.wantFresh {
 				// Both conflicting addresses on the one eligible LAN remain evidence
@@ -103,12 +108,9 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 					netip.MustParseAddr("192.0.2.22"): "02:00:00:00:00:22",
 				}
 			}
-			if !maps.Equal(d.observedOwners, wantOwners) {
-				t.Errorf("journal ownership = %v, want %v", d.observedOwners, wantOwners)
-			}
-			if _, err := os.Stat(d.opt.RuleSetDir); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("preparation failure reached rule-set storage: %v", err)
-			}
+			assert.Equal(t, wantOwners, d.observedOwners, "journal ownership")
+			_, err = os.Stat(d.opt.RuleSetDir)
+			assert.ErrorIs(t, err, os.ErrNotExist, "preparation failure reached rule-set storage")
 		})
 	}
 }
@@ -129,9 +131,7 @@ func configurationRestoreFixture(t *testing.T) (*Daemon, *model.Config) {
 `
 	dir := t.TempDir()
 	path := filepath.Join(dir, "arp")
-	if err := os.WriteFile(path, []byte(arp), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(arp), 0o600))
 	oldIP := netip.MustParseAddr("192.0.2.11")
 	const oldMAC = "02:00:00:00:00:11"
 	d := &Daemon{

@@ -1,12 +1,12 @@
 package model
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const nativeTestDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -20,57 +20,37 @@ groups:
   - {name: Manual and native, target: direct, entries: [example.com], native_rule_sets: [uploaded, remote]}
   - {name: Can be reused, target: direct, disabled: true, native_rule_sets: [uploaded]}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	portable, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	fromYAML, err := Parse(portable)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var fromJSON Config
-	if err := json.Unmarshal(raw, &fromJSON); err != nil {
-		t.Fatal(err)
-	}
-	if err := fromJSON.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(raw, &fromJSON))
+	require.NoError(t, fromJSON.Validate())
 	want := []NativeRuleSet{
 		{ID: "uploaded", Name: "Uploaded list", Digest: nativeTestDigest},
 		{ID: "remote", Name: "Remote list", Digest: nativeTestDigest, URL: "https://files.example:443/list.srs?q=v"},
 	}
 	for _, c := range []*Config{cfg, cfg.Clone(), fromYAML, &fromJSON} {
-		if !slices.Equal(c.NativeRuleSets, want) || !slices.Equal(c.Groups[0].NativeRuleSets, []string{"uploaded", "remote"}) ||
-			!slices.Equal(c.Groups[1].NativeRuleSets, []string{"uploaded"}) {
-			t.Fatalf("round trip lost native sources or group references: %+v, %+v", c.NativeRuleSets, c.Groups)
-		}
+		require.Equal(t, want, c.NativeRuleSets, "round trip lost native sources")
+		require.Equal(t, []string{"uploaded", "remote"}, c.Groups[0].NativeRuleSets, "round trip lost group references")
+		require.Equal(t, []string{"uploaded"}, c.Groups[1].NativeRuleSets, "round trip lost group references")
 	}
 }
 
 func TestNativeRuleSetsDoNotExpandLegacyConfig(t *testing.T) {
 	cfg, err := Parse([]byte(validYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rawYAML, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rawJSON, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, field := range []string{"native_rule_sets", "geosite_url"} {
-		if bytes.Contains(rawYAML, []byte(field)) || bytes.Contains(rawJSON, []byte(field)) {
-			t.Fatalf("an old configuration must not acquire an empty %s field", field)
-		}
+		require.NotContains(t, string(rawYAML), field, "an old configuration must not acquire an empty %s field", field)
+		require.NotContains(t, string(rawJSON), field, "an old configuration must not acquire an empty %s field", field)
 	}
 }
 
@@ -78,14 +58,10 @@ func TestGeoSiteCatalogConfig(t *testing.T) {
 	const catalog = "https://lists.example/geosite.dat?token=private-token"
 	base := &Config{GeoSiteURL: catalog}
 	base.Defaults()
-	if err := base.Validate(); err != nil {
-		t.Fatalf("catalog alone should be valid: %v", err)
-	}
+	require.NoError(t, base.Validate(), "catalog alone should be valid")
 	base.NativeRuleSets = []NativeRuleSet{{ID: "selection", Name: "Selection", Digest: nativeTestDigest, URL: catalog, GeoSiteTags: "github"}}
 	base.Groups = []Group{{Name: "Routes", Target: TargetDirect, NativeRuleSets: []string{"selection"}}}
-	if err := base.Validate(); err != nil {
-		t.Fatalf("selection with matching catalog should be valid: %v", err)
-	}
+	require.NoError(t, base.Validate(), "selection with matching catalog should be valid")
 	for _, tc := range []struct {
 		name   string
 		change func(*Config)
@@ -101,9 +77,9 @@ func TestGeoSiteCatalogConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base.Clone()
 			tc.change(cfg)
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private-token") {
-				t.Fatalf("validation = %v; want a safe %q error", err, tc.want)
-			}
+			err := cfg.Validate()
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), "private-token")
 		})
 	}
 }
@@ -139,17 +115,15 @@ func TestNativeRuleSetValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base.Clone()
 			tc.change(cfg)
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private-token") {
-				t.Fatalf("validation = %v; want a safe %q error", err, tc.want)
-			}
+			err := cfg.Validate()
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), "private-token")
 		})
 	}
 
 	// The model checks syntax; the fetch transport owns destination policy.
 	base.NativeRuleSets[0].URL = "https://127.0.0.1/list.srs"
-	if err := base.Validate(); err != nil {
-		t.Fatalf("URL syntax check must not enforce fetch destination policy: %v", err)
-	}
+	require.NoError(t, base.Validate(), "URL syntax check must not enforce fetch destination policy")
 }
 
 func TestNativeRuleSetSourceLimit(t *testing.T) {
@@ -160,11 +134,7 @@ func TestNativeRuleSetSourceLimit(t *testing.T) {
 		cfg.NativeRuleSets = append(cfg.NativeRuleSets, NativeRuleSet{ID: id, Name: id, Digest: nativeTestDigest})
 		cfg.Groups[0].NativeRuleSets = append(cfg.Groups[0].NativeRuleSets, id)
 	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("16 sources must be accepted: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "16 sources must be accepted")
 	cfg.NativeRuleSets = append(cfg.NativeRuleSets, NativeRuleSet{ID: "overflow", Name: "Overflow", Digest: nativeTestDigest})
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "at most 16 sources") {
-		t.Fatalf("17 sources = %v; want a source limit error", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "at most 16 sources", "17 sources should hit the source limit")
 }

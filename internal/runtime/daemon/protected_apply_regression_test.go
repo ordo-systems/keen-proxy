@@ -4,11 +4,12 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
@@ -23,9 +24,7 @@ func TestProtectedApplyRestartDeferralKeepsActiveDependencies(t *testing.T) {
 	runner := &watchdogRunner{missing: true}
 	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	before := d.Config()
 	dnsAddr := d.Status(t.Context()).DNS
 	generation := d.eng.Generation()
@@ -35,23 +34,18 @@ func TestProtectedApplyRestartDeferralKeepsActiveDependencies(t *testing.T) {
 	next.DNS.FirefoxCanary = false
 	next.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
 	busy := engine.WithRestartGate(t.Context(), func() bool { return false })
-	if err := d.Apply(busy, next); !errors.Is(err, engine.ErrRestartDeferred) {
-		t.Fatalf("busy Apply returned %v, want restart deferral", err)
-	}
+	require.ErrorIs(t, d.Apply(busy, next), engine.ErrRestartDeferred, "busy Apply")
 
 	requireLimit(t, 250*memoryMiB)
-	if got := d.Config(); got.Revision != before.Revision || got.Intercept.TCPPort != before.Intercept.TCPPort {
-		t.Fatalf("deferral changed the committed config: revision=%q TCP port=%d", got.Revision, got.Intercept.TCPPort)
-	}
-	if runner.applyCalls != 1 || d.eng.Generation() != generation {
-		t.Fatalf("deferral replaced active interception: firewall installs=%d, core restarted=%t",
-			runner.applyCalls, d.eng.Generation() != generation)
-	}
+	got := d.Config()
+	require.Equal(t, before.Revision, got.Revision, "deferral changed the committed config")
+	require.Equal(t, before.Intercept.TCPPort, got.Intercept.TCPPort, "deferral changed the committed config")
+	require.Equal(t, 1, runner.applyCalls, "deferral replaced active interception")
+	require.True(t, d.eng.Generation() == generation, "deferral restarted core")
 	client := &dns.Client{Net: "tcp", Timeout: time.Second}
 	res, _, err := client.Exchange(new(dns.Msg).SetQuestion("use-application-dns.net.", dns.TypeAAAA), dnsAddr)
-	if err != nil || res.Rcode != dns.RcodeNameError {
-		t.Fatalf("old DNS policy no longer admitted queries after deferral: response=%v err=%v", res, err)
-	}
+	require.NoError(t, err, "old DNS policy no longer admitted queries after deferral")
+	require.Equal(t, dns.RcodeNameError, res.Rcode, "old DNS policy no longer admitted queries after deferral: response=%v", res)
 }
 
 func TestProtectedApplyReleasesNativeRouteOnlyAfterCommit(t *testing.T) {
@@ -81,12 +75,8 @@ func TestProtectedApplyReleasesNativeRouteOnlyAfterCommit(t *testing.T) {
 			d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
 			d.runCtx = ctx
 			t.Cleanup(d.shutdown)
-			if err := errors.Join(udp.Close(), tcp.Close()); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, errors.Join(udp.Close(), tcp.Close()))
+			require.NoError(t, d.Apply(ctx, cfg))
 
 			// A prior native redirect commit can still hold a TPROXY lease
 			// when route cleanup failed. Model that kernel boundary directly.
@@ -114,27 +104,27 @@ func TestProtectedApplyReleasesNativeRouteOnlyAfterCommit(t *testing.T) {
 			next := d.Config()
 			next.DNS.FirefoxCanary = !before.DNS.FirefoxCanary
 			err := d.Apply(ctx, next)
-			if !slices.Equal(events, tt.want) {
-				t.Errorf("kernel operations = %v, want %v", events, tt.want)
-			}
+			assert.Equal(t, tt.want, events, "kernel operations")
 			got := d.Config()
 			if tt.failCommit || tt.failRelease {
 				var rollback *ApplyRollbackError
-				if !errors.Is(err, failure) || errors.As(err, &rollback) {
-					t.Errorf("Apply returned %v, want original failure with successful rollback", err)
+				assert.ErrorIs(t, err, failure, "Apply should return original failure")
+				assert.False(t, errors.As(err, &rollback), "Apply should roll back cleanly, got %v", err)
+				if tt.failCommit {
+					assert.ErrorIs(t, err, errInstallInterception, "Apply misclassified the failure")
+				} else {
+					assert.NotErrorIs(t, err, errInstallInterception, "Apply misclassified the failure")
 				}
-				if errors.Is(err, errInstallInterception) != tt.failCommit {
-					t.Errorf("Apply misclassified the failure: %v", err)
-				}
-				if got.Revision != before.Revision || got.DNS.FirefoxCanary != before.DNS.FirefoxCanary {
-					t.Error("failed Apply advanced the committed DNS policy")
-				}
-			} else if err != nil || got.Revision == before.Revision || got.DNS.FirefoxCanary != next.DNS.FirefoxCanary {
-				t.Errorf("Apply did not commit the new DNS policy: %v", err)
+				assert.Equal(t, before.Revision, got.Revision, "failed Apply advanced the committed DNS policy")
+				assert.Equal(t, before.DNS.FirefoxCanary, got.DNS.FirefoxCanary, "failed Apply advanced the committed DNS policy")
+			} else {
+				assert.NoError(t, err, "Apply did not commit the new DNS policy")
+				assert.NotEqual(t, before.Revision, got.Revision, "Apply did not commit the new DNS policy")
+				assert.Equal(t, next.DNS.FirefoxCanary, got.DNS.FirefoxCanary, "Apply did not commit the new DNS policy")
 			}
-			if got := d.FirewallStatus(ctx); got.State != "active" || d.routeRelease != nil || d.routeReleasePending {
-				t.Errorf("native firewall or route lease did not settle: state=%s route release pending=%t", got.State, d.routeReleasePending)
-			}
+			assert.Equal(t, "active", d.FirewallStatus(ctx).State, "native firewall did not settle")
+			assert.Nil(t, d.routeRelease, "route lease did not settle")
+			assert.False(t, d.routeReleasePending, "route lease release still pending")
 		})
 	}
 }

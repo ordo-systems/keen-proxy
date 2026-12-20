@@ -1,6 +1,10 @@
 package demo
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestDemoDomainsOmitsUnappliedCachedRecords(t *testing.T) {
 	d := newDemoRefreshFixture()
@@ -8,10 +12,10 @@ func TestDemoDomainsOmitsUnappliedCachedRecords(t *testing.T) {
 	demoResolve(d.domainCache, []string{"retired.test", "cdn.applied.test"})
 
 	got := d.Domains().Records
-	if len(got) != 1 || got[0].Name != "cdn.applied.test" {
-		t.Fatalf("visible records = %+v, want only cdn.applied.test", got)
-	}
-	if saved := d.domainCache.Snapshot([]string{"retired.test"}); len(saved) != 1 || saved[0].Name != "retired.test" {
-		t.Fatalf("retired record was missing from the backing cache: %+v", saved)
-	}
+	require.Len(t, got, 1, "visible records = %+v, want only cdn.applied.test", got)
+	require.Equal(t, "cdn.applied.test", got[0].Name, "visible records")
+
+	saved := d.domainCache.Snapshot([]string{"retired.test"})
+	require.Len(t, saved, 1, "retired record was missing from the backing cache: %+v", saved)
+	require.Equal(t, "retired.test", saved[0].Name, "retired record was missing from the backing cache")
 }

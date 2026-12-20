@@ -2,13 +2,13 @@ package daemon
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -21,34 +21,22 @@ func TestRestrictedApplyKeepsCommittedPanelAccess(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	base := quietConfig(t)
 	base.API.NoTokenFrom = []string{"192.168.7.0/24"}
-	if err := d.Apply(t.Context(), base); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), base))
 	read := d.Config().Clone()
 	read.Revision = "" // Older clients send no revision.
 
 	narrowed := d.Config().Clone()
 	narrowed.API.NoTokenFrom = nil
-	if err := d.Apply(t.Context(), narrowed); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), narrowed))
 	restricted := RestrictPanelAccess(t.Context())
-	if err := d.Apply(restricted, read); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless Apply over a newer panel access change: %v", err)
-	}
-	if got := d.Config().API.NoTokenFrom; len(got) != 0 {
-		t.Fatalf("tokenless Apply restored token-exempt networks: %v", got)
-	}
+	require.ErrorIs(t, d.Apply(restricted, read), ErrPanelAccess, "tokenless Apply over a newer panel access change")
+	require.Empty(t, d.Config().API.NoTokenFrom, "tokenless Apply restored token-exempt networks")
 
 	edit := d.Config().Clone()
 	edit.Revision = ""
 	edit.Groups = append(edit.Groups, model.Group{Name: "g", Target: model.TargetDirect, Entries: []string{"example.com"}})
-	if err := d.Apply(restricted, edit); err != nil {
-		t.Fatalf("tokenless Apply without panel access changes: %v", err)
-	}
-	if !slices.ContainsFunc(d.Config().Groups, func(g model.Group) bool { return g.Name == "g" }) {
-		t.Fatal("tokenless routing change was not committed")
-	}
+	require.NoError(t, d.Apply(restricted, edit), "tokenless Apply without panel access changes")
+	require.True(t, slices.ContainsFunc(d.Config().Groups, func(g model.Group) bool { return g.Name == "g" }), "tokenless routing change was not committed")
 }
 
 func TestRestrictedApplyKeepsCommittedDNSTargets(t *testing.T) {
@@ -58,28 +46,19 @@ func TestRestrictedApplyKeepsCommittedDNSTargets(t *testing.T) {
 	base := quietConfig(t)
 	base.DNS.Route = "direct"
 	base.DNS.Upstreams = []string{"127.0.0.1"}
-	if err := d.Apply(t.Context(), base); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), base))
 
 	stale := d.Config()
 	stale.Revision = "" // The authorization check also covers clients without revisions.
 	next := d.Config()
 	next.DNS.Upstreams = []string{"127.0.0.2"}
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 
 	ctx := RestrictPanelAccess(t.Context())
-	if err := d.Apply(ctx, stale); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless Apply would restore a removed DNS target: %v", err)
-	}
-	if _, err := d.CheckDNS(ctx, stale); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless CheckDNS would probe a removed DNS target: %v", err)
-	}
-	if got := d.Config().DNS.Upstreams; !slices.Equal(got, next.DNS.Upstreams) {
-		t.Fatalf("the refused Apply changed the committed resolver: %v", got)
-	}
+	require.ErrorIs(t, d.Apply(ctx, stale), ErrPanelAccess, "tokenless Apply would restore a removed DNS target")
+	_, err := d.CheckDNS(ctx, stale)
+	require.ErrorIs(t, err, ErrPanelAccess, "tokenless CheckDNS would probe a removed DNS target")
+	require.Equal(t, next.DNS.Upstreams, d.Config().DNS.Upstreams, "the refused Apply changed the committed resolver")
 }
 
 func TestRestrictedApplyProtectsDNSClientIP(t *testing.T) {
@@ -91,35 +70,21 @@ func TestRestrictedApplyProtectsDNSClientIP(t *testing.T) {
 	base.DNS.Route = "direct"
 	base.DNS.Upstreams = []string{recipient}
 	base.DNS.Bootstrap = map[string]string{"resolver.example": "127.0.0.1"}
-	if err := d.Apply(t.Context(), base); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), base))
 
 	ctx := RestrictPanelAccess(t.Context())
 	draft := d.Config()
 	draft.Revision = ""
 	draft.DNS.ClientIPUpstream = recipient
-	if err := d.Apply(ctx, draft); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless Apply enabling client IP forwarding: %v", err)
-	}
-	if got := d.Config().DNS.ClientIPUpstream; got != "" {
-		t.Fatalf("refused Apply enabled forwarding to %q", got)
-	}
-	if err := d.Apply(t.Context(), draft); err != nil {
-		t.Fatalf("Apply with management credentials denied: %v", err)
-	}
-	if got := d.Config().DNS.ClientIPUpstream; got != recipient {
-		t.Fatalf("Apply with management credentials committed recipient %q, want %q", got, recipient)
-	}
+	require.ErrorIs(t, d.Apply(ctx, draft), ErrPanelAccess, "tokenless Apply enabling client IP forwarding")
+	require.Empty(t, d.Config().DNS.ClientIPUpstream, "refused Apply enabled forwarding")
+	require.NoError(t, d.Apply(t.Context(), draft), "Apply with management credentials denied")
+	require.Equal(t, recipient, d.Config().DNS.ClientIPUpstream, "Apply with management credentials committed recipient")
 
 	disable := d.Config()
 	disable.DNS.ClientIPUpstream = ""
-	if err := d.Apply(ctx, disable); err != nil {
-		t.Fatalf("tokenless Apply disabling client IP forwarding: %v", err)
-	}
-	if got := d.Config().DNS.ClientIPUpstream; got != "" {
-		t.Fatalf("Apply did not disable forwarding to %q", got)
-	}
+	require.NoError(t, d.Apply(ctx, disable), "tokenless Apply disabling client IP forwarding")
+	require.Empty(t, d.Config().DNS.ClientIPUpstream, "Apply did not disable forwarding")
 }
 
 func TestRestrictedApplyProtectsFeedDestinationAndHWID(t *testing.T) {
@@ -150,13 +115,13 @@ func TestRestrictedApplyProtectsFeedDestinationAndHWID(t *testing.T) {
 			after := before.Clone()
 			after.Subscriptions = []model.Subscription{tc.after}
 			after.Subscriptions[0].Name = "Updated label"
-			if err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after); (err != nil) != tc.refused ||
-				err != nil && !errors.Is(err, ErrPanelAccess) {
-				t.Fatalf("tokenless Apply refusal = %t, want %t: %v", err != nil, tc.refused, err)
+			err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after)
+			if tc.refused {
+				require.ErrorIs(t, err, ErrPanelAccess, "tokenless Apply should be refused")
+			} else {
+				require.NoError(t, err, "tokenless Apply should be allowed")
 			}
-			if err := CheckPanelAccess(t.Context(), before, after); err != nil {
-				t.Fatalf("Apply with management credentials denied: %v", err)
-			}
+			require.NoError(t, CheckPanelAccess(t.Context(), before, after), "Apply with management credentials denied")
 		})
 	}
 }
@@ -308,13 +273,13 @@ func TestRestrictedApplyProtectsNativeRuleSets(t *testing.T) {
 			before.Defaults()
 			after := before.Clone()
 			tc.mutate(after)
-			if err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after); (err != nil) != tc.refused ||
-				err != nil && !errors.Is(err, ErrPanelAccess) {
-				t.Fatalf("tokenless Apply refusal = %t, want %t: %v", err != nil, tc.refused, err)
+			err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after)
+			if tc.refused {
+				require.ErrorIs(t, err, ErrPanelAccess, "tokenless Apply should be refused")
+			} else {
+				require.NoError(t, err, "tokenless Apply should be allowed")
 			}
-			if err := CheckPanelAccess(t.Context(), before, after); err != nil {
-				t.Fatalf("Apply with management credentials denied: %v", err)
-			}
+			require.NoError(t, CheckPanelAccess(t.Context(), before, after), "Apply with management credentials denied")
 		})
 	}
 }
@@ -325,14 +290,10 @@ func TestRestrictedApplyRefusesRawProfileFile(t *testing.T) {
 	holdMemoryLimit(t)
 	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(t.Context(), quietConfig(t)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), quietConfig(t)))
 	const content = "local-file-content-marker"
 	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	draft := d.Config()
 	draft.Revision = ""
 	draft.Connections = append(draft.Connections, model.Connection{ID: "raw", Type: model.ConnSingBox, Outbound: map[string]any{
@@ -340,12 +301,9 @@ func TestRestrictedApplyRefusesRawProfileFile(t *testing.T) {
 		"tls": map[string]any{"enabled": true, "server_name": "example.com", "certificate_path": path},
 	}})
 	err := d.Apply(RestrictPanelAccess(t.Context()), draft)
-	if !errors.Is(err, ErrPanelAccess) || strings.Contains(fmt.Sprint(err), content) {
-		t.Fatalf("tokenless Apply of a raw profile reading a local file: %v", err)
-	}
-	if got := d.Config().Connections; len(got) != 0 {
-		t.Fatalf("refused Apply committed connections: %v", got)
-	}
+	require.ErrorIs(t, err, ErrPanelAccess, "tokenless Apply of a raw profile reading a local file")
+	require.NotContains(t, err.Error(), content, "tokenless Apply leaked local file content")
+	require.Empty(t, d.Config().Connections, "refused Apply committed connections")
 }
 
 // Enabling a previously disabled protected raw profile starts constructing it in
@@ -356,9 +314,7 @@ func TestRestrictedApplyRefusesEnablingDisabledRawProfile(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	const content = "disabled-raw-file-marker"
 	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	base := quietConfig(t)
 	base.Connections = []model.Connection{{
 		ID:       "raw",
@@ -369,19 +325,16 @@ func TestRestrictedApplyRefusesEnablingDisabledRawProfile(t *testing.T) {
 			"tls": map[string]any{"enabled": true, "server_name": "example.com", "certificate_path": path},
 		},
 	}}
-	if err := d.Apply(t.Context(), base); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), base))
 	draft := d.Config()
 	draft.Revision = ""
 	draft.Connections[0].Disabled = false
 	err := d.Apply(RestrictPanelAccess(t.Context()), draft)
-	if !errors.Is(err, ErrPanelAccess) || strings.Contains(fmt.Sprint(err), content) {
-		t.Fatalf("tokenless Apply enabling disabled raw profile: %v", err)
-	}
-	if got := d.Config().Connections; len(got) != 1 || !got[0].Disabled {
-		t.Fatalf("refused Apply changed saved profile state: %+v", got)
-	}
+	require.ErrorIs(t, err, ErrPanelAccess, "tokenless Apply enabling disabled raw profile")
+	require.NotContains(t, err.Error(), content, "tokenless Apply leaked local file content")
+	got := d.Config().Connections
+	require.Len(t, got, 1, "refused Apply changed saved profile state: %+v", got)
+	require.True(t, got[0].Disabled, "refused Apply changed saved profile state: %+v", got)
 }
 
 // Token-exempt editors may keep approved raw objects and add profiles that the
@@ -395,9 +348,7 @@ func TestRestrictedApplyProtectsRawProfiles(t *testing.T) {
 	decode := func(raw string) map[string]any {
 		t.Helper()
 		var out map[string]any
-		if err := json.Unmarshal([]byte(raw), &out); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &out))
 		return out
 	}
 	raw := func(id string, outbound map[string]any) model.Connection {
@@ -437,13 +388,13 @@ func TestRestrictedApplyProtectsRawProfiles(t *testing.T) {
 			before.Defaults()
 			after := before.Clone()
 			after.Connections = tc.after
-			if err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after); (err != nil) != tc.refused ||
-				err != nil && !errors.Is(err, ErrPanelAccess) {
-				t.Fatalf("tokenless Apply refusal = %t, want %t: %v", err != nil, tc.refused, err)
+			err := CheckPanelAccess(RestrictPanelAccess(t.Context()), before, after)
+			if tc.refused {
+				require.ErrorIs(t, err, ErrPanelAccess, "tokenless Apply should be refused")
+			} else {
+				require.NoError(t, err, "tokenless Apply should be allowed")
 			}
-			if err := CheckPanelAccess(t.Context(), before, after); err != nil {
-				t.Fatalf("Apply with management credentials denied: %v", err)
-			}
+			require.NoError(t, CheckPanelAccess(t.Context(), before, after), "Apply with management credentials denied")
 		})
 	}
 }
@@ -454,26 +405,18 @@ func TestRestrictedDaemonApplyProtectsNativeRuleSets(t *testing.T) {
 	base := quietConfig(t)
 	d := newMemoryDaemon(t, writeSavedConfig(t, base), &gateRunner{})
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(ctx, base); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, base))
 
 	digestA, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "a.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	digestB, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "b.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	initial := d.Config().Clone()
 	initial.NativeRuleSets = []model.NativeRuleSet{
 		{ID: "feed-a", Name: "Feed A", Digest: digestA, URL: "https://lists.example/a.srs"},
 	}
-	if err := d.Apply(ctx, initial); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, initial))
 	committedRev := d.Config().Revision
 	restricted := RestrictPanelAccess(ctx)
 
@@ -481,38 +424,28 @@ func TestRestrictedDaemonApplyProtectsNativeRuleSets(t *testing.T) {
 	addNew.NativeRuleSets = append(addNew.NativeRuleSets, model.NativeRuleSet{
 		ID: "feed-b", Name: "Feed B", Digest: digestB, URL: "https://lists.example/b.srs",
 	})
-	if err := d.Apply(restricted, addNew); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless Apply adding native SRS source: %v", err)
-	}
-	if got := d.Config(); got.Revision != committedRev || len(got.NativeRuleSets) != 1 {
-		t.Fatalf("refused add changed committed state: rev=%q sources=%+v", got.Revision, got.NativeRuleSets)
-	}
+	require.ErrorIs(t, d.Apply(restricted, addNew), ErrPanelAccess, "tokenless Apply adding native SRS source")
+	got := d.Config()
+	require.Equal(t, committedRev, got.Revision, "refused add changed committed state")
+	require.Len(t, got.NativeRuleSets, 1, "refused add changed committed state")
 
 	retarget := d.Config().Clone()
 	retarget.NativeRuleSets[0].URL = "https://lists.example/retarget.srs"
-	if err := d.Apply(restricted, retarget); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("tokenless Apply retargeting native SRS source: %v", err)
-	}
-	if got := d.Config(); got.Revision != committedRev || got.NativeRuleSets[0].URL != "https://lists.example/a.srs" {
-		t.Fatalf("refused retarget changed committed state: rev=%q sources=%+v", got.Revision, got.NativeRuleSets)
-	}
+	require.ErrorIs(t, d.Apply(restricted, retarget), ErrPanelAccess, "tokenless Apply retargeting native SRS source")
+	got = d.Config()
+	require.Equal(t, committedRev, got.Revision, "refused retarget changed committed state")
+	require.Equal(t, "https://lists.example/a.srs", got.NativeRuleSets[0].URL, "refused retarget changed committed state")
 
 	routingEdit := d.Config().Clone()
 	routingEdit.Groups = append(routingEdit.Groups, model.Group{
 		Name: "Split", Target: model.TargetDirect, NativeRuleSets: []string{"feed-a"},
 	})
-	if err := d.Apply(restricted, routingEdit); err != nil {
-		t.Fatalf("tokenless routing edit with unchanged native SRS source: %v", err)
-	}
+	require.NoError(t, d.Apply(restricted, routingEdit), "tokenless routing edit with unchanged native SRS source")
 
 	withToken := d.Config().Clone()
 	withToken.NativeRuleSets = append(withToken.NativeRuleSets, model.NativeRuleSet{
 		ID: "feed-b", Name: "Feed B", Digest: digestB, URL: "https://lists.example/b.srs",
 	})
-	if err := d.Apply(ctx, withToken); err != nil {
-		t.Fatalf("privileged Apply adding native SRS source: %v", err)
-	}
-	if len(d.Config().NativeRuleSets) != 2 {
-		t.Fatalf("privileged Apply did not commit new source: %+v", d.Config().NativeRuleSets)
-	}
+	require.NoError(t, d.Apply(ctx, withToken), "privileged Apply adding native SRS source")
+	require.Len(t, d.Config().NativeRuleSets, 2, "privileged Apply did not commit new source")
 }

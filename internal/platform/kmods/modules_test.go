@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUpdateGuardKernelRegistrationUsesEnabledFamilies(t *testing.T) {
@@ -20,19 +22,24 @@ func TestUpdateGuardKernelRegistrationUsesEnabledFamilies(t *testing.T) {
 		"proc/sys/net/ipv6/conf/lan/forwarding": {Data: []byte("0\n")},
 	}
 	ipv6, known := ipv6Forwarding(root)
-	if got := guardRegistrations(root, ipv6, known); got.IPv4 != "registered" || got.IPv6 != "not_required" || got.combined() != "registered" {
-		t.Fatalf("IPv4-only guard: %+v", got)
-	}
+	got := guardRegistrations(root, ipv6, known)
+	require.Equal(t, "registered", got.IPv4, "IPv4-only guard: %+v", got)
+	require.Equal(t, "not_required", got.IPv6, "IPv4-only guard: %+v", got)
+	require.Equal(t, "registered", got.combined(), "IPv4-only guard: %+v", got)
+
 	root["proc/sys/net/ipv6/conf/lan/forwarding"].Data = []byte("1\n")
 	ipv6, known = ipv6Forwarding(root)
-	if got := guardRegistrations(root, ipv6, known); got.IPv4 != "registered" || got.IPv6 != "unregistered" || got.combined() != "unregistered" {
-		t.Fatalf("guard with IPv6 forwarding on a LAN interface: %+v", got)
-	}
+	got = guardRegistrations(root, ipv6, known)
+	require.Equal(t, "registered", got.IPv4, "guard with IPv6 forwarding on a LAN interface: %+v", got)
+	require.Equal(t, "unregistered", got.IPv6, "guard with IPv6 forwarding on a LAN interface: %+v", got)
+	require.Equal(t, "unregistered", got.combined(), "guard with IPv6 forwarding on a LAN interface: %+v", got)
+
 	delete(root, "proc/net/ip6_tables_matches")
 	root["proc/net/ip_tables_matches"].Data = nil
-	if got := guardRegistrations(root, ipv6, known); got.IPv4 != "unregistered" || got.IPv6 != "unknown" || got.combined() != "unknown" {
-		t.Fatalf("IPv4 evidence lost when IPv6 inventory cannot be read: %+v", got)
-	}
+	got = guardRegistrations(root, ipv6, known)
+	require.Equal(t, "unregistered", got.IPv4, "IPv4 evidence lost when IPv6 inventory cannot be read: %+v", got)
+	require.Equal(t, "unknown", got.IPv6, "IPv4 evidence lost when IPv6 inventory cannot be read: %+v", got)
+	require.Equal(t, "unknown", got.combined(), "IPv4 evidence lost when IPv6 inventory cannot be read: %+v", got)
 }
 
 func TestKernelModuleLoadRequiresEligibilityAndRegistration(t *testing.T) {
@@ -73,9 +80,7 @@ func TestKernelModuleLoadRequiresEligibilityAndRegistration(t *testing.T) {
 				root[kernelModules[1:]].Data = []byte("xt_TPROXY 1 0 - Live 0x00\n")
 			}
 			firmware, err := os.CreateTemp(t.TempDir(), "*.ko")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer firmware.Close()
 			open := func(_, _ string) (*os.File, error) {
 				if tc.openErr != nil {
@@ -86,17 +91,23 @@ func TestKernelModuleLoadRequiresEligibilityAndRegistration(t *testing.T) {
 			loaded := false
 			verified, err := loadKernelModule(t.Context(), root, "4.9-ndm-5", "xt_TPROXY", tproxyRegistration, open, func() bool { return tc.permitted }, func(f *os.File) error {
 				loaded = true
-				if f.Name() != firmware.Name() {
-					t.Fatalf("unexpected module descriptor: %s", f.Name())
-				}
+				require.Equal(t, firmware.Name(), f.Name(), "unexpected module descriptor")
 				if tc.register {
 					root[ipv4Targets[1:]].Data = []byte("TPROXY\n")
 				}
 				return tc.loadErr
 			}, tc.autoload)
-			if loaded != tc.wantLoad || verified != tc.register || errors.Is(err, ErrModuleNotLoadable) != tc.wantRefusal ||
-				(tc.wantError == "" && err != nil) || (tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError))) {
-				t.Fatalf("load called: %t; registration verified after load: %t; error: %v", loaded, verified, err)
+			require.Equal(t, tc.wantLoad, loaded, "load called")
+			require.Equal(t, tc.register, verified, "registration verified after load")
+			if tc.wantRefusal {
+				require.ErrorIs(t, err, ErrModuleNotLoadable)
+			} else {
+				require.NotErrorIs(t, err, ErrModuleNotLoadable)
+			}
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
 			}
 		})
 	}
@@ -105,9 +116,8 @@ func TestKernelModuleLoadRequiresEligibilityAndRegistration(t *testing.T) {
 func TestCanceledKernelModuleLoadDoesNotProbe(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := loadKernelModule(ctx, nil, "4.9-ndm-5", "xt_TPROXY", tproxyRegistration, nil, nil, nil, false); !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %v, want cancellation", err)
-	}
+	_, err := loadKernelModule(ctx, nil, "4.9-ndm-5", "xt_TPROXY", tproxyRegistration, nil, nil, nil, false)
+	require.ErrorIs(t, err, context.Canceled, "want cancellation")
 }
 
 func TestModulePlatformReleasePreservesAutoloadCancellation(t *testing.T) {
@@ -139,23 +149,22 @@ func TestModulePlatformReleasePreservesAutoloadCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			readFile := func(path string) ([]byte, error) {
-				if path != kernelRelease {
-					t.Fatalf("unexpected file read: %s", path)
-				}
+				require.Equal(t, kernelRelease, path, "unexpected file read")
 				return []byte(tc.release), nil
 			}
 			version := func(_ context.Context, name string) ([]byte, error) {
-				if name != "fixture-iptables" {
-					t.Fatalf("unexpected version command: %q", name)
-				}
+				require.Equal(t, "fixture-iptables", name, "unexpected version command")
 				if tc.cancel {
 					cancel()
 				}
 				return []byte(tc.version), tc.versionErr
 			}
 			gotRelease, err := modulePlatformRelease(ctx, "fixture-iptables", tc.autoload, readFile, version)
-			if gotRelease != tc.wantRelease || (tc.wantErr == nil && err != nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
-				t.Fatalf("modulePlatformRelease = (%q, %v), want (%q, %v)", gotRelease, err, tc.wantRelease, tc.wantErr)
+			require.Equal(t, tc.wantRelease, gotRelease)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
 			}
 		})
 	}
@@ -186,18 +195,22 @@ func TestKernelModuleAutoloadEnrollmentRequiresRegistrationAndFirmware(t *testin
 		opened := false
 		status := moduleStatus(root, "4.9-ndm-5", "xt_comment", tc.registration, func(release, name string) (*os.File, error) {
 			opened = true
-			if release != "4.9-ndm-5" || name != "xt_comment" {
-				t.Fatalf("unexpected firmware descriptor %q, %q", release, name)
-			}
+			require.Equal(t, "4.9-ndm-5", release, "unexpected firmware descriptor release")
+			require.Equal(t, "xt_comment", name, "unexpected firmware descriptor name")
 			if tc.firmwareErr != nil {
 				return nil, tc.firmwareErr
 			}
 			return os.Open(os.DevNull)
 		}, func() bool { return true })
-		if opened != tc.wantOpen || status.CanAutoload != tc.wantAutoload || status.FirmwarePresent != tc.wantFirmware ||
-			(tc.loaded && (status.State != moduleLoadedUnregistered || status.CanLoad)) ||
-			(tc.registration == moduleRegistered && status.State != moduleRegistered) {
-			t.Errorf("%+v: opened descriptor=%t, status=%+v", tc, opened, status)
+		assert.Equal(t, tc.wantOpen, opened, "%+v: opened descriptor", tc)
+		assert.Equal(t, tc.wantAutoload, status.CanAutoload, "%+v: status=%+v", tc, status)
+		assert.Equal(t, tc.wantFirmware, status.FirmwarePresent, "%+v: status=%+v", tc, status)
+		if tc.loaded {
+			assert.Equal(t, moduleLoadedUnregistered, status.State, "%+v: status=%+v", tc, status)
+			assert.False(t, status.CanLoad, "%+v: status=%+v", tc, status)
+		}
+		if tc.registration == moduleRegistered {
+			assert.Equal(t, moduleRegistered, status.State, "%+v: status=%+v", tc, status)
 		}
 	}
 }
@@ -220,9 +233,10 @@ func TestUpdateGuardReportsFirmwareWhenOneFamilyIsKnownUnregistered(t *testing.T
 			return os.Open(os.DevNull)
 		}
 		status := guardModuleStatus(nil, "4.9-ndm-5", tc.families, open, func() bool { return true })
-		if status.State != ModuleUnknown || status.CanLoad || status.CanAutoload || status.FirmwarePresent != tc.wantFirmware {
-			t.Errorf("%+v: unexpected diagnostic evidence %+v", tc, status)
-		}
+		assert.Equal(t, ModuleUnknown, status.State, "%+v: unexpected diagnostic evidence %+v", tc, status)
+		assert.False(t, status.CanLoad, "%+v: unexpected diagnostic evidence %+v", tc, status)
+		assert.False(t, status.CanAutoload, "%+v: unexpected diagnostic evidence %+v", tc, status)
+		assert.Equal(t, tc.wantFirmware, status.FirmwarePresent, "%+v: unexpected diagnostic evidence %+v", tc, status)
 	}
 }
 
@@ -257,9 +271,8 @@ func TestGuardKernelModuleBootWithMissingFilterInventory(t *testing.T) {
 			opened := false
 			open := func(release, name string) (*os.File, error) {
 				opened = true
-				if release != "4.9-ndm-5" || name != "xt_comment" {
-					t.Fatalf("unexpected firmware descriptor %q, %q", release, name)
-				}
+				require.Equal(t, "4.9-ndm-5", release, "unexpected firmware descriptor release")
+				require.Equal(t, "xt_comment", name, "unexpected firmware descriptor name")
 				if tc.openErr != nil {
 					return nil, tc.openErr
 				}
@@ -268,9 +281,7 @@ func TestGuardKernelModuleBootWithMissingFilterInventory(t *testing.T) {
 			loaded := false
 			load := func(file *os.File) error {
 				loaded = true
-				if file.Name() != os.DevNull {
-					t.Fatalf("incorrect descriptor: %q", file.Name())
-				}
+				require.Equal(t, os.DevNull, file.Name(), "incorrect descriptor")
 				if tc.afterMatches != "" {
 					root["proc/net/ip_tables_names"].Data = []byte("nat\nfilter\n")
 					root["proc/net/ip_tables_matches"] = &fstest.MapFile{Data: []byte(tc.afterMatches)}
@@ -278,12 +289,16 @@ func TestGuardKernelModuleBootWithMissingFilterInventory(t *testing.T) {
 				return nil
 			}
 			verified, err := loadKernelModule(t.Context(), root, "4.9-ndm-5", "xt_comment", guardAutoloadRegistration, open, func() bool { return true }, load, tc.autoload)
-			if opened != (tc.wantLoad || tc.openErr != nil) || loaded != tc.wantLoad || verified != tc.wantVerified ||
-				(tc.wantErr == "" && err != nil) || (tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr))) {
-				t.Fatalf("opened=%t loaded=%t verified=%t error=%v", opened, loaded, verified, err)
+			require.Equal(t, tc.wantLoad || tc.openErr != nil, opened, "opened")
+			require.Equal(t, tc.wantLoad, loaded, "loaded")
+			require.Equal(t, tc.wantVerified, verified, "verified")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
 			}
-			if tc.afterMatches == "" && guardRegistrations(root, false, true).combined() != ModuleUnknown {
-				t.Fatalf("guard boot changed unknown registration evidence")
+			if tc.afterMatches == "" {
+				require.Equal(t, ModuleUnknown, guardRegistrations(root, false, true).combined(), "guard boot changed unknown registration evidence")
 			}
 		})
 	}

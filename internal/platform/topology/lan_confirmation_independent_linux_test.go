@@ -4,6 +4,8 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -35,18 +37,15 @@ func TestLANConfirmationOffersIndependentCandidates(t *testing.T) {
 	candidates := func(scope *model.OpenWrtScope) map[string]string {
 		t.Helper()
 		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got.LANConfirmationCandidates
 	}
 	ordinary := candidates(nil)
 	home, work := ordinary["br-home"], ordinary["br-work"]
-	if len(ordinary) != 2 || home == "" || work == "" || home == work {
-		t.Fatalf("want two distinct candidates for the selected bridges only, got %v", ordinary)
-	}
+	require.Len(t, ordinary, 2, "want two distinct candidates for the selected bridges only, got %v", ordinary)
+	require.NotEmpty(t, home, "want two distinct candidates for the selected bridges only, got %v", ordinary)
+	require.NotEmpty(t, work, "want two distinct candidates for the selected bridges only, got %v", ordinary)
+	require.NotEqual(t, home, work, "want two distinct candidates for the selected bridges only, got %v", ordinary)
 	scoped := candidates(&model.OpenWrtScope{Ingress: "br-work", DNSListen: "198.51.100.1:15354"})
-	if len(scoped) != 1 || scoped["br-home"] != home {
-		t.Fatalf("want the unchanged home candidate only with work scoped, got %v", scoped)
-	}
+	assert.Equal(t, map[string]string{"br-home": home}, scoped, "want the unchanged home candidate only with work scoped")
 }

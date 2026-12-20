@@ -1,10 +1,11 @@
 package daemon
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigChangesRegressionOrderedSummary(t *testing.T) {
@@ -85,12 +86,9 @@ func TestConfigChangesRegressionOrderedSummary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Exact equality also rules out publishing any synthetic private values.
-			if got := configChanges(tc.before, tc.cfg); got != tc.want {
-				t.Errorf("audit summary = %q, want %q", got, tc.want)
-			}
-			if !reflect.DeepEqual(before, wantBefore) || !reflect.DeepEqual(after, wantAfter) {
-				t.Fatal("summarizing configuration changed an input")
-			}
+			assert.Equal(t, tc.want, configChanges(tc.before, tc.cfg), "audit summary")
+			require.Equal(t, wantBefore, before, "summarizing configuration changed an input")
+			require.Equal(t, wantAfter, after, "summarizing configuration changed an input")
 		})
 	}
 }
@@ -128,9 +126,7 @@ func TestConfigChangesRegressionComparisonBoundaries(t *testing.T) {
 			model.Config{System: model.System{MemoryLimitMiB: &smallerBudget}}, "memory limit: 256 → 192 MiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := configChanges(&tc.before, &tc.cfg); got != tc.want {
-				t.Errorf("audit summary = %q, want %q", got, tc.want)
-			}
+			assert.Equal(t, tc.want, configChanges(&tc.before, &tc.cfg), "audit summary")
 		})
 	}
 }

@@ -2,8 +2,9 @@ package daemon
 
 import (
 	"encoding/json"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestNDMSObjectFieldsAndAcceptance(t *testing.T) {
@@ -47,12 +48,8 @@ func TestNDMSObjectFieldsAndAcceptance(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fields, ok := ndmsObject([]byte(tt.body))
-			if ok != tt.ok {
-				t.Errorf("accepted = %t, want %t", ok, tt.ok)
-			}
-			if !reflect.DeepEqual(fields, tt.fields) {
-				t.Errorf("fields = %q, want %q", fields, tt.fields)
-			}
+			assert.Equal(t, tt.ok, ok, "accepted")
+			assert.Equal(t, tt.fields, fields, "fields")
 		})
 	}
 }

@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNDMSReadSnapshot(t *testing.T) {
@@ -33,34 +36,34 @@ func TestNDMSReadSnapshot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
-					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-				}
+				assert.Equal(t, http.MethodGet, r.Method, "unexpected request: %s %s", r.Method, r.URL)
+				assert.Empty(t, r.URL.RawQuery, "unexpected request: %s %s", r.Method, r.URL)
+				assert.Empty(t, r.Header.Get("Authorization"), "unexpected request: %s %s", r.Method, r.URL)
 				switch r.URL.Path {
 				case ndmsCatalogPath:
 					_, _ = w.Write([]byte(tc.catalog))
 				case ndmsHotspotPath:
 					_, _ = w.Write([]byte(tc.hotspot))
 				default:
-					t.Errorf("unexpected RCI path: %s", r.URL.Path)
+					assert.Failf(t, "unexpected RCI path", "unexpected RCI path: %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
 				}
 			}))
 			defer server.Close()
 			snapshot, reason := readNDMSSnapshot(context.Background(), newNDMSClient(), server.URL)
-			if reason != tc.reason {
-				t.Fatalf("reason = %q, want %q", reason, tc.reason)
-			}
+			require.Equal(t, tc.reason, reason, "reason")
 			if tc.name == "known" {
-				if len(snapshot.policies) != 2 || snapshot.policies[0] != (NDMSPolicy{ID: "Policy0", Name: "Selected"}) {
-					t.Fatalf("catalog = %+v", snapshot.policies)
-				}
-				if policy, known := snapshot.hosts["02:00:00:00:00:02"]; !known || policy != "" || snapshot.hosts["02:00:00:00:00:01"] != "Policy0" {
-					t.Fatalf("hosts = %+v", snapshot.hosts)
-				}
+				require.Len(t, snapshot.policies, 2, "catalog = %+v", snapshot.policies)
+				require.Equal(t, NDMSPolicy{ID: "Policy0", Name: "Selected"}, snapshot.policies[0], "catalog = %+v", snapshot.policies)
+				policy, known := snapshot.hosts["02:00:00:00:00:02"]
+				require.True(t, known, "hosts = %+v", snapshot.hosts)
+				require.Empty(t, policy, "hosts = %+v", snapshot.hosts)
+				require.Equal(t, "Policy0", snapshot.hosts["02:00:00:00:00:01"], "hosts = %+v", snapshot.hosts)
 			}
-			if tc.name == "empty" && (snapshot.policies == nil || len(snapshot.policies) != 0 || len(snapshot.hosts) != 0) {
-				t.Fatalf("empty snapshot = %+v", snapshot)
+			if tc.name == "empty" {
+				require.NotNil(t, snapshot.policies, "empty snapshot = %+v", snapshot)
+				require.Empty(t, snapshot.policies, "empty snapshot = %+v", snapshot)
+				require.Empty(t, snapshot.hosts, "empty snapshot = %+v", snapshot)
 			}
 		})
 	}
@@ -79,20 +82,14 @@ func TestNDMSReadDoesNotUseProxyOrRedirect(t *testing.T) {
 		{http.StatusInternalServerError, ndmsRead},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != ndmsCatalogPath {
-				t.Errorf("followed redirect or read after failure: %s", r.URL.Path)
-			}
+			assert.Equal(t, ndmsCatalogPath, r.URL.Path, "followed redirect or read after failure: %s", r.URL.Path)
 			w.Header().Set("Location", "/redirect")
 			w.WriteHeader(tc.status)
 		}))
 		client := newNDMSClient()
-		if client.Transport.(*http.Transport).Proxy != nil {
-			t.Fatal("transport must not consult environment proxies")
-		}
+		require.Nil(t, client.Transport.(*http.Transport).Proxy, "transport must not consult environment proxies")
 		_, reason := readNDMSSnapshot(context.Background(), client, server.URL)
 		server.Close()
-		if reason != tc.reason {
-			t.Errorf("HTTP %d: reason = %q, want %q", tc.status, reason, tc.reason)
-		}
+		assert.Equal(t, tc.reason, reason, "HTTP %d reason", tc.status)
 	}
 }

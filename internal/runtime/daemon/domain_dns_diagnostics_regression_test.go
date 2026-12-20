@@ -1,12 +1,12 @@
 package daemon
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/require"
 )
 
 func dnsDiagnosticRecord(name string, ips ...string) domaincache.Record {
@@ -58,9 +58,7 @@ func TestDNSRouteNoteDiagnosticsRegression(t *testing.T) {
 		{"no matching address", selected, "203.0.113.3", " · DNS: ", cfg},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := dnsRouteNote(tt.cfg, records, tt.raw, tt.ip); got != tt.want {
-				t.Fatalf("journal note = %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, dnsRouteNote(tt.cfg, records, tt.raw, tt.ip), "journal note")
 		})
 	}
 	t.Run("deduplicates across tags without truncating four unique names", func(t *testing.T) {
@@ -71,9 +69,7 @@ func TestDNSRouteNoteDiagnosticsRegression(t *testing.T) {
 			dnsDiagnosticRecord("c.route.test", ip),
 		}
 		const want = " · DNS: a.route.test, c.route.test, q.route.test, second.test" + ambiguity
-		if got := dnsRouteNote(cfg, four, selected+","+second, ip); got != want {
-			t.Fatalf("journal note = %q, want %q", got, want)
-		}
+		require.Equal(t, want, dnsRouteNote(cfg, four, selected+","+second, ip), "journal note")
 	})
 	t.Run("distinct rule sets with one display label", func(t *testing.T) {
 		cfg, err := model.Parse([]byte(`
@@ -81,15 +77,11 @@ groups:
   - {name: same, target: direct, entries: [route.test]}
   - {name: same, target: direct, entries: [a.route.test]}
 `))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		records := []domaincache.Record{dnsDiagnosticRecord("a.route.test", ip)}
 		raw := compile.DomainTag(cfg.Groups[0])
 		const want = " · DNS: a.route.test"
-		if got := dnsRouteNote(cfg, records, raw, ip); got != want {
-			t.Fatalf("journal note = %q, want %q", got, want)
-		}
+		require.Equal(t, want, dnsRouteNote(cfg, records, raw, ip), "journal note")
 	})
 }
 
@@ -117,18 +109,12 @@ func TestDNSDomainConflictDiagnosticsRegression(t *testing.T) {
 		dnsDiagnosticRecord("notalpha.test", shared),
 	}
 	want := map[string][]string{shared: {"zeta · z.beta.test", "zeta · a.alpha.test", "alpha · a.alpha.test"}}
-	if got := domainConflicts(nil, records); !reflect.DeepEqual(got, map[string][]string{}) {
-		t.Fatalf("missing configuration conflicts = %#v, want an empty map", got)
-	}
+	require.Equal(t, map[string][]string{}, domainConflicts(nil, records), "missing configuration conflicts")
 	got := domainConflicts(cfg, records)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("conflicts = %v, want %v", got, want)
-	}
+	require.Equal(t, want, got, "conflicts")
 	got[shared][0] = "changed by caller"
 	delete(got, shared)
-	if got := domainConflicts(cfg, records); !reflect.DeepEqual(got, want) {
-		t.Fatalf("caller changes affected later conflicts: %v, want %v", got, want)
-	}
+	require.Equal(t, want, domainConflicts(cfg, records), "caller changes affected later conflicts")
 
 	// Distinct tags may produce the same diagnostic label; still emit it once.
 	sameLabel := &model.Config{Groups: []model.Group{
@@ -136,7 +122,5 @@ func TestDNSDomainConflictDiagnosticsRegression(t *testing.T) {
 		{Name: "same", Target: "vpn", Entries: []string{"alpha.test"}},
 	}}
 	want = map[string][]string{shared: {"same · a.alpha.test"}}
-	if got := domainConflicts(sameLabel, records); !reflect.DeepEqual(got, want) {
-		t.Fatalf("same-label conflicts = %v, want %v", got, want)
-	}
+	require.Equal(t, want, domainConflicts(sameLabel, records), "same-label conflicts")
 }

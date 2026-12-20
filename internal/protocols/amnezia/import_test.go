@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
@@ -21,9 +23,7 @@ func exportObject(last any, container string) map[string]any {
 func uriFor(t *testing.T, value any, compressed, padded bool) string {
 	t.Helper()
 	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return encodeBytes(t, raw, compressed, padded)
 }
 
@@ -31,16 +31,11 @@ func encodeBytes(t *testing.T, raw []byte, compressed, padded bool) string {
 	t.Helper()
 	if compressed {
 		var b bytes.Buffer
-		if err := binary.Write(&b, binary.BigEndian, uint32(len(raw))); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, binary.Write(&b, binary.BigEndian, uint32(len(raw))))
 		w := zlib.NewWriter(&b)
-		if _, err := w.Write(raw); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatal(err)
-		}
+		_, err := w.Write(raw)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
 		raw = b.Bytes()
 	}
 	enc := base64.RawURLEncoding
@@ -58,17 +53,18 @@ func TestImportNativeExports(t *testing.T) {
 				obj := exportObject(string(last), container)
 				obj["userName"], obj["password"], obj["description"] = "root-secret", "ssh-secret", "ssh-secret"
 				profiles, err := Import(uriFor(t, obj, compressed, padded))
-				if err != nil || len(profiles) != 1 {
-					t.Fatalf("profiles=%v err=%v", len(profiles), err)
-				}
+				require.NoError(t, err)
+				require.Len(t, profiles, 1)
 				p := profiles[0]
-				if p.ID != "" || p.Type != "amneziawg" || p.Name == "" || p.AmneziaWG != nativeConfig {
-					t.Fatalf("incorrect candidate: %s %s", p.ID, p.Type)
-				}
+				assert.Empty(t, p.ID)
+				assert.Equal(t, "amneziawg", p.Type)
+				assert.NotEmpty(t, p.Name)
+				assert.Equal(t, nativeConfig, p.AmneziaWG)
 				raw, _ := json.Marshal(p)
-				if bytes.Contains(raw, []byte("ssh-secret")) || bytes.Contains(raw, []byte("root-secret")) || bytes.Contains(raw, []byte("vpn://")) {
-					t.Fatal("envelope credential leak")
-				}
+				rawText := string(raw)
+				assert.NotContains(t, rawText, "ssh-secret", "envelope credential leak")
+				assert.NotContains(t, rawText, "root-secret", "envelope credential leak")
+				assert.NotContains(t, rawText, "vpn://", "envelope credential leak")
 			}
 		}
 	}
@@ -82,17 +78,12 @@ func TestImportStructuredAndMultiple(t *testing.T) {
 	containers[0].(map[string]any)["awg"].(map[string]any)["S1"] = "0"
 	obj["containers"] = append(containers, map[string]any{"container": "amnezia-awg", "awg": map[string]any{"last_config": map[string]any{"config": nativeConfig}}}, map[string]any{"container": "amnezia-openvpn", "openvpn": map[string]any{"last_config": "ignored"}})
 	profiles, err := Import(uriFor(t, obj, true, false))
-	if err != nil || len(profiles) != 2 {
-		t.Fatalf("profiles=%d err=%v", len(profiles), err)
-	}
+	require.NoError(t, err)
+	require.Len(t, profiles, 2)
 	for _, want := range []string{"H1 = 100-200", "I1 = <b 0x1234>", "PresharedKey = " + testKey, "ContentPaddingAddition = 0-10", "RandomTrailers = true", "Address = 10.8.0.2/32", "S1 = 0", "DNS = 1.1.1.1, 9.9.9.9"} {
-		if !strings.Contains(profiles[0].AmneziaWG, want) {
-			t.Fatalf("missing %s", want)
-		}
+		assert.Contains(t, profiles[0].AmneziaWG, want)
 	}
-	if profiles[0].Name == profiles[1].Name {
-		t.Fatal("candidate names must distinguish containers")
-	}
+	assert.NotEqual(t, profiles[0].Name, profiles[1].Name, "candidate names must distinguish containers")
 }
 
 func TestImportClassifications(t *testing.T) {
@@ -135,12 +126,9 @@ func TestImportClassifications(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			profiles, err := Import(uriFor(t, tc.value, true, false))
-			if !errors.Is(err, tc.want) || len(profiles) != 0 {
-				t.Fatalf("got %v profiles=%d want %v", err, len(profiles), tc.want)
-			}
-			if strings.Contains(err.Error(), "secret") {
-				t.Fatal("secret leaked")
-			}
+			require.ErrorIs(t, err, tc.want)
+			assert.Empty(t, profiles)
+			assert.NotContains(t, err.Error(), "secret", "secret leaked")
 		})
 	}
 }
@@ -155,9 +143,8 @@ func TestImportMalformedAndBounds(t *testing.T) {
 	bomb := []byte(strings.Repeat("x", MaxDecodedSize+1))
 	for _, input := range []string{"", "https://secret", "vpn://!!!", "vpn://AA", encodeBytes(t, []byte(`{} {}`), false, false), encodeBytes(t, mismatch, false, false), encodeBytes(t, bomb, true, false), "vpn://" + strings.Repeat("A", MaxURISize)} {
 		profiles, err := Import(input)
-		if !errors.Is(err, ErrInvalidProfile) || len(profiles) != 0 {
-			t.Fatalf("got %v profiles=%d", err, len(profiles))
-		}
+		require.ErrorIs(t, err, ErrInvalidProfile)
+		assert.Empty(t, profiles)
 	}
 }
 
@@ -170,8 +157,7 @@ func TestImportLegacyVersions(t *testing.T) {
 			obj["format_version"] = version
 		}
 		profiles, err := Import(uriFor(t, obj, true, false))
-		if err != nil || len(profiles) != 1 {
-			t.Fatalf("legacy version %d: %v", version, err)
-		}
+		require.NoError(t, err, "legacy version %d", version)
+		assert.Len(t, profiles, 1, "legacy version %d", version)
 	}
 }

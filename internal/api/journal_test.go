@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +19,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClientNameOnlyInLivePanel(t *testing.T) {
@@ -31,28 +32,31 @@ func TestClientNameOnlyInLivePanel(t *testing.T) {
 	d.journals[journal.Routes] = j
 	for _, network := range []string{"tcp", "dns"} {
 		entry := j.Add(journal.Entry{Network: network, Client: "192.0.2.10:123", ClientName: "Desk phone", Host: "example.org"})
-		if masked := supportEntry(journal.Routes, entry, archiveAliases()); masked.ClientName != "" || masked.Client == entry.Client {
-			t.Fatal(masked)
-		}
+		masked := supportEntry(journal.Routes, entry, archiveAliases())
+		require.Empty(t, masked.ClientName, "masked entry: %+v", masked)
+		require.NotEqual(t, entry.Client, masked.Client, "masked entry: %+v", masked)
 	}
 	j.Add(journal.Entry{Client: "192.0.2.10:456"})
 	for _, q := range []string{"desk", "192.0.2.10"} {
 		w := do(t, h, "GET", "/api/journal/routes?q="+q, "", "secret", lan)
-		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || strings.Count(w.Body.String(), `"client_name":"Desk phone"`) != 2 || !strings.Contains(w.Body.String(), "192.0.2.10:123") {
-			t.Fatal(w.Body.String())
-		}
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		require.Equal(t, 2, strings.Count(w.Body.String(), `"client_name":"Desk phone"`), w.Body.String())
+		require.Contains(t, w.Body.String(), "192.0.2.10:123")
 	}
 	export := do(t, h, "GET", "/api/journal/routes/export", "", "secret", lan)
-	if export.Code != 200 || strings.Contains(export.Body.String(), "Desk phone") || strings.Contains(export.Body.String(), `"client_name"`) || !strings.Contains(export.Body.String(), "example.org") {
-		t.Fatal(export.Body.String())
-	}
+	require.Equal(t, http.StatusOK, export.Code, export.Body.String())
+	require.NotContains(t, export.Body.String(), "Desk phone")
+	require.NotContains(t, export.Body.String(), `"client_name"`)
+	require.Contains(t, export.Body.String(), "example.org")
 	raw, err := os.ReadFile(file)
-	if err != nil || !strings.Contains(string(raw), "example.org") || strings.Contains(string(raw), "Desk phone") || strings.Contains(string(raw), `"client_name"`) {
-		t.Fatal(err, string(raw))
-	}
-	if w := do(t, h, "GET", "/api/devices", "", "secret", lan); w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal(w.Code, w.Header())
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "example.org")
+	require.NotContains(t, string(raw), "Desk phone")
+	require.NotContains(t, string(raw), `"client_name"`)
+	w := do(t, h, "GET", "/api/devices", "", "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 }
 
 // A pipe has no kernel buffer: a response flush stalls until its peer reads.
@@ -87,24 +91,16 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 		defer srv.Close()
 		go srv.Serve(ln)
 
-		if err := client.SetDeadline(time.Now().Add(time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fmt.Fprint(client, "GET /api/journal/system/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n"); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, client.SetDeadline(time.Now().Add(time.Minute)))
+		_, err := fmt.Fprint(client, "GET /api/journal/system/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n")
+		require.NoError(t, err)
 		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("stream status: %d", resp.StatusCode)
-		}
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "stream status")
 		lines := bufio.NewScanner(resp.Body)
 		for _, want := range []string{": ok", "", ": ping", ""} {
-			if !lines.Scan() || lines.Text() != want {
-				t.Fatalf("stream line = %q (%v), want %q", lines.Text(), lines.Err(), want)
-			}
+			require.True(t, lines.Scan(), "stream scan error: %v, want %q", lines.Err(), want)
+			require.Equal(t, want, lines.Text(), "stream line")
 		}
 
 		// The client stays connected but stops reading after the first heartbeat.
@@ -112,7 +108,7 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-closed:
-			t.Fatal("healthy stream closed before the write deadline")
+			require.Fail(t, "healthy stream closed before the write deadline")
 		default:
 		}
 		time.Sleep(6 * time.Second)
@@ -120,10 +116,11 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 		select {
 		case <-closed:
 		default:
-			t.Fatal("stalled write kept the stream open")
+			require.Fail(t, "stalled write kept the stream open")
 		}
-		if lines.Scan() || lines.Err() != nil && !errors.Is(lines.Err(), io.ErrUnexpectedEOF) {
-			t.Fatalf("stalled connection did not close: %q (%v)", lines.Text(), lines.Err())
+		require.False(t, lines.Scan(), "stalled connection did not close: %q (%v)", lines.Text(), lines.Err())
+		if lines.Err() != nil {
+			require.ErrorIs(t, lines.Err(), io.ErrUnexpectedEOF, "stalled connection did not close: %q (%v)", lines.Text(), lines.Err())
 		}
 	})
 }
@@ -150,42 +147,33 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/routes/stream", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			req.Header.Set("Authorization", "Bearer secret")
 			resp, err := srv.Client().Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK || resp.ProtoMajor != proto {
-				t.Fatalf("stream opened with %s %s", resp.Proto, resp.Status)
-			}
+			require.Equal(t, http.StatusOK, resp.StatusCode, "stream opened with %s %s", resp.Proto, resp.Status)
+			require.Equal(t, proto, resp.ProtoMajor, "stream opened with %s %s", resp.Proto, resp.Status)
 			for name, want := range map[string]string{
 				"Content-Type":      "text/event-stream",
 				"Cache-Control":     "no-cache, no-store",
 				"X-Accel-Buffering": "no",
 			} {
-				if got := resp.Header.Get(name); got != want {
-					t.Errorf("%s = %q, want %q", name, got, want)
-				}
+				assert.Equal(t, want, resp.Header.Get(name), "header %s", name)
 			}
 
 			d.journals[journal.Routes].Add(journal.Entry{Network: "dns", Client: "192.0.2.2:53", ClientName: "Desk phone"})
-			if e := readStreamEntry(t, bufio.NewReader(resp.Body)); e.ClientName != "Desk phone" || e.Client != "192.0.2.2:53" {
-				t.Fatal(e)
-			}
+			e := readStreamEntry(t, bufio.NewReader(resp.Body))
+			require.Equal(t, "Desk phone", e.ClientName, "entry: %+v", e)
+			require.Equal(t, "192.0.2.2:53", e.Client, "entry: %+v", e)
 
 			// A local transport close should release the handler between heartbeats.
 			srv.CloseClientConnections()
 			select {
 			case <-done:
-				if ctx.Err() != nil {
-					t.Fatal("stream only closed after the client request expired")
-				}
+				require.NoError(t, ctx.Err(), "stream only closed after the client request expired")
 			case <-ctx.Done():
-				t.Fatal("closed connection kept its journal stream running")
+				require.Fail(t, "closed connection kept its journal stream running")
 			}
 		})
 	}
@@ -242,22 +230,20 @@ func TestJournalStreamCap(t *testing.T) {
 			case result := <-reported:
 				return result
 			default:
-				t.Fatal("request did not respond")
+				require.Fail(t, "request did not respond")
 				return response{}
 			}
 		}
 		checkOpen := func(w response) {
 			t.Helper()
-			if w.code != http.StatusOK || !strings.Contains(w.body, ": ok\n\n") {
-				t.Fatalf("stream did not open: %d %s", w.code, w.body)
-			}
+			require.Equal(t, http.StatusOK, w.code, "stream did not open: %s", w.body)
+			require.Contains(t, w.body, ": ok\n\n", "stream did not open")
 		}
 		checkFull := func() {
 			t.Helper()
 			w := start(ctx, "routes")
-			if w.code != http.StatusServiceUnavailable || w.contentType == "text/event-stream" {
-				t.Fatalf("stream over cap: %d %s", w.code, w.body)
-			}
+			require.Equal(t, http.StatusServiceUnavailable, w.code, "stream over cap: %s", w.body)
+			require.NotEqual(t, "text/event-stream", w.contentType, "stream over cap: %s", w.body)
 		}
 
 		// All requests are healthy; staying open must not depend on stream age.
@@ -266,9 +252,8 @@ func TestJournalStreamCap(t *testing.T) {
 			checkOpen(start(ctx, "audit"))
 		}
 		checkFull()
-		if w := do(t, h, "GET", "/api/journal/routes", "", "secret", lan); w.Code != http.StatusOK {
-			t.Fatalf("journal history while streams are full: %d %s", w.Code, w.Body)
-		}
+		w := do(t, h, "GET", "/api/journal/routes", "", "secret", lan)
+		require.Equal(t, http.StatusOK, w.Code, "journal history while streams are full: %s", w.Body)
 
 		time.Sleep(2 * time.Minute)
 		checkFull()
@@ -297,19 +282,15 @@ func TestJournalStreamMatchesHistoryOnOneLine(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			req.Header.Set("Authorization", "Bearer secret")
 			resp, err := srv.Client().Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer resp.Body.Close()
 			stream := bufio.NewReader(resp.Body)
-			if line, err := stream.ReadString('\n'); err != nil || line != ": ok\n" {
-				t.Fatalf("stream start = %q, %v", line, err)
-			}
+			line, err := stream.ReadString('\n')
+			require.NoError(t, err, "stream start")
+			require.Equal(t, ": ok\n", line, "stream start")
 
 			// The second identical record is delivered as a Count update of the first.
 			log := slog.New(journal.NewHandler(slog.NewTextHandler(io.Discard, nil), d.journals[journal.System]))
@@ -319,24 +300,17 @@ func TestJournalStreamMatchesHistoryOnOneLine(t *testing.T) {
 
 			rec := do(t, h, http.MethodGet, "/api/journal/system", "", "secret", lan)
 			var history journal.Page
-			if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil || len(history.Entries) != 1 {
-				t.Fatalf("history = %s, %v", rec.Body, err)
-			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &history), "history = %s", rec.Body)
+			require.Len(t, history.Entries, 1, "history = %s", rec.Body)
 			const want = "before\uFFFDafter id=x\uFFFDy"
-			if history.Entries[0].Message != want {
-				t.Fatalf("history message = %q, want %q", history.Entries[0].Message, want)
-			}
+			require.Equal(t, want, history.Entries[0].Message, "history message")
 			for i, e := range live {
-				if e.Message != want {
-					t.Fatalf("live entry %d message = %q, want %q", i, e.Message, want)
-				}
+				require.Equal(t, want, e.Message, "live entry %d message", i)
 			}
-			if live[1].ID != live[0].ID || live[1].Count != 2 {
-				t.Fatalf("repeat was not a count update: %+v", live)
-			}
-			if copied := journal.Format(journal.System, live[1]); strings.ContainsAny(copied, "\r\n\u2028\u2029") {
-				t.Fatalf("updated row copies across lines: %q", copied)
-			}
+			require.Equal(t, live[0].ID, live[1].ID, "repeat was not a count update: %+v", live)
+			require.Equal(t, 2, live[1].Count, "repeat was not a count update: %+v", live)
+			copied := journal.Format(journal.System, live[1])
+			require.False(t, strings.ContainsAny(copied, "\r\n\u2028\u2029"), "updated row copies across lines: %q", copied)
 		})
 	}
 }
@@ -349,9 +323,7 @@ func TestSystemClientConnectionErrorPageAndStream(t *testing.T) {
 	const want = "Client connection error from " + source + ": " + native
 
 	for _, path := range []string{"/api/journal/system", "/api/journal/system/stream"} {
-		if rec := do(t, h, http.MethodGet, path, "", "", lan); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("unauthorized %s: %d", path, rec.Code)
-		}
+		require.Equal(t, http.StatusUnauthorized, do(t, h, http.MethodGet, path, "", "", lan).Code, "unauthorized %s", path)
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -362,27 +334,23 @@ func TestSystemClientConnectionErrorPageAndStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer secret")
 	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer resp.Body.Close()
 	stream := bufio.NewReader(resp.Body)
-	if line, err := stream.ReadString('\n'); resp.StatusCode != http.StatusOK || err != nil || line != ": ok\n" {
-		t.Fatalf("stream start = status %d, %q, %v", resp.StatusCode, line, err)
-	}
+	require.Equal(t, http.StatusOK, resp.StatusCode, "stream start status")
+	line, err := stream.ReadString('\n')
+	require.NoError(t, err, "stream start")
+	require.Equal(t, ": ok\n", line, "stream start")
 
 	system := d.journals[journal.System]
 	system.AddConnectionError(netip.MustParseAddr(source), native)
 	system.Add(journal.Entry{Source: "sing-box", Level: "ERROR", Message: native})
 	live, original := readStreamEntry(t, stream), readStreamEntry(t, stream)
-	if live.Message != want || original.Message != native {
-		t.Fatalf("system SSE = %q and %q, want private diagnostic and unchanged native row", live.Message, original.Message)
-	}
+	require.Equal(t, want, live.Message, "want private diagnostic")
+	require.Equal(t, native, original.Message, "want unchanged native row")
 
 	// Match a fragment spanning the browser's displayed source and error.
 	const path = "/api/journal/system?q=2001:DB8::78%3A+connection%3A&source=sing-box"
@@ -392,18 +360,22 @@ func TestSystemClientConnectionErrorPageAndStream(t *testing.T) {
 	}{{"ERROR", 1}, {"WARN", 0}} {
 		w := do(t, h, http.MethodGet, path+"&level="+filter.level, "", "secret", lan)
 		var page journal.Page
-		if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || err != nil || len(page.Entries) != filter.rows {
-			t.Fatalf("filtered system page: %d %s (%v)", w.Code, w.Body, err)
-		}
-		if filter.rows == 1 && (page.Entries[0].ID != live.ID || page.Entries[0].Message != want || page.Entries[0].Client != "") {
-			t.Fatalf("history did not return the same message-only diagnostic: %+v", page.Entries[0])
+		require.Equal(t, http.StatusOK, w.Code, "filtered system page: %s", w.Body)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page), "filtered system page: %s", w.Body)
+		require.Len(t, page.Entries, filter.rows, "filtered system page: %s", w.Body)
+		if filter.rows == 1 {
+			require.Equal(t, live.ID, page.Entries[0].ID, "history did not return the same message-only diagnostic: %+v", page.Entries[0])
+			require.Equal(t, want, page.Entries[0].Message, "history did not return the same message-only diagnostic: %+v", page.Entries[0])
+			require.Empty(t, page.Entries[0].Client, "history did not return the same message-only diagnostic: %+v", page.Entries[0])
 		}
 	}
 
 	w := do(t, h, http.MethodGet, "/api/journal/system/export", "", "secret", lan)
-	if body := w.Body.String(); w.Code != http.StatusOK || strings.Count(body, native) != 1 || strings.Contains(body, source) {
-		t.Fatalf("system export did not retain only the native row: %d %s", w.Code, body)
-	}
+	body := w.Body.String()
+	require.Equal(t, http.StatusOK, w.Code, "system export did not retain only the native row: %s", body)
+	require.Equal(t, 1, strings.Count(body, native), "system export did not retain only the native row: %s", body)
+	require.NotContains(t, body, source, "system export did not retain only the native row")
 }
 
 // readStreamEntry decodes the next server-sent journal entry, skipping comments.
@@ -411,9 +383,7 @@ func readStreamEntry(t *testing.T, r *bufio.Reader) journal.Entry {
 	t.Helper()
 	for {
 		line, err := r.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read stream: %v", err)
-		}
+		require.NoError(t, err, "read stream")
 		data, ok := strings.CutPrefix(line, "data: ")
 		if !ok {
 			continue
@@ -422,9 +392,7 @@ func readStreamEntry(t *testing.T, r *bufio.Reader) journal.Entry {
 			journal.Entry
 			Name string `json:"client_name"`
 		}
-		if err := json.Unmarshal([]byte(data), &e); err != nil {
-			t.Fatalf("decode %q: %v", data, err)
-		}
+		require.NoError(t, json.Unmarshal([]byte(data), &e), "decode %q", data)
 		e.Entry.ClientName = e.Name
 		return e.Entry
 	}

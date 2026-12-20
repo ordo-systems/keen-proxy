@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type nativeSRSBackupBackend struct {
@@ -71,9 +73,7 @@ func TestNativeSRSDownloadContractRegression(t *testing.T) {
 			backend := &nativeSRSBackupBackend{err: tc.openErr}
 			if tc.file != "" {
 				dir := t.TempDir()
-				if err := os.Chmod(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Chmod(dir, 0o700))
 				var f *os.File
 				var err error
 				if tc.file == "directory" {
@@ -81,22 +81,15 @@ func TestNativeSRSDownloadContractRegression(t *testing.T) {
 				} else {
 					f, err = os.CreateTemp(dir, "synthetic-blob-")
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				t.Cleanup(func() { _ = f.Close() })
 				if tc.file == "closed" {
-					if err := f.Close(); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, f.Close())
 				} else if tc.file == "regular" {
-					if err := f.Truncate(tc.size); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, f.Truncate(tc.size))
 					if tc.size == int64(len(payload)) {
-						if _, err := f.WriteAt([]byte(payload), 0); err != nil {
-							t.Fatal(err)
-						}
+						_, err := f.WriteAt([]byte(payload), 0)
+						require.NoError(t, err)
 					}
 				}
 				backend.file = f
@@ -114,43 +107,35 @@ func TestNativeSRSDownloadContractRegression(t *testing.T) {
 				w := &nativeSRSBrokenBackupWriter{ResponseRecorder: rec}
 				func() {
 					defer func() {
-						if got := recover(); got != http.ErrAbortHandler {
-							t.Errorf("failed copy abort = %v, want http.ErrAbortHandler", got)
-						}
+						got := recover()
+						assert.Same(t, http.ErrAbortHandler, got, "failed copy abort")
 					}()
 					downloadNativeSRS(backend, w, req)
 				}()
-				if w.writes != 1 {
-					t.Errorf("body writes = %d, want one failed write", w.writes)
-				}
+				assert.Equal(t, 1, w.writes, "body writes")
 			} else {
 				downloadNativeSRS(backend, rec, req)
 			}
 
 			if tc.digest == digest {
-				if len(backend.digests) != 1 || backend.digests[0] != digest {
-					t.Errorf("opened digests = %q, want one call with %q", backend.digests, digest)
-				}
-			} else if len(backend.digests) != 0 {
-				t.Errorf("invalid digest reached backend: %q", backend.digests)
+				assert.Equal(t, []string{digest}, backend.digests, "opened digests")
+			} else {
+				assert.Empty(t, backend.digests, "invalid digest reached backend")
 			}
 			if backend.file != nil && tc.file != "closed" {
-				if _, err := backend.file.Stat(); !errors.Is(err, os.ErrClosed) {
-					t.Errorf("handler did not close its descriptor: Stat error = %v", err)
-				}
+				_, err := backend.file.Stat()
+				assert.ErrorIs(t, err, os.ErrClosed, "handler did not close its descriptor")
 			}
 			res := rec.Result()
 			defer res.Body.Close()
 			if tc.status != http.StatusOK {
 				assertNativeSRSStageResponse(t, rec, tc.status, tc.value)
-				if res.Header.Get("Content-Disposition") != "" || res.Header.Get("Content-Length") != "" {
-					t.Errorf("invalid backup committed attachment headers: %v", res.Header)
-				}
+				assert.Empty(t, res.Header.Get("Content-Disposition"), "invalid backup committed attachment headers: %v", res.Header)
+				assert.Empty(t, res.Header.Get("Content-Length"), "invalid backup committed attachment headers: %v", res.Header)
 				return
 			}
-			if res.StatusCode != tc.status || rec.Body.String() != tc.value {
-				t.Errorf("backup response = %d (%d bytes), want %d (%d bytes)", res.StatusCode, rec.Body.Len(), tc.status, len(tc.value))
-			}
+			assert.Equal(t, tc.status, res.StatusCode, "backup response status")
+			assert.Equal(t, tc.value, rec.Body.String(), "backup response body")
 			for key, want := range map[string]string{
 				"Content-Type":           "application/octet-stream",
 				"X-Content-Type-Options": "nosniff",
@@ -158,9 +143,7 @@ func TestNativeSRSDownloadContractRegression(t *testing.T) {
 				"Content-Length":         tc.length,
 				"Content-Range":          "",
 			} {
-				if got := res.Header.Get(key); got != want {
-					t.Errorf("committed %s = %q, want %q", key, got, want)
-				}
+				assert.Equal(t, want, res.Header.Get(key), "committed %s", key)
 			}
 		})
 	}

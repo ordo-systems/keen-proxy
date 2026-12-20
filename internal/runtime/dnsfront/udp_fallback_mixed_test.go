@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestUDPFallbackManyMixedFailures(t *testing.T) {
@@ -83,20 +84,14 @@ func TestUDPFallbackManyMixedFailures(t *testing.T) {
 					arrivals = append(arrivals, e.at.Sub(start).Round(time.Millisecond))
 				}
 				t.Logf("query %d: client=%s (%v); traffic=%v; arrivals=%v", i, elapsed.Round(time.Millisecond), err, traffic, arrivals)
-				if !slices.Equal(traffic, want) {
-					t.Errorf("query %d: traffic=%v, want %v", i, traffic, want)
-				} else if observed[1].at.Sub(observed[0].at) < 650*time.Millisecond ||
-					observed[4].at.Sub(observed[3].at) < 650*time.Millisecond {
-					t.Errorf("query %d: an encrypted attempt did not wait for the preceding silent resolver", i)
+				if assert.Equal(t, want, traffic, "query %d: traffic", i) {
+					assert.GreaterOrEqual(t, observed[1].at.Sub(observed[0].at), 650*time.Millisecond, "query %d: an encrypted attempt did not wait for the preceding silent resolver", i)
+					assert.GreaterOrEqual(t, observed[4].at.Sub(observed[3].at), 650*time.Millisecond, "query %d: an encrypted attempt did not wait for the preceding silent resolver", i)
 				}
-				if err != nil || resp == nil {
-					t.Errorf("query %d: missing DNS reply: %v", i, err)
-				} else {
+				if assert.NoError(t, err, "query %d: missing DNS reply", i) && assert.NotNil(t, resp, "query %d: missing DNS reply", i) {
 					checkFallbackIP(t, resp, udpIP)
 				}
-				if elapsed >= 4*time.Second {
-					t.Errorf("query %d: client answer took %s, want < 4s", i, elapsed)
-				}
+				assert.Less(t, elapsed, 4*time.Second, "query %d: client answer took %s, want < 4s", i, elapsed)
 
 				for endpoint, u := range s.ups {
 					u.mu.Lock()
@@ -106,13 +101,8 @@ func TestUDPFallbackManyMixedFailures(t *testing.T) {
 						cold[endpoint] = until
 					}
 					for leg, deadline := range until {
-						if !deadline.After(time.Now()) {
-							t.Errorf("query %d: endpoint %d leg %d is not in cooldown", i, endpoint+1, leg)
-						}
-						if deadline != cold[endpoint][leg] {
-							t.Errorf("query %d: endpoint %d leg %d changed cooldown expiry: %v -> %v",
-								i, endpoint+1, leg, cold[endpoint][leg], deadline)
-						}
+						assert.True(t, deadline.After(time.Now()), "query %d: endpoint %d leg %d is not in cooldown", i, endpoint+1, leg)
+						assert.Equal(t, cold[endpoint][leg], deadline, "query %d: endpoint %d leg %d changed cooldown expiry", i, endpoint+1, leg)
 					}
 				}
 			}

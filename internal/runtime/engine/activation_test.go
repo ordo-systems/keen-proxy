@@ -15,6 +15,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
@@ -28,9 +29,7 @@ func TestDisabledRawDetourFollowsFallbackOrBlocks(t *testing.T) {
 			var tunnels sync.WaitGroup
 			// SOCKS is supported by both registries; HTTP outbounds are full-only.
 			proxy, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			t.Cleanup(func() { _ = proxy.Close(); tunnels.Wait() })
 			tunnels.Add(1)
 			go func() {
@@ -79,77 +78,58 @@ func TestDisabledRawDetourFollowsFallbackOrBlocks(t *testing.T) {
 			}}
 			cfg.Defaults()
 			plan, err := compile.Compile(compile.Input{Config: cfg})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var runtime struct {
 				Log struct {
 					Disabled bool `json:"disabled"`
 				} `json:"log"`
 				Outbounds json.RawMessage `json:"outbounds"`
 			}
-			if err := json.Unmarshal(plan.SingBox, &runtime); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(plan.SingBox, &runtime))
 			runtime.Log.Disabled = true
 			raw, err := json.Marshal(runtime)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var core Engine
 			t.Cleanup(func() { _ = core.Close() })
-			if _, err := core.Apply(raw); err != nil {
-				t.Fatal(err)
-			}
+			_, err = core.Apply(raw)
+			require.NoError(t, err)
 			outbound, base, ok := core.Outbound("dependent")
-			if !ok {
-				t.Fatal("dependent outbound missing")
-			}
+			require.True(t, ok, "dependent outbound missing")
 			ctx, cancel := context.WithTimeout(base, 5*time.Second)
 			t.Cleanup(cancel)
 			conn, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.123:443"))
 			if fallback == "" {
 				if err == nil {
 					_ = conn.Close()
-					t.Fatal("disabled detour without a reserve allowed traffic")
 				}
+				require.Error(t, err, "disabled detour without a reserve allowed traffic")
 				select {
 				case host := <-connected:
-					t.Fatalf("blocked detour reached proxy for %s", host)
+					require.FailNowf(t, "blocked detour reached proxy", "host: %s", host)
 				default:
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
-			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
+			require.NoError(t, err)
 			response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			t.Cleanup(func() { _ = response.Body.Close() })
 			body, err := io.ReadAll(response.Body)
-			if err != nil || response.StatusCode != http.StatusOK || string(body) != "synthetic reserve stream" {
-				t.Fatalf("reserve response: %d %q %v", response.StatusCode, body, err)
-			}
+			require.NoError(t, err, "reserve response")
+			require.Equal(t, http.StatusOK, response.StatusCode, "reserve response body=%q", body)
+			require.Equal(t, "synthetic reserve stream", string(body))
 			select {
 			case got := <-connected:
-				if got != "198.51.100.123:443" {
-					t.Fatalf("detour destination = %q", got)
-				}
+				require.Equal(t, "198.51.100.123:443", got, "detour destination")
 			default:
-				t.Fatal("reserve stream bypassed the configured proxy")
+				require.FailNow(t, "reserve stream bypassed the configured proxy")
 			}
-			if cfg.Connections[1].Outbound["detour"] != "primary" || cfg.Connections[1].Outbound["tag"] != nil {
-				t.Fatal("compilation rewrote the saved raw profile")
-			}
+			require.Equal(t, "primary", cfg.Connections[1].Outbound["detour"], "compilation rewrote the saved raw profile")
+			require.Nil(t, cfg.Connections[1].Outbound["tag"], "compilation rewrote the saved raw profile")
 		})
 	}
 }

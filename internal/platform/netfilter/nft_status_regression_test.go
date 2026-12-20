@@ -3,10 +3,10 @@ package netfilter
 import (
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestNFTStatusInspectionStages(t *testing.T) {
@@ -70,20 +70,18 @@ func TestNFTStatusInspectionStages(t *testing.T) {
 			plan := nftRuntimeTestPlan()
 			plan.FakeIP = tc.invalid
 			present, hooks, err := f.NFTStatus(t.Context(), plan)
-			if present != tc.present || !maps.Equal(hooks, tc.hooks) || (hooks == nil) != (tc.hooks == nil) {
-				t.Errorf("status = (%t, %v); want (%t, %#v)", present, hooks, tc.present, tc.hooks)
+			assert.Equal(t, tc.present, present)
+			assert.Equal(t, tc.hooks, hooks)
+			if tc.cause != nil {
+				assert.ErrorIs(t, err, tc.cause)
 			}
-			switch {
-			case tc.cause != nil && !errors.Is(err, tc.cause):
-				t.Errorf("status error = %v; want cause %v", err, tc.cause)
-			case tc.diagnostic != "" && (err == nil || !strings.Contains(err.Error(), tc.diagnostic)):
-				t.Errorf("status error = %v; want diagnostic %q", err, tc.diagnostic)
-			case tc.cause == nil && tc.diagnostic == "" && err != nil:
-				t.Errorf("status error = %v; want nil", err)
+			if tc.diagnostic != "" {
+				assert.ErrorContains(t, err, tc.diagnostic)
 			}
-			if !slices.Equal(r.calls, tc.calls) {
-				t.Errorf("status queries = %v; want %v", r.calls, tc.calls)
+			if tc.cause == nil && tc.diagnostic == "" {
+				assert.NoError(t, err)
 			}
+			assert.Equal(t, tc.calls, r.calls, "status queries")
 			r.calls = nil
 			var want *CheckFailure
 			if tc.checkReason != "" {
@@ -92,12 +90,8 @@ func TestNFTStatusInspectionStages(t *testing.T) {
 					want.Error = err.Error()
 				}
 			}
-			if got := f.Check(t.Context(), plan); (got == nil) != (want == nil) || got != nil && *got != *want {
-				t.Errorf("Check = %+v; want %+v", got, want)
-			}
-			if !slices.Equal(r.calls, tc.calls) {
-				t.Errorf("Check queries = %v; want %v", r.calls, tc.calls)
-			}
+			assert.Equal(t, want, f.Check(t.Context(), plan))
+			assert.Equal(t, tc.calls, r.calls, "Check queries")
 		})
 	}
 }
@@ -136,13 +130,11 @@ func TestNFTStatusExactAndHookOnly(t *testing.T) {
 					status, want = f.NFTHookStatus, tc.hookOnly
 				}
 				present, hooks, err := status(t.Context(), nftRuntimeTestPlan())
-				if !present || !maps.Equal(hooks, want) || err != nil {
-					t.Errorf("status = (%t, %v, %v); want (true, %v, nil)", present, hooks, err, want)
-				}
+				assert.True(t, present)
+				assert.Equal(t, want, hooks)
+				assert.NoError(t, err)
 				commands := []nftTestCall{{args: "nft -j -a list tables"}, {args: "nft -j -a -s list table ip keenproxy"}}
-				if !slices.Equal(r.calls, commands) {
-					t.Errorf("queries = %v; want %v", r.calls, commands)
-				}
+				assert.Equal(t, commands, r.calls, "queries")
 			})
 		}
 	}

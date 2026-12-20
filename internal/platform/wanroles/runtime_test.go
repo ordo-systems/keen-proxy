@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const runtimeInterfaces = `Interface, name = Backup:
@@ -46,24 +49,19 @@ func TestRuntimeRetainsInventoryPolicyEgressWhenTopologyLosesFirmware(t *testing
 	links := testLinks("br3", "br0")
 	inventory := r.fromInventory(ctx, links, []byte(runtimeInterfaces), func() bool { return true },
 		func(ctx context.Context, command string) []byte {
-			if command != showPolicy {
-				t.Fatalf("inventory re-queried %q; only the policy query is needed", command)
-			}
-			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > readBudget {
-				t.Fatal("inventory policy query has no bounded deadline")
-			}
+			require.Equal(t, showPolicy, command, "inventory re-queried %q; only the policy query is needed", command)
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok, "inventory policy query has no bounded deadline")
+			require.LessOrEqual(t, time.Until(deadline), readBudget, "inventory policy query has no bounded deadline")
 			return []byte(runtimePolicy)
 		}, func(context.Context) map[int][]netip.Addr { return map[int][]netip.Addr{} })
 	checkProtected(t, inventory, "br3")
-	if inventory.Labels["br0"] != "Home LAN" {
-		t.Fatalf("expected fresh inventory label, got %v", inventory.Labels)
-	}
+	require.Equal(t, "Home LAN", inventory.Labels["br0"], "expected fresh inventory label, got %v", inventory.Labels)
 
 	got := runtimeFixture(r, ctx, links, false, "", "", nil)
 	checkProtected(t, got, "br3")
-	if !strings.HasPrefix(got.Protected["br3"], "retained ") || len(got.Labels) != 0 {
-		t.Fatalf("wanted retained policy egress without cached labels, got %+v", got)
-	}
+	require.True(t, strings.HasPrefix(got.Protected["br3"], "retained "), "wanted retained policy egress, got %+v", got)
+	require.Empty(t, got.Labels, "wanted no cached labels, got %+v", got)
 }
 
 func TestRuntimeRetainsOnlyNegativeEvidenceAcrossReadFailures(t *testing.T) {
@@ -80,9 +78,7 @@ func TestRuntimeRetainsOnlyNegativeEvidenceAcrossReadFailures(t *testing.T) {
 			ctx := context.Background()
 			got := runtimeFixture(reader, ctx, links, true, runtimeInterfaces, runtimePolicy, addrs)
 			checkProtected(t, got, names...)
-			if got.Labels["br0"] != "Home LAN" {
-				t.Fatalf("fresh labels = %v", got.Labels)
-			}
+			require.Equal(t, "Home LAN", got.Labels["br0"], "fresh labels = %v", got.Labels)
 			available, currentLinks, currentAddrs := true, links, addrs
 			interfaces, policy := runtimeInterfaces, runtimePolicy
 			switch mode {
@@ -107,25 +103,19 @@ func TestRuntimeRetainsOnlyNegativeEvidenceAcrossReadFailures(t *testing.T) {
 			}
 			lost := runtimeFixture(reader, ctx, currentLinks, available, interfaces, policy, currentAddrs)
 			checkProtected(t, lost, names...)
-			if lost.Protected["br0"] != "" {
-				t.Errorf("unaffected LAN was protected: %v", lost.Protected)
-			}
+			assert.Empty(t, lost.Protected["br0"], "unaffected LAN was protected: %v", lost.Protected)
 			retained := false
 			for _, name := range names {
 				retained = retained || strings.HasPrefix(lost.Protected[name], "retained ")
 			}
-			if !retained {
-				t.Errorf("no degraded protection reason in %v", lost.Protected)
-			}
-			if mode != "missing link" && mode != "partial policy" && len(lost.Labels) != 0 {
-				t.Errorf("cached labels leaked: %v", lost.Labels)
+			assert.True(t, retained, "no degraded protection reason in %v", lost.Protected)
+			if mode != "missing link" && mode != "partial policy" {
+				assert.Empty(t, lost.Labels, "cached labels leaked")
 			}
 			returned := runtimeFixture(reader, context.Background(), links, true, runtimeInterfaces, runtimePolicy, addrs)
 			checkProtected(t, returned, names...)
 			for _, name := range names {
-				if strings.HasPrefix(returned.Protected[name], "retained ") {
-					t.Errorf("fresh evidence for %q still reported as retained", name)
-				}
+				assert.False(t, strings.HasPrefix(returned.Protected[name], "retained "), "fresh evidence for %q still reported as retained", name)
 			}
 		})
 	}
@@ -147,14 +137,11 @@ func TestRuntimePolicyDeadlineRetainsPriorEgress(t *testing.T) {
 		return nil
 	}, func(context.Context) map[int][]netip.Addr { return nil })
 	checkProtected(t, got, "br3")
-	if !attempted || !strings.HasPrefix(got.Protected["br3"], "retained ") {
-		t.Errorf("missing retained reason after policy deadline: %v", got.Protected)
-	}
+	assert.True(t, attempted, "missing retained reason after policy deadline: %v", got.Protected)
+	assert.True(t, strings.HasPrefix(got.Protected["br3"], "retained "), "missing retained reason after policy deadline: %v", got.Protected)
 	got = runtimeFixture(r, context.Background(), links, true, runtimeInterfaces, runtimePolicy, nil)
 	checkProtected(t, got, "br3")
-	if strings.HasPrefix(got.Protected["br3"], "retained ") {
-		t.Errorf("missing fresh egress reason after policy returned: %v", got.Protected)
-	}
+	assert.False(t, strings.HasPrefix(got.Protected["br3"], "retained "), "missing fresh egress reason after policy returned: %v", got.Protected)
 }
 
 const directWAN = `Interface, name = ISP:
@@ -231,9 +218,8 @@ Interface, name = TooLong:
 	checkProtected(t, runtimeFixture(r, ctx, links, true, directLocal, policy, nil), "eth3")
 	got := runtimeFixture(r, ctx, links, false, "", "", nil)
 	checkProtected(t, got, "eth3")
-	if first == "" || !strings.HasSuffix(got.Protected["eth3"], first) {
-		t.Errorf("want retained first reason %q, got %v", first, got.Protected)
-	}
+	assert.NotEmpty(t, first, "want retained first reason, got %v", got.Protected)
+	assert.True(t, strings.HasSuffix(got.Protected["eth3"], first), "want retained first reason %q, got %v", first, got.Protected)
 }
 
 func TestRuntimeRetentionFollowsNameNotRenamedIfindex(t *testing.T) {
@@ -278,23 +264,18 @@ func TestRuntimeHistoryDoesNotDropNewDenialsAfter1024Links(t *testing.T) {
 	r := &runtimeReader{}
 	ctx := context.Background()
 	got := runtimeFixture(r, ctx, links, true, raw.String(), connectedPolicy, nil)
-	if len(got.Protected) != oldThreshold {
-		t.Fatalf("initial history has %d protection entries", len(got.Protected))
-	}
+	require.Len(t, got.Protected, oldThreshold, "initial history protection entries")
 	newLinks := []net.Interface{{Name: "eth3", Index: oldThreshold + 1}, {Name: "br0", Index: oldThreshold + 2}}
 	got = runtimeFixture(r, ctx, newLinks, true, directWAN, connectedPolicy, nil)
-	if got.Protected["eth3"] == "" || got.Protected["br0"] != "" {
-		t.Fatal("fresh protection dropped or unrelated LAN blocked")
-	}
+	require.NotEmpty(t, got.Protected["eth3"], "fresh protection dropped")
+	require.Empty(t, got.Protected["br0"], "unrelated LAN blocked")
 	runtimeFixture(r, ctx, newLinks, true, directWAN, connectedPolicy, nil)
 	got = runtimeFixture(r, ctx, newLinks, false, "", "", nil)
-	if len(got.Protected) != oldThreshold+1 || got.Protected["eth3"] == "" || got.Protected["br0"] != "" {
-		t.Fatalf("refresh failure discarded new history or blocked unrelated LAN: entries=%d", len(got.Protected))
-	}
+	require.Len(t, got.Protected, oldThreshold+1, "refresh failure discarded new history")
+	require.NotEmpty(t, got.Protected["eth3"], "refresh failure discarded new history")
+	require.Empty(t, got.Protected["br0"], "refresh failure blocked unrelated LAN")
 	for _, link := range links {
-		if got.Protected[link.Name] == "" {
-			t.Errorf("existing protection was evicted for %q", link.Name)
-		}
+		assert.NotEmpty(t, got.Protected[link.Name], "existing protection was evicted for %q", link.Name)
 	}
 }
 

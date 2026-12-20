@@ -1,14 +1,12 @@
 package compile
 
 import (
-	"bytes"
 	"context"
 	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -21,6 +19,8 @@ import (
 	"github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestNDMSOverlayRespectsOnlyExplicitClientRouting guards the reset contract:
@@ -69,34 +69,26 @@ func TestNDMSOverlayRespectsOnlyExplicitClientRouting(t *testing.T) {
 		netip.MustParseAddr("192.0.2.14"): {source: netip.MustParsePrefix("192.0.2.14/32"), mode: model.ModeFull, target: model.TargetDirect},
 		netip.MustParseAddr("192.0.2.15"): {source: netip.MustParsePrefix("192.0.2.15/32"), mode: model.ModeOff, target: model.TargetDirect},
 	}
-	if len(clients) != len(want) {
-		t.Fatalf("client policies = %+v, want one per address", clients)
-	}
+	require.Len(t, clients, len(want), "client policies = %+v, want one per address", clients)
 	for _, got := range clients {
-		want, ok := want[got.source.Addr()]
-		if !ok || got != want {
-			t.Fatalf("client policy %+v, want %+v", got, want)
-		}
+		expected, ok := want[got.source.Addr()]
+		require.True(t, ok, "unexpected client policy %+v", got)
+		require.Equal(t, expected, got, "client policy")
 	}
-	if len(plan.Excluded) != 2 || plan.Excluded[0] != netip.MustParseAddr("192.0.2.12") || plan.Excluded[1] != netip.MustParseAddr("192.0.2.15") {
-		t.Fatalf("excluded = %v, want the pinned and unnamed NDMS-Off addresses", plan.Excluded)
-	}
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.12"), netip.MustParseAddr("192.0.2.15")}, plan.Excluded,
+		"want the pinned and unnamed NDMS-Off addresses")
 	for _, addr := range []string{"192.0.2.11", "192.0.2.13", "192.0.2.14"} {
-		if prefix := netip.PrefixFrom(netip.MustParseAddr(addr), 32); !slices.Contains(plan.Sources, prefix) {
-			t.Fatalf("source %s missing from %v", addr, plan.Sources)
-		}
+		prefix := netip.PrefixFrom(netip.MustParseAddr(addr), 32)
+		require.Contains(t, plan.Sources, prefix, "source %s missing", addr)
 	}
 
 	// Without an overlay the same identity rows keep their legacy inheritance.
 	legacyPlan := netfilter.Plan{}
 	legacy, _ := policies(Input{Config: cfg, Neighbors: neighbors}, &legacyPlan, splitClasses)
-	if len(legacy) != len(cfg.Clients) || len(legacyPlan.Excluded) != 0 {
-		t.Fatalf("legacy policies = %+v (excluded %v)", legacy, legacyPlan.Excluded)
-	}
+	require.Len(t, legacy, len(cfg.Clients), "legacy policies = %+v (excluded %v)", legacy, legacyPlan.Excluded)
+	require.Empty(t, legacyPlan.Excluded, "legacy policies = %+v (excluded %v)", legacy, legacyPlan.Excluded)
 	for _, pol := range legacy {
-		if pol.mode != model.ModeFull {
-			t.Fatalf("legacy identity policy %+v should inherit Full", pol)
-		}
+		require.Equal(t, model.ModeFull, pol.mode, "legacy identity policy %+v should inherit Full", pol)
 	}
 }
 
@@ -129,26 +121,16 @@ func TestNDMSOffExcludedFromOverlappingSources(t *testing.T) {
 			learnedMAC: {IP: netip.MustParseAddr("192.0.2.11")},
 		}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")}
-	if !slices.Equal(out.Plan.Excluded, want) {
-		t.Fatalf("Excluded = %v, want %v", out.Plan.Excluded, want)
-	}
+	require.Equal(t, want, out.Plan.Excluded, "Excluded")
 	active := netip.MustParsePrefix("192.0.2.0/24")
-	if !slices.Contains(out.Plan.Sources, active) {
-		t.Fatalf("overlapping active source missing from %v", out.Plan.Sources)
-	}
+	require.Contains(t, out.Plan.Sources, active, "overlapping active source missing")
 	rules := out.Plan.Render()
 	off := string(out.RuleSets[classOff+".json"])
 	for _, ip := range want {
-		if !strings.Contains(rules, "-s "+ip.String()+"/32 -j RETURN") {
-			t.Errorf("firewall does not exclude %s:\n%s", ip, rules)
-		}
-		if !strings.Contains(off, ip.String()+"/32") {
-			t.Errorf("Off class does not contain %s: %s", ip, off)
-		}
+		assert.Contains(t, rules, "-s "+ip.String()+"/32 -j RETURN", "firewall does not exclude %s", ip)
+		assert.Contains(t, off, ip.String()+"/32", "Off class does not contain %s", ip)
 	}
 }
 
@@ -178,9 +160,7 @@ networks:
 clients:
   - {name: Manual, mac: "02:00:00:00:00:05", mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	const (
 		webMAC   = "02:00:00:00:00:01"
 		mediaMAC = "02:00:00:00:00:02"
@@ -214,32 +194,23 @@ clients:
 		}},
 	}
 	out, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(out.Plan.Excluded, []netip.Addr{netip.MustParseAddr(offIP), netip.MustParseAddr(emptyIP)}) {
-		t.Fatalf("firewall exclusions = %v, want the unmatched and unassigned clients", out.Plan.Excluded)
-	}
-	if split := out.RuleSets[classSplit+".json"]; !bytes.Contains(split, []byte(allIP+"/32")) || !bytes.Contains(split, []byte(manualIP+"/32")) {
-		t.Fatalf("all-groups and manual Split must share the existing class: %s", split)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr(offIP), netip.MustParseAddr(emptyIP)}, out.Plan.Excluded,
+		"want the unmatched and unassigned clients")
+	split := string(out.RuleSets[classSplit+".json"])
+	require.Contains(t, split, allIP+"/32", "all-groups and manual Split must share the existing class")
+	require.Contains(t, split, manualIP+"/32", "all-groups and manual Split must share the existing class")
 	for name, ip := range map[string]string{"clients-profile-0.json": webIP, "clients-profile-3.json": mediaIP} {
-		if !bytes.Contains(out.RuleSets[name], []byte(ip+"/32")) {
-			t.Fatalf("%s does not contain %s", name, ip)
-		}
+		require.Contains(t, string(out.RuleSets[name]), ip+"/32", "%s does not contain %s", name, ip)
 	}
-	if bytes.Contains(out.SingBox, []byte("../web")) {
-		t.Fatal("opaque policy ID leaked into engine JSON")
-	}
+	require.NotContains(t, string(out.SingBox), "../web", "opaque policy ID leaked into engine JSON")
 	noOverlay := in
 	noOverlay.NDMSMembers = nil
 	inactive, err := Compile(noOverlay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(inactive.SingBox, out.SingBox) || !slices.Equal(slices.Sorted(maps.Keys(inactive.RuleSets)), slices.Sorted(maps.Keys(out.RuleSets))) {
-		t.Fatal("membership changed the engine JSON or rule-set filenames")
-	}
+	require.NoError(t, err)
+	require.Equal(t, out.SingBox, inactive.SingBox, "membership changed the engine JSON")
+	require.Equal(t, slices.Sorted(maps.Keys(out.RuleSets)), slices.Sorted(maps.Keys(inactive.RuleSets)),
+		"membership changed the rule-set filenames")
 
 	const dnsCountryIP = "198.51.100.10"
 	const dnsOnlyIP = "203.0.113.11"
@@ -256,29 +227,19 @@ clients:
 	sets["geocat-test-category.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(categoryDest + "/32")})
 	sets["geocat-blocked-category.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(blockedCategoryDest + "/32")})
 	for name, raw := range sets {
-		if filepath.Base(name) != name {
-			t.Fatalf("unsafe rule-set filename: %q", name)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.Equal(t, name, filepath.Base(name), "unsafe rule-set filename")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = instance.Close() })
 	rules := instance.Router().Rules()
 	// Initialize matchers without opening listeners or making network requests.
 	for _, r := range rules {
-		if err := r.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, r.Start())
 	}
 	checkRoute := func(name string, md adapter.InboundContext, want string) {
 		t.Run(name, func(t *testing.T) {
@@ -294,9 +255,7 @@ clients:
 				}
 				break
 			}
-			if got != want {
-				t.Fatalf("route = %q, want %q", got, want)
-			}
+			require.Equal(t, want, got, "route")
 		})
 	}
 	for _, tc := range []struct {

@@ -6,12 +6,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // shutdown adapts runtime cleanup to no-result fixture cleanup callbacks.
@@ -48,9 +49,7 @@ func TestRunReportsInterceptionCleanup(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			// Release as late as possible; another bind can still win before DNS starts.
-			if err := errors.Join(udp.Close(), tcp.Close()); err != nil {
-				t.Fatalf("release DNS port reservation: %v", err)
-			}
+			require.NoError(t, errors.Join(udp.Close(), tcp.Close()), "release DNS port reservation")
 			go func() { done <- d.Run(ctx) }()
 			waitStarted(t, d, done, d.apply.memoryDefault)
 
@@ -59,29 +58,38 @@ func TestRunReportsInterceptionCleanup(t *testing.T) {
 			runner.commitErr = tc.firewallErr
 			d.routeRelease = func() error {
 				routeReleased = true
-				if len(stopAudit(d)) != 0 {
-					t.Error("stop audit written before route cleanup completed")
-				}
+				assert.Empty(t, stopAudit(d), "stop audit written before route cleanup completed")
 				return tc.routeErr
 			}
 			d.mu.Unlock()
 			cancel()
 			select {
 			case err := <-done:
-				if (err == nil) != (tc.wantResult == "info") ||
-					errors.Is(err, firewallErr) != (tc.firewallErr != nil) ||
-					errors.Is(err, routeErr) != (tc.routeErr != nil) {
-					t.Errorf("Run returned unexpected cleanup result: %v", err)
+				if tc.wantResult == "info" {
+					assert.NoError(t, err, "Run returned unexpected cleanup result")
+				} else {
+					assert.Error(t, err, "Run returned unexpected cleanup result")
+				}
+				if tc.firewallErr != nil {
+					assert.ErrorIs(t, err, firewallErr)
+				} else {
+					assert.NotErrorIs(t, err, firewallErr)
+				}
+				if tc.routeErr != nil {
+					assert.ErrorIs(t, err, routeErr)
+				} else {
+					assert.NotErrorIs(t, err, routeErr)
 				}
 			case <-time.After(15 * time.Second):
-				t.Fatal("daemon did not stop")
+				require.FailNow(t, "daemon did not stop")
 			}
-			if !routeReleased || runner.installed != (tc.firewallErr != nil) || d.Status(t.Context()).DNS != "" {
-				t.Error("shutdown did not attempt both cleanups and close DNS")
-			}
-			if entries := stopAudit(d); len(entries) != 1 || entries[0].Result != tc.wantResult ||
-				strings.Contains(entries[0].Details, "fixture-private-") {
-				t.Errorf("unexpected stop audit: %+v", entries)
+			assert.True(t, routeReleased, "shutdown did not attempt route cleanup")
+			assert.Equal(t, tc.firewallErr != nil, runner.installed, "shutdown firewall state")
+			assert.Empty(t, d.Status(t.Context()).DNS, "shutdown did not close DNS")
+			entries := stopAudit(d)
+			if assert.Len(t, entries, 1, "unexpected stop audit: %+v", entries) {
+				assert.Equal(t, tc.wantResult, entries[0].Result)
+				assert.NotContains(t, entries[0].Details, "fixture-private-")
 			}
 		})
 	}
@@ -92,11 +100,12 @@ func TestRunPreservesStartupErrorAlongsideCleanupError(t *testing.T) {
 	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "missing.yaml"), &gateRunner{})
 	cleanupErr := errors.New("route release failed")
 	d.routeRelease = func() error { return cleanupErr }
-	if err := d.Run(t.Context()); !errors.Is(err, os.ErrNotExist) || !errors.Is(err, cleanupErr) {
-		t.Fatalf("Run did not preserve startup and cleanup errors: %v", err)
-	}
-	if entries := stopAudit(d); len(entries) != 1 || entries[0].Result != "error" {
-		t.Errorf("unexpected stop audit after startup and cleanup failure: %+v", entries)
+	err := d.Run(t.Context())
+	require.ErrorIs(t, err, os.ErrNotExist, "Run did not preserve startup error")
+	require.ErrorIs(t, err, cleanupErr, "Run did not preserve cleanup error")
+	entries := stopAudit(d)
+	if assert.Len(t, entries, 1, "unexpected stop audit after startup and cleanup failure: %+v", entries) {
+		assert.Equal(t, "error", entries[0].Result)
 	}
 }
 

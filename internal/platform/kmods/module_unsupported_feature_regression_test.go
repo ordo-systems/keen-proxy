@@ -1,16 +1,17 @@
 package kmods
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
 
 func TestKernelModuleEntryPointsRejectFictionalFeature(t *testing.T) {
 	const feature = "synthetic-option"
 	const wantVerified = false
 
-	if err := Load(t.Context(), "", feature); err != ErrModuleNotLoadable {
-		t.Errorf("Load error = %v, want ErrModuleNotLoadable", err)
-	}
+	assert.Same(t, ErrModuleNotLoadable, Load(t.Context(), "", feature))
 	verified, err := Autoload(t.Context(), "", feature)
-	if verified != wantVerified || err != ErrModuleNotLoadable {
-		t.Errorf("Autoload = (%t, %v), want (%t, ErrModuleNotLoadable)", verified, err, wantVerified)
-	}
+	assert.Equal(t, wantVerified, verified)
+	assert.Same(t, ErrModuleNotLoadable, err)
 }

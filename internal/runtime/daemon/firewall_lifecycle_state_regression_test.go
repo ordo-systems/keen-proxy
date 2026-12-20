@@ -1,6 +1,10 @@
 package daemon
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestFirewallLifecycleStateRetainsResidualTableAfterClose(t *testing.T) {
 	for _, tt := range []struct {
@@ -16,9 +20,7 @@ func TestFirewallLifecycleStateRetainsResidualTableAfterClose(t *testing.T) {
 			d := &Daemon{closed: true}
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if got := d.firewallLifecycleStateLocked(false, tt.present); got != tt.want {
-				t.Fatalf("closed firewall lifecycle state = %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, d.firewallLifecycleStateLocked(false, tt.present), "closed firewall lifecycle state")
 		})
 	}
 }

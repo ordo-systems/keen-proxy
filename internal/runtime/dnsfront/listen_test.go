@@ -1,19 +1,18 @@
 package dnsfront
 
 import (
-	"errors"
 	"net"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestListenDNSSkipsOccupiedTCPPort(t *testing.T) {
 	const address = "127.0.0.1:0"
 	first, err := net.ListenPacket("udp4", address)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { first.Close() })
 	collision := first.LocalAddr().String()
 	chosen := false
@@ -23,27 +22,20 @@ func TestListenDNSSkipsOccupiedTCPPort(t *testing.T) {
 			chosen = true
 			return first, nil
 		}
-		if err := first.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("rejected UDP socket still open before retry: %v", err)
-		}
+		require.ErrorIs(t, first.SetDeadline(time.Time{}), net.ErrClosed, "rejected UDP socket still open before retry")
 		return net.ListenPacket(network, address)
 	}, func(network, address string) (net.Listener, error) {
 		if !conflict {
 			conflict = true
-			if network != "tcp4" || address != collision {
-				t.Fatalf("first TCP bind = %s %s, want tcp4 %s", network, address, collision)
-			}
+			require.Equal(t, "tcp4", network, "first TCP bind = %s %s, want tcp4 %s", network, address, collision)
+			require.Equal(t, collision, address, "first TCP bind = %s %s, want tcp4 %s", network, address, collision)
 			return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRINUSE}
 		}
 		return net.Listen(network, address)
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { udp.Close(); tcp.Close() })
-	if got := udp.LocalAddr().String(); got != tcp.Addr().String() {
-		t.Fatalf("UDP on %s does not match TCP on %s", got, tcp.Addr())
-	}
+	require.Equal(t, tcp.Addr().String(), udp.LocalAddr().String(), "UDP address does not match TCP address")
 }
 
 func TestListenDNSDoesNotRetryOtherBindErrors(t *testing.T) {
@@ -67,13 +59,10 @@ func TestListenDNSDoesNotRetryOtherBindErrors(t *testing.T) {
 				}
 				return pc, err
 			}, func(string, string) (net.Listener, error) { return nil, tc.failure })
-			if !errors.Is(err, tc.failure) || len(sockets) != tc.count {
-				t.Fatalf("bind error = %v after %d attempts, want %v after %d", err, len(sockets), tc.failure, tc.count)
-			}
+			require.ErrorIs(t, err, tc.failure, "bind error after %d attempts", len(sockets))
+			require.Len(t, sockets, tc.count)
 			for _, pc := range sockets {
-				if err := pc.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-					t.Fatalf("failed bind leaked a UDP socket: %v", err)
-				}
+				require.ErrorIs(t, pc.SetDeadline(time.Time{}), net.ErrClosed, "failed bind leaked a UDP socket")
 			}
 		})
 	}

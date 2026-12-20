@@ -1,9 +1,11 @@
 package model
 
 import (
-	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateErrorOrderAndNormalization(t *testing.T) {
@@ -56,31 +58,30 @@ func TestValidateErrorOrderAndNormalization(t *testing.T) {
   clients[0].ip: expected an IPv4 address
   clients[0] "phone": target block is not supported for devices
   api.tls_cert_file and api.tls_key_file must be set together`
-	if err := c.Validate(); !errors.Is(err, ErrIncompletePanelTLS) || err.Error() != want {
-		t.Errorf("Validate() =\n%v\nwant:\n%s", err, want)
+	err := c.Validate()
+	assert.ErrorIs(t, err, ErrIncompletePanelTLS)
+	assert.EqualError(t, err, want)
+	cn := c.Connections[0]
+	assert.Equal(t, ConnLink, cn.Type, "legacy connection was not normalized on failure")
+	assert.Equal(t, correctedQueryLink, cn.Link, "legacy connection was not normalized on failure")
+	assert.Nil(t, cn.TrustTunnel, "legacy connection was not normalized on failure")
+	cn = c.Connections[1]
+	assert.Equal(t, ConnTrustTunnel, cn.Type, "conflicting payloads were not preserved")
+	assert.Equal(t, correctedQueryLink, cn.Link, "conflicting payloads were not preserved")
+	if assert.NotNil(t, cn.TrustTunnel, "conflicting payloads were not preserved") {
+		assert.Equal(t, malformedQueryLink, cn.TrustTunnel.Link, "conflicting payloads were not preserved")
 	}
-	if cn := c.Connections[0]; cn.Type != ConnLink || cn.Link != correctedQueryLink || cn.TrustTunnel != nil {
-		t.Errorf("legacy connection was not normalized on failure: %+v", cn)
-	}
-	if cn := c.Connections[1]; cn.Type != ConnTrustTunnel || cn.Link != correctedQueryLink || cn.TrustTunnel == nil || cn.TrustTunnel.Link != malformedQueryLink {
-		t.Errorf("conflicting payloads were not preserved: %+v", cn)
-	}
-	if c.DNS.Fallback != "" || c.Groups[0].Countries[0] != "ru" {
-		t.Errorf("Validate applied defaults: dns.fallback = %q, country = %q", c.DNS.Fallback, c.Groups[0].Countries[0])
-	}
+	assert.Empty(t, c.DNS.Fallback, "Validate applied defaults to dns.fallback")
+	assert.Equal(t, "ru", c.Groups[0].Countries[0], "Validate applied defaults to country")
 }
 
 func TestValidatePanelTLSOnItsOwn(t *testing.T) {
 	c := &Config{}
 	c.Defaults()
 	c.API.TLSCertFile = "/synthetic/panel.crt"
-	if err := c.Validate(); err != ErrIncompletePanelTLS {
-		t.Errorf("cert without key: Validate() = %v, want the unwrapped TLS sentinel", err)
-	}
+	assert.Same(t, ErrIncompletePanelTLS, c.Validate(), "cert without key: want the unwrapped TLS sentinel")
 	c.API.TLSKeyFile = "/synthetic/panel.key"
-	if err := c.Validate(); err != nil {
-		t.Errorf("cert and key: Validate() = %v", err)
-	}
+	assert.NoError(t, c.Validate(), "cert and key")
 }
 
 func TestValidateDNSListenPrecedence(t *testing.T) {
@@ -107,20 +108,20 @@ func TestValidateDNSListenPrecedence(t *testing.T) {
 			c.DNS.Listen = tc.listen
 			c.Groups = []Group{{Name: "manual", Target: TargetDirect, FakeIP: tc.fakeIP, Entries: []string{"example.com"}}}
 
+			err := c.Validate()
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
 			var listenerErrors []string
-			if err := c.Validate(); err != nil {
-				if tc.want == "" {
-					t.Fatalf("Validate() = %v, want nil", err)
-				}
+			if err != nil {
 				for _, line := range strings.Split(err.Error(), "\n  ") {
 					if strings.HasPrefix(line, "dns.listen:") || strings.HasPrefix(line, "fake_ip: requires the IPv4 wildcard") {
 						listenerErrors = append(listenerErrors, line)
 					}
 				}
 			}
-			if got := strings.Join(listenerErrors, "\n"); got != tc.want {
-				t.Errorf("listener errors = %q, want %q", got, tc.want)
-			}
+			assert.Equal(t, tc.want, strings.Join(listenerErrors, "\n"), "listener errors")
 		})
 	}
 }
@@ -130,15 +131,9 @@ func TestValidateDraftReportsBaseErrorsBeforeDraftOnlyChecks(t *testing.T) {
 	c.Defaults()
 	c.SchemaVersion = 2
 	c.DNS.Upstreams = []string{"udp://192.0.2.1:0"}
-	err := c.ValidateDraft()
-	if want := "invalid configuration:\n  schema_version: version 1 is supported, got 2"; err == nil || err.Error() != want {
-		t.Errorf("ValidateDraft() = %v, want %q", err, want)
-	}
+	assert.EqualError(t, c.ValidateDraft(), "invalid configuration:\n  schema_version: version 1 is supported, got 2")
 	c.SchemaVersion = 1
-	err = c.ValidateDraft()
-	if want := "invalid configuration:\n  dns.upstreams[0]: port must be a number from 1 to 65535"; err == nil || err.Error() != want {
-		t.Errorf("ValidateDraft() = %v, want %q", err, want)
-	}
+	assert.EqualError(t, c.ValidateDraft(), "invalid configuration:\n  dns.upstreams[0]: port must be a number from 1 to 65535")
 }
 
 func TestValidateDuplicateConnectionUsesFirstFallbackAndLastTarget(t *testing.T) {
@@ -158,7 +153,5 @@ func TestValidateDuplicateConnectionUsesFirstFallbackAndLastTarget(t *testing.T)
   connections[0] "vpn": fallback cycle: vpn → other → vpn
   connections[1] "other": fallback cycle: other → vpn → other
   groups[0] "foreign": subscription member "vpn" is managed by its feed; target the subscription instead`
-	if err := c.Validate(); err == nil || err.Error() != want {
-		t.Errorf("Validate() =\n%v\nwant:\n%s", err, want)
-	}
+	assert.EqualError(t, c.Validate(), want)
 }

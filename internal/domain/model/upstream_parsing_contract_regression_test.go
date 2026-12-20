@@ -1,9 +1,10 @@
 package model
 
 import (
-	"errors"
 	"strconv"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestParseUpstreamTransportForms(t *testing.T) {
@@ -24,9 +25,8 @@ func TestParseUpstreamTransportForms(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, err := ParseUpstream(tt.input)
-		if err != nil || got != tt.want {
-			t.Errorf("ParseUpstream(%q) = %+v, %v; want %+v, nil", tt.input, got, err, tt.want)
-		}
+		assert.NoError(t, err, "ParseUpstream(%q)", tt.input)
+		assert.Equal(t, tt.want, got, "ParseUpstream(%q)", tt.input)
 	}
 }
 
@@ -47,11 +47,10 @@ func TestParseUpstreamErrorPrecedence(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, err := ParseUpstream(tt.input)
-		if got != (Upstream{}) || err == nil || err.Error() != tt.want {
-			t.Errorf("ParseUpstream(%q) = %+v, %v; want zero upstream and %q", tt.input, got, err, tt.want)
-		}
-		if tt.cause != nil && !errors.Is(err, tt.cause) {
-			t.Errorf("ParseUpstream(%q) error = %v; want it to wrap %v", tt.input, err, tt.cause)
+		assert.Equal(t, Upstream{}, got, "ParseUpstream(%q)", tt.input)
+		assert.EqualError(t, err, tt.want, "ParseUpstream(%q)", tt.input)
+		if tt.cause != nil {
+			assert.ErrorIs(t, err, tt.cause, "ParseUpstream(%q)", tt.input)
 		}
 	}
 }

@@ -8,10 +8,11 @@ import (
 	"net"
 	"os/exec"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -25,9 +26,7 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	holdMemoryLimit(t)
 	cfg := quietConfig(t)
 	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.Intercept.UDPPort = uint16(udp.LocalAddr().(*net.UDPAddr).Port)
 	udp.Close()
 	path := writeSavedConfig(t, cfg)
@@ -36,9 +35,7 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	ip := func(args ...string) string {
 		t.Helper()
 		data, err := exec.Command("ip", args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("ip %v: %v: %s", args, err, data)
-		}
+		require.NoError(t, err, "ip %v: %s", args, data)
 		return string(data)
 	}
 	conflictTable := strconv.Itoa(route.Table + 1)
@@ -49,23 +46,21 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	// A same-priority rule whose mark cannot overlap must be left alone.
 	disjoint := policyRule(route.Mark&(route.Mark-1), ^uint32(0))
 	ip(append([]string{"-4", "rule", "add"}, disjoint...)...)
-	if err := route.Apply(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, route.Apply())
 	beforeRule := ip("-4", "rule", "show")
 	beforeRoutes := ip("-4", "route", "show", "table", "all")
 	checkRouting := func(phase string) {
 		t.Helper()
-		if rules, routes := ip("-4", "rule", "show"), ip("-4", "route", "show", "table", "all"); rules != beforeRule || routes != beforeRoutes {
-			t.Fatalf("%s changed preexisting routing: rules=%q routes=%q", phase, rules, routes)
-		}
+		rules, routes := ip("-4", "rule", "show"), ip("-4", "route", "show", "table", "all")
+		require.Equal(t, beforeRule, rules, "%s changed preexisting routing rules", phase)
+		require.Equal(t, beforeRoutes, routes, "%s changed preexisting routing table", phase)
 	}
 	runner := &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	d := newMemoryDaemon(t, path, runner)
 	loads := 0
 	d.moduleAutoload = func(_ context.Context, feature string) (bool, error) {
 		if feature != "tproxy" || loads != 0 {
-			t.Errorf("unexpected firmware module autoload %q after %d loads", feature, loads)
+			assert.Failf(t, "unexpected autoload", "unexpected firmware module autoload %q after %d loads", feature, loads)
 			return false, nil
 		}
 		loads++
@@ -80,12 +75,9 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	d.mu.Unlock()
 	stop := sync.OnceFunc(d.shutdown)
 	defer stop()
-	if err != nil || blocked != nil {
-		t.Fatalf("REDIRECT startup: blocked=%t, err=%v", blocked != nil, err)
-	}
-	if loads != 1 {
-		t.Fatalf("REDIRECT startup autoload calls = %d, want 1", loads)
-	}
+	require.NoError(t, err, "REDIRECT startup")
+	require.Nil(t, blocked, "REDIRECT startup blocked")
+	require.Equal(t, 1, loads, "REDIRECT startup autoload calls")
 	applyMode := func(mode model.InterceptMode) error {
 		cfg := d.Config()
 		cfg.Intercept.Mode = mode
@@ -94,15 +86,12 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	checkConflict := func(description string) {
 		t.Helper()
 		rules := ip("-4", "rule", "show")
-		if err := applyMode(model.InterceptTProxy); err == nil || !strings.Contains(err.Error(), "conflicting policy rule") {
-			t.Fatalf("TPROXY accepted %s: %v", description, err)
-		}
-		if status := d.Status(ctx); status.Mode != string(model.InterceptRedirect) || !status.Firewall {
-			t.Fatalf("%s did not preserve REDIRECT: mode=%s firewall=%t", description, status.Mode, status.Firewall)
-		}
-		if ip("-4", "rule", "show") != rules || ip("-4", "route", "show", "table", "all") != beforeRoutes {
-			t.Fatalf("%s changed routing", description)
-		}
+		require.ErrorContains(t, applyMode(model.InterceptTProxy), "conflicting policy rule", "TPROXY accepted %s", description)
+		status := d.Status(ctx)
+		require.Equal(t, string(model.InterceptRedirect), status.Mode, "%s did not preserve REDIRECT", description)
+		require.True(t, status.Firewall, "%s did not preserve REDIRECT firewall", description)
+		require.Equal(t, rules, ip("-4", "rule", "show"), "%s changed routing rules", description)
+		require.Equal(t, beforeRoutes, ip("-4", "route", "show", "table", "all"), "%s changed routing table", description)
 	}
 	for _, mask := range []uint32{route.Mark, ^uint32(0)} {
 		rule := policyRule(route.Mark, mask)
@@ -118,38 +107,24 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	terminal.Priority = netfilter.RulePriority
 	terminal.Mark, terminal.Mask, terminal.Table = route.Mark, &route.Mark, route.Table
 	terminal.Type = unix.FR_ACT_UNREACHABLE
-	if err := netlink.RuleAdd(terminal); err != nil {
-		t.Fatalf("add terminal policy rule: %v", err)
-	}
+	require.NoError(t, netlink.RuleAdd(terminal), "add terminal policy rule")
 	checkConflict("an unreachable rule with matching lookup metadata")
-	if err := netlink.RuleDel(terminal); err != nil {
-		t.Fatalf("remove terminal policy rule: %v", err)
-	}
+	require.NoError(t, netlink.RuleDel(terminal), "remove terminal policy rule")
 
-	if err := applyMode(model.InterceptTProxy); err != nil {
-		t.Fatalf("first switch to TPROXY: %v", err)
-	}
+	require.NoError(t, applyMode(model.InterceptTProxy), "first switch to TPROXY")
 	checkRouting("first TPROXY apply")
 
 	attempts := runner.attempts
 	runner.onRestore = func() { runner.fail = runner.attempts == attempts }
-	if err := applyMode(model.InterceptRedirect); err == nil || !strings.Contains(err.Error(), "jump insertion failed") {
-		t.Fatalf("wanted firewall failure on REDIRECT switch, got %v", err)
-	}
-	if status := d.Status(ctx); status.Mode != string(model.InterceptTProxy) || !status.Firewall {
-		t.Fatalf("rollback did not restore TPROXY: mode=%s firewall=%t", status.Mode, status.Firewall)
-	}
+	require.ErrorContains(t, applyMode(model.InterceptRedirect), "jump insertion failed", "wanted firewall failure on REDIRECT switch")
+	status := d.Status(ctx)
+	require.Equal(t, string(model.InterceptTProxy), status.Mode, "rollback did not restore TPROXY")
+	require.True(t, status.Firewall, "rollback did not restore TPROXY firewall")
 	checkRouting("rollback to TPROXY")
-	if err := applyMode(model.InterceptRedirect); err != nil {
-		t.Fatalf("switch to REDIRECT: %v", err)
-	}
+	require.NoError(t, applyMode(model.InterceptRedirect), "switch to REDIRECT")
 	checkRouting("switch to REDIRECT")
-	if err := applyMode(model.InterceptTProxy); err != nil {
-		t.Fatalf("switch back to TPROXY: %v", err)
-	}
+	require.NoError(t, applyMode(model.InterceptTProxy), "switch back to TPROXY")
 	stop()
-	if loads != 1 {
-		t.Fatalf("live Apply attempted firmware module autoload: %d calls", loads)
-	}
+	require.Equal(t, 1, loads, "live Apply attempted firmware module autoload")
 	checkRouting("shutdown from TPROXY")
 }

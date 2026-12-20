@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPriorityCacheEvictionRegression(t *testing.T) {
@@ -105,30 +107,24 @@ func TestPriorityCacheEvictionRegression(t *testing.T) {
 			capacity := make(chan bool, 1)
 			go func() { capacity <- c.HasCapacity() }()
 			c.SetErrorAt("insert.test", "synthetic failure", now)
-			if <-capacity {
-				t.Fatal("priority replacement exposed a free slot")
-			}
-			if got := c.Snapshot([]string{"insert.test", tt.evicted}); len(got) != 1 ||
-				got[0].Name != "insert.test" || got[0].Error != "synthetic failure" {
-				t.Fatalf("priority insert must replace %q, got %v", tt.evicted, got)
-			}
+			require.False(t, <-capacity, "priority replacement exposed a free slot")
+			got := c.Snapshot([]string{"insert.test", tt.evicted})
+			require.Len(t, got, 1, "priority insert must replace %q, got %v", tt.evicted, got)
+			require.Equal(t, "insert.test", got[0].Name, "priority insert must replace %q, got %v", tt.evicted, got)
+			require.Equal(t, "synthetic failure", got[0].Error, "priority insert must replace %q, got %v", tt.evicted, got)
 			if res, ok := probes[tt.evicted]; ok {
-				if _, stored := c.CommitAttempt(res, nil, "late failure", now); stored {
-					t.Fatalf("probe for evicted %q still owned its promise", tt.evicted)
-				}
+				_, stored := c.CommitAttempt(res, nil, "late failure", now)
+				require.False(t, stored, "probe for evicted %q still owned its promise", tt.evicted)
 			}
 			if tt.retainedProbe != "" {
-				if _, stored := c.CommitAttempt(probes[tt.retainedProbe], nil, "late failure", now); !stored {
-					t.Fatalf("probe for retained %q lost its promise", tt.retainedProbe)
-				}
-				if got := c.Snapshot([]string{tt.retainedProbe, "probe-" + tt.retainedProbe}); len(got) != 1 ||
-					got[0].Name != "probe-"+tt.retainedProbe {
-					t.Fatalf("retained probe must still replace %q, got %v", tt.retainedProbe, got)
-				}
+				_, stored := c.CommitAttempt(probes[tt.retainedProbe], nil, "late failure", now)
+				require.True(t, stored, "probe for retained %q lost its promise", tt.retainedProbe)
+				got := c.Snapshot([]string{tt.retainedProbe, "probe-" + tt.retainedProbe})
+				require.Len(t, got, 1, "retained probe must still replace %q, got %v", tt.retainedProbe, got)
+				require.Equal(t, "probe-"+tt.retainedProbe, got[0].Name, "retained probe must still replace %q, got %v", tt.retainedProbe, got)
 			}
-			if c.Size() != MaxRecords || !c.Limited() {
-				t.Fatalf("priority insert must stay bounded and mark eviction, size=%d limited=%v", c.Size(), c.Limited())
-			}
+			require.Equal(t, MaxRecords, c.Size(), "priority insert must stay bounded")
+			require.True(t, c.Limited(), "priority insert must mark eviction")
 		})
 	}
 }
@@ -152,40 +148,35 @@ func TestCachePutCapacityRegression(t *testing.T) {
 	reserve := func(t *testing.T, c *Cache, name string, allowEviction bool) Reservation {
 		t.Helper()
 		res, ok := c.Reserve(name, allowEviction)
-		if !ok || !res.TakesSlot() {
-			t.Fatalf("could not reserve %q", name)
-		}
+		require.True(t, ok, "could not reserve %q", name)
+		require.True(t, res.TakesSlot(), "could not reserve %q", name)
 		return res
 	}
 	stored := func(t *testing.T, c *Cache, name string) {
 		t.Helper()
-		if got := c.Snapshot([]string{name}); len(got) != 1 || got[0].Error != "stored failure" {
-			t.Fatalf("put did not store %q: %v", name, got)
-		}
+		got := c.Snapshot([]string{name})
+		require.Len(t, got, 1, "put did not store %q: %v", name, got)
+		require.Equal(t, "stored failure", got[0].Error, "put did not store %q: %v", name, got)
 	}
 	t.Run("spare capacity preserves promise", func(t *testing.T) {
 		c := fill(MaxRecords - 2)
 		res := reserve(t, c, "pending.test", false)
 		put(c, "insert.test")
 		stored(t, c, "insert.test")
-		if _, ok := c.CommitAttempt(res, nil, "late failure", now); !ok {
-			t.Fatal("put took a reserved slot despite spare capacity")
-		}
-		if c.Size() != MaxRecords || c.Limited() {
-			t.Fatalf("spare capacity must not evict, size=%d limited=%v", c.Size(), c.Limited())
-		}
+		_, ok := c.CommitAttempt(res, nil, "late failure", now)
+		require.True(t, ok, "put took a reserved slot despite spare capacity")
+		require.Equal(t, MaxRecords, c.Size(), "spare capacity must not evict")
+		require.False(t, c.Limited(), "spare capacity must not evict")
 	})
 	t.Run("last free promise is taken at capacity", func(t *testing.T) {
 		c := fill(MaxRecords - 1)
 		res := reserve(t, c, "pending.test", false)
 		put(c, "insert.test")
 		stored(t, c, "insert.test")
-		if _, ok := c.CommitAttempt(res, nil, "late failure", now); ok {
-			t.Fatal("put left a promise for the now occupied final slot")
-		}
-		if c.Size() != MaxRecords || c.Limited() {
-			t.Fatalf("revoking a slot must not evict, size=%d limited=%v", c.Size(), c.Limited())
-		}
+		_, ok := c.CommitAttempt(res, nil, "late failure", now)
+		require.False(t, ok, "put left a promise for the now occupied final slot")
+		require.Equal(t, MaxRecords, c.Size(), "revoking a slot must not evict")
+		require.False(t, c.Limited(), "revoking a slot must not evict")
 	})
 	t.Run("only a new name displaces the oldest free promise", func(t *testing.T) {
 		c := fill(MaxRecords - 2)
@@ -195,15 +186,12 @@ func TestCachePutCapacityRegression(t *testing.T) {
 		stored(t, c, "fill-0000.test")
 		put(c, "insert.test")
 		stored(t, c, "insert.test")
-		if _, ok := c.CommitAttempt(first, nil, "late failure", now); ok {
-			t.Fatal("put left the oldest free slot promised")
-		}
-		if _, ok := c.CommitAttempt(second, nil, "late failure", now); !ok {
-			t.Fatal("put revoked another promise while replacing an existing record")
-		}
-		if c.Size() != MaxRecords || c.Limited() {
-			t.Fatalf("revoking a slot must not evict, size=%d limited=%v", c.Size(), c.Limited())
-		}
+		_, ok := c.CommitAttempt(first, nil, "late failure", now)
+		require.False(t, ok, "put left the oldest free slot promised")
+		_, ok = c.CommitAttempt(second, nil, "late failure", now)
+		require.True(t, ok, "put revoked another promise while replacing an existing record")
+		require.Equal(t, MaxRecords, c.Size(), "revoking a slot must not evict")
+		require.False(t, c.Limited(), "revoking a slot must not evict")
 	})
 	t.Run("full cache replaces oldest record and revokes its probe", func(t *testing.T) {
 		c := fill(MaxRecords - 2)
@@ -212,19 +200,16 @@ func TestCachePutCapacityRegression(t *testing.T) {
 		res := reserve(t, c, "pending.test", true)
 		put(c, "fill-0000.test")
 		stored(t, c, "fill-0000.test")
-		if c.Size() != MaxRecords || c.Limited() {
-			t.Fatalf("updating at capacity must not evict, size=%d limited=%v", c.Size(), c.Limited())
-		}
+		require.Equal(t, MaxRecords, c.Size(), "updating at capacity must not evict")
+		require.False(t, c.Limited(), "updating at capacity must not evict")
 		put(c, "insert.test")
 		stored(t, c, "insert.test")
-		if got := c.Snapshot([]string{"y-old.test", "z-tied.test"}); len(got) != 1 || got[0].Name != "z-tied.test" {
-			t.Fatalf("expected earlier name on oldest attempt tie to be evicted, got %v", got)
-		}
-		if _, ok := c.CommitAttempt(res, nil, "late failure", now); ok {
-			t.Fatal("probe committed after its promised record was evicted")
-		}
-		if c.Size() != MaxRecords || !c.Limited() {
-			t.Fatalf("full insert must stay bounded and mark eviction, size=%d limited=%v", c.Size(), c.Limited())
-		}
+		got := c.Snapshot([]string{"y-old.test", "z-tied.test"})
+		require.Len(t, got, 1, "expected earlier name on oldest attempt tie to be evicted, got %v", got)
+		require.Equal(t, "z-tied.test", got[0].Name, "expected earlier name on oldest attempt tie to be evicted, got %v", got)
+		_, ok := c.CommitAttempt(res, nil, "late failure", now)
+		require.False(t, ok, "probe committed after its promised record was evicted")
+		require.Equal(t, MaxRecords, c.Size(), "full insert must stay bounded")
+		require.True(t, c.Limited(), "full insert must mark eviction")
 	})
 }

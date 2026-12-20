@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPrunePreservesRouteOrderAndClientHorizon(t *testing.T) {
@@ -41,19 +43,17 @@ func TestPrunePreservesRouteOrderAndClientHorizon(t *testing.T) {
 	check := func(wantIPs []string, revision, promotions uint64, deadline time.Time) Record {
 		t.Helper()
 		view := c.Projection(nil)
-		if len(view.Records) != 1 || view.Records[0].Name != name || view.Revision != revision ||
-			view.Promotions != promotions || !view.PromotionDeadline.Equal(deadline) {
-			t.Fatalf("at %v projection = %d records, revision %d, promotions %d, until %v; want one %s record, revision %d, promotions %d, until %v",
-				now.Sub(start), len(view.Records), view.Revision, view.Promotions, view.PromotionDeadline, name, revision, promotions, deadline)
-		}
+		require.Len(t, view.Records, 1, "at %v projection = %+v", now.Sub(start), view)
+		require.Equal(t, name, view.Records[0].Name, "at %v projection = %+v", now.Sub(start), view)
+		require.Equal(t, revision, view.Revision, "at %v projection revision", now.Sub(start))
+		require.Equal(t, promotions, view.Promotions, "at %v projection promotions", now.Sub(start))
+		require.True(t, view.PromotionDeadline.Equal(deadline), "at %v projection until %v, want %v", now.Sub(start), view.PromotionDeadline, deadline)
 		r := view.Records[0]
 		ips := make([]string, 0, len(r.Addresses))
 		for _, address := range r.Addresses {
 			ips = append(ips, address.IP)
 		}
-		if !slices.Equal(ips, wantIPs) {
-			t.Fatalf("at %v routes = %v; want %v", now.Sub(start), ips, wantIPs)
-		}
+		require.Equal(t, wantIPs, ips, "at %v routes", now.Sub(start))
 		return r
 	}
 
@@ -79,12 +79,11 @@ func TestPrunePreservesRouteOrderAndClientHorizon(t *testing.T) {
 	check(last, 4, 2, time.Time{})
 	now = at(21)
 	r := check(last, 4, 2, time.Time{})
-	if !r.Addresses[0].ExpiresAt.Equal(at(42)) {
-		t.Fatalf("rendered route expiry = %v; want %v", r.Addresses[0].ExpiresAt, at(42))
-	}
+	require.True(t, r.Addresses[0].ExpiresAt.Equal(at(42)), "rendered route expiry = %v; want %v", r.Addresses[0].ExpiresAt, at(42))
 	c.Retain(keepClient)
 	view := c.Projection(nil)
-	if len(view.Records) != 0 || view.Revision != 5 || view.Promotions != 2 || !view.PromotionDeadline.IsZero() {
-		t.Fatalf("expired client horizon did not release ownership: %+v", view)
-	}
+	require.Empty(t, view.Records, "expired client horizon did not release ownership: %+v", view)
+	require.Equal(t, uint64(5), view.Revision, "expired client horizon did not release ownership: %+v", view)
+	require.Equal(t, uint64(2), view.Promotions, "expired client horizon did not release ownership: %+v", view)
+	require.True(t, view.PromotionDeadline.IsZero(), "expired client horizon did not release ownership: %+v", view)
 }

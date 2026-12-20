@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestOpenWrtTargetValidationRegression(t *testing.T) {
@@ -136,15 +138,11 @@ func TestOpenWrtTargetValidationRegression(t *testing.T) {
 			}
 			err := c.Validate()
 			if len(tc.want) == 0 {
-				if err != nil {
-					t.Errorf("Validate() = %v, want success", err)
-				}
+				assert.NoError(t, err)
 				return
 			}
 			want := "invalid configuration:\n  " + strings.Join(tc.want, "\n  ")
-			if err == nil || err.Error() != want {
-				t.Errorf("Validate() = %v, want %q", err, want)
-			}
+			assert.EqualError(t, err, want)
 		})
 	}
 }

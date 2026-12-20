@@ -2,11 +2,11 @@ package compile
 
 import (
 	"net/netip"
-	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConnectionOutboundOrder(t *testing.T) {
@@ -80,18 +80,12 @@ func TestConnectionOutboundOrder(t *testing.T) {
 				feeds = append(feeds, SubscriptionChain{Tag: "subscription-paused", Members: []string{"block"}})
 			}
 			got := connectionOutbounds(cfg, connOut{outbounds: raw[:n], blockedDetour: tt.detourBlock}, chains, feeds, tags)
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("outbounds = %#v, want %#v", got, tt.want)
-			}
+			require.Equal(t, tt.want, got, "outbounds")
 			for i, out := range raw[:n] {
-				if !reflect.DeepEqual(out, tt.want[i+1]) {
-					t.Errorf("compiled input %d changed: %#v", i, out)
-				}
+				assert.Equal(t, tt.want[i+1], out, "compiled input %d changed", i)
 			}
 			for _, spare := range raw[n:] {
-				if spare != nil {
-					t.Errorf("wrote through outbound input's spare capacity: %#v", raw)
-				}
+				assert.Nil(t, spare, "wrote through outbound input's spare capacity: %#v", raw)
 			}
 		})
 	}
@@ -123,13 +117,9 @@ func TestBoundClientMembershipProjection(t *testing.T) {
 			"clients-profile-4":   {"198.51.100.10/32", "198.51.100.20/32"},
 			"clients-source-kept": {"198.51.100.21/32"},
 		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("quarantine membership = %v, want %v", got, want)
-		}
+		require.Equal(t, want, got, "quarantine membership")
 		got["clients-source-kept"][0] = "198.51.100.99/32"
-		if !slices.Equal(bound, []string{"198.51.100.11/32", "198.51.100.21/32", "198.51.100.22/32"}) {
-			t.Errorf("quarantine changed input class: %v", bound)
-		}
+		assert.Equal(t, []string{"198.51.100.11/32", "198.51.100.21/32", "198.51.100.22/32"}, bound, "quarantine changed input class")
 	})
 	t.Run("no_conflicts", func(t *testing.T) {
 		d := newDirectRouting(&model.Config{}, nil, nil)
@@ -138,12 +128,8 @@ func TestBoundClientMembershipProjection(t *testing.T) {
 			{tag: "clients-source-empty", base: "clients-split"},
 		}
 		want := map[string][]string{"clients-source-kept": {"198.51.100.10/32", "198.51.100.20/32"}}
-		if got := d.boundClientMembers(classes, nil, nil, nil); !reflect.DeepEqual(got, want) {
-			t.Errorf("uncontested membership = %v, want %v", got, want)
-		}
-		if got := d.boundClientMembers(classes[1:], nil, nil, nil); got != nil {
-			t.Errorf("empty quarantine membership = %v, want nil", got)
-		}
+		assert.Equal(t, want, d.boundClientMembers(classes, nil, nil, nil), "uncontested membership")
+		assert.Nil(t, d.boundClientMembers(classes[1:], nil, nil, nil), "empty quarantine membership")
 	})
 }
 
@@ -166,9 +152,7 @@ func TestSourceRuleOrderAndMatching(t *testing.T) {
 			{"source_ip_cidr": []string{"192.0.2.0/25"}, "outbound": "direct-source-192.0.2.1_"},
 			{"source_ip_cidr": []string{"192.0.2.0/24"}, "outbound": "direct"},
 		}
-		if got := d.sourceRules(policies, nil); !reflect.DeepEqual(got, want) {
-			t.Errorf("ordered source rules = %#v, want %#v", got, want)
-		}
+		assert.Equal(t, want, d.sourceRules(policies, nil), "ordered source rules")
 	})
 	t.Run("split_destination_tiers", func(t *testing.T) {
 		d := newDirectRouting(&model.Config{}, nil, map[string]string{"exit": "failover-exit"})
@@ -195,8 +179,6 @@ func TestSourceRuleOrderAndMatching(t *testing.T) {
 			{"type": "logical", "mode": "and", "rules": []obj{matchSrc, {"rule_set": []string{"geoip-ca", "geoip-us"}, "invert": true}}, "outbound": "direct-source-192.0.2.2_"},
 			{"source_ip_cidr": src, "outbound": "direct-source-192.0.2.2_"},
 		}
-		if got := d.sourceRules(policies, groups); !reflect.DeepEqual(got, want) {
-			t.Errorf("ordered split rules = %#v, want %#v", got, want)
-		}
+		assert.Equal(t, want, d.sourceRules(policies, groups), "ordered split rules")
 	})
 }

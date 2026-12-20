@@ -8,13 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
@@ -83,9 +84,7 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 					}
 				},
 				DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
-					if address != "192.0.2.53:53" {
-						t.Errorf("unexpected resolver destination: %s", address)
-					}
+					assert.Equal(t, "192.0.2.53:53", address, "unexpected resolver destination")
 					client, peer := net.Pipe()
 					_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
 					wg.Go(func() {
@@ -96,12 +95,12 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 						}
 						link := &dns.Conn{Conn: wire, UDPSize: dns.DefaultMsgSize}
 						q, err := link.ReadMsg()
-						if err != nil {
-							t.Errorf("read synthetic lookup: %v", err)
+						if !assert.NoError(t, err, "read synthetic lookup") {
 							return
 						}
-						if len(q.Question) != 1 || q.Question[0].Name != "asset.example." || q.Question[0].Qclass != dns.ClassINET {
-							t.Errorf("invalid canonical question: %v", q.Question)
+						if !assert.Len(t, q.Question, 1, "invalid canonical question: %v", q.Question) ||
+							!assert.Equal(t, "asset.example.", q.Question[0].Name, "invalid canonical question: %v", q.Question) ||
+							!assert.Equal(t, uint16(dns.ClassINET), q.Question[0].Qclass, "invalid canonical question: %v", q.Question) {
 							return
 						}
 						kind := q.Question[0].Qtype
@@ -110,9 +109,7 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 						if kind == dns.TypeAAAA {
 							policy = tt.v6
 						}
-						if err := link.WriteMsg(geoEntryDNSAnswer(q, policy)); err != nil {
-							t.Errorf("write synthetic lookup: %v", err)
-						}
+						assert.NoError(t, link.WriteMsg(geoEntryDNSAnswer(q, policy)), "write synthetic lookup")
 					})
 					return client, nil
 				},
@@ -135,15 +132,14 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 				}
 			})
 			wg.Wait()
-			if !slices.Equal(queries, tt.wantQueries) || !slices.Equal(dials, tt.wantDials) {
-				t.Errorf("queries %v, dials %v; want %v, %v", queries, dials, tt.wantQueries, tt.wantDials)
-			}
+			assert.Equal(t, tt.wantQueries, queries, "queries")
+			assert.Equal(t, tt.wantDials, dials, "dials")
 			if tt.connect.IsValid() {
-				if err != nil || conn != accepted {
-					t.Errorf("dial did not transfer the accepted connection: conn=%T, err=%v", conn, err)
-				}
-			} else if conn != nil || !geoEntryErrorMatches(err, tt.wantErr, tt.wantText) {
-				t.Errorf("dial returned conn=%T, err=%v; want nil and %v %q", conn, err, tt.wantErr, tt.wantText)
+				assert.NoError(t, err, "dial did not transfer the accepted connection")
+				assert.Same(t, accepted, conn, "dial did not transfer the accepted connection")
+			} else {
+				assert.True(t, conn == nil, "dial returned unexpected conn: %T", conn)
+				assertGeoEntryErrorMatches(t, err, tt.wantErr, tt.wantText)
 			}
 		})
 	}
@@ -264,12 +260,10 @@ func TestGeoDownloadEntryOpenGuards(t *testing.T) {
 			initialEngine := a.engineCtx
 			open := d.geoUpdateOptions(a, cfg).OpenClient
 			client, err := open()
-			if client != nil || !geoEntryErrorMatches(err, tt.wantErr, tt.wantText) {
-				t.Errorf("open returned client=%t, err=%v; want nil and %v %q", client != nil, err, tt.wantErr, tt.wantText)
-			}
-			if a.close != nil || a.engineCtx != initialEngine {
-				t.Error("rejected open acquired transport ownership")
-			}
+			assert.Nil(t, client)
+			assertGeoEntryErrorMatches(t, err, tt.wantErr, tt.wantText)
+			assert.Nil(t, a.close, "rejected open acquired transport ownership")
+			assert.True(t, a.engineCtx == initialEngine, "rejected open acquired transport ownership")
 		})
 	}
 }
@@ -280,9 +274,10 @@ func TestGeoDownloadEntryOpenDirect(t *testing.T) {
 		d, a := geoEntryAttempt(t, base)
 		d.apply.startupBlocked = make(chan struct{})
 		client, err := d.geoUpdateOptions(a, cfg).OpenClient()
-		if err != nil || client != base || a.close != nil || a.engineCtx != nil {
-			t.Errorf("direct fallback did not borrow the injected client (config present=%t): err=%v", cfg != nil, err)
-		}
+		assert.NoError(t, err, "direct fallback (config present=%t)", cfg != nil)
+		assert.Same(t, base, client, "direct fallback did not borrow the injected client (config present=%t)", cfg != nil)
+		assert.Nil(t, a.close, "direct fallback (config present=%t)", cfg != nil)
+		assert.Nil(t, a.engineCtx, "direct fallback (config present=%t)", cfg != nil)
 	}
 }
 
@@ -311,36 +306,32 @@ func TestGeoDownloadEntryOpenDirectOwnsTransport(t *testing.T) {
 	d, a := geoEntryAttempt(t, base)
 	open := d.geoUpdateOptions(a, &model.Config{}).OpenClient
 	client, err := open()
-	if err != nil || client == nil || client == base || client.Transport == base.Transport ||
-		client.Timeout != 2*time.Second || a.close == nil || a.engineCtx != nil {
-		t.Fatalf("direct open did not own a scoped client: client=%t, err=%v", client != nil, err)
-	}
-	if again, err := open(); err != nil || again != client {
-		t.Fatalf("same attempt did not reuse its client: err=%v", err)
-	}
+	require.NoError(t, err, "direct open did not own a scoped client")
+	require.NotNil(t, client, "direct open did not own a scoped client")
+	require.NotSame(t, base, client, "direct open did not own a scoped client")
+	require.NotSame(t, base.Transport, client.Transport, "direct open did not own a scoped client")
+	require.Equal(t, 2*time.Second, client.Timeout)
+	require.NotNil(t, a.close)
+	require.Nil(t, a.engineCtx)
+	again, err := open()
+	require.NoError(t, err, "same attempt did not reuse its client")
+	require.Same(t, client, again, "same attempt did not reuse its client")
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://asset.example/fixture", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "body" {
-		t.Errorf("client got status=%d body=%q read error=%v", resp.StatusCode, body, err)
-	}
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "body", string(body))
 	a.close()
-	if err := <-serverResult; !errors.Is(err, io.EOF) {
-		t.Errorf("attempt cleanup did not close the idle transport: %v", err)
-	}
+	assert.ErrorIs(t, <-serverResult, io.EOF, "attempt cleanup did not close the idle transport")
 	cause := errors.New("download route changed")
 	a.cancel(cause)
 	conn, err := client.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "asset.example:80")
-	if conn != nil || !errors.Is(err, cause) {
-		t.Errorf("canceled attempt dial returned conn=%T err=%v; want its cancellation cause", conn, err)
-	}
+	assert.True(t, conn == nil, "canceled attempt dial returned unexpected conn: %T", conn)
+	assert.ErrorIs(t, err, cause, "canceled attempt dial want its cancellation cause")
 }
 
 func geoEntryAttempt(t *testing.T, client *http.Client) (*Daemon, *geoUpdate) {
@@ -362,9 +353,11 @@ func (geoEntryRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("unexpected request through injected client")
 }
 
-func geoEntryErrorMatches(err, want error, text string) bool {
+func assertGeoEntryErrorMatches(t *testing.T, err, want error, text string) {
+	t.Helper()
 	if want != nil {
-		return errors.Is(err, want)
+		assert.ErrorIs(t, err, want)
+		return
 	}
-	return err != nil && strings.Contains(err.Error(), text)
+	assert.ErrorContains(t, err, text)
 }

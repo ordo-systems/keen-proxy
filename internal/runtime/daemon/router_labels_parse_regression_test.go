@@ -4,9 +4,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestRouterLabelsParseRegression(t *testing.T) {
@@ -62,9 +63,8 @@ func TestRouterLabelsParseRegression(t *testing.T) {
 			requests := 0
 			client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
 				requests++
-				if req.Method != http.MethodGet || req.URL.String() != "http://router-labels.invalid/rci/show/ip/hotspot" {
-					t.Errorf("request = %s %s, want GET hotspot", req.Method, req.URL)
-				}
+				assert.Equal(t, http.MethodGet, req.Method)
+				assert.Equal(t, "http://router-labels.invalid/rci/show/ip/hotspot", req.URL.String())
 				if tt.status == 0 {
 					return nil, errors.New("synthetic transport failure")
 				}
@@ -74,12 +74,8 @@ func TestRouterLabelsParseRegression(t *testing.T) {
 				}, nil
 			})}
 			got := readRouterLabels(t.Context(), client, base)
-			if requests != 1 {
-				t.Errorf("requests = %d, want 1", requests)
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("labels = %#v, want %#v", got, tt.want)
-			}
+			assert.Equal(t, 1, requests)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

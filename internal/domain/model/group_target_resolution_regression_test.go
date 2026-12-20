@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGroupTargetResolvesOnlyUsableOwnedPin(t *testing.T) {
@@ -32,9 +33,7 @@ func TestGroupTargetResolvesOnlyUsableOwnedPin(t *testing.T) {
 					Preset: &model.Preset{ID: "video", Version: "v1"},
 				}},
 			}
-			if got := cfg.GroupTarget(&cfg.Groups[0]); got != tt.want {
-				t.Fatalf("GroupTarget() = %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, cfg.GroupTarget(&cfg.Groups[0]))
 		})
 	}
 }

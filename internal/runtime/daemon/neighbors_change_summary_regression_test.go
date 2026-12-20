@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
@@ -52,12 +54,9 @@ func TestNeighborsChangeSummaryRegression(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			old, cur := maps.Clone(tt.old), maps.Clone(tt.cur)
-			if got := neighborsChange(tt.old, tt.cur); got != tt.want {
-				t.Errorf("neighborsChange = %q, want %q", got, tt.want)
-			}
-			if !maps.Equal(tt.old, old) || !maps.Equal(tt.cur, cur) {
-				t.Error("neighborsChange changed an input map")
-			}
+			assert.Equal(t, tt.want, neighborsChange(tt.old, tt.cur), "neighborsChange")
+			assert.Equal(t, old, tt.old, "neighborsChange changed old input map")
+			assert.Equal(t, cur, tt.cur, "neighborsChange changed cur input map")
 		})
 	}
 }

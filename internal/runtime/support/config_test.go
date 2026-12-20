@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T) {
@@ -99,14 +101,10 @@ func TestConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T) {
 		}
 	}
 	raw, err := json.Marshal(Config(c, alias))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	output := string(raw)
 	for _, private := range []string{"geosite_url", "confirmed_lans", confirmationDigest, "PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
-		if strings.Contains(output, private) {
-			t.Errorf("projection exposed private value %q: %s", private, output)
-		}
+		assert.NotContains(t, output, private, "projection exposed private value %q", private)
 	}
 	for _, want := range []string{
 		`"additional_interfaces":["interface-guest","interface-tunnel"]`,
@@ -124,13 +122,10 @@ func TestConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T) {
 		`"native_rule_sets":[{"id":"asset-one","kind":"https"}]`, `"native_rule_sets":["asset-one"]`,
 		`"auto_update":true`, `"except":true`, `"interval":20`,
 	} {
-		if !strings.Contains(output, want) {
-			t.Errorf("projection lost %s: %s", want, output)
-		}
+		assert.Contains(t, output, want, "projection lost %s", want)
 	}
-	if c.Connections[1].WireGuard.PrivateKey != "PRIVATE-wg-key" || c.Groups[0].Name != "PRIVATE-group" {
-		t.Fatal("projection modified the live configuration")
-	}
+	require.Equal(t, "PRIVATE-wg-key", c.Connections[1].WireGuard.PrivateKey, "projection modified the live configuration")
+	require.Equal(t, "PRIVATE-group", c.Groups[0].Name, "projection modified the live configuration")
 }
 
 func TestConfigAliasesMappedNDMSProfiles(t *testing.T) {
@@ -150,20 +145,14 @@ func TestConfigAliasesMappedNDMSProfiles(t *testing.T) {
 		}
 	}
 	raw, err := json.Marshal(Config(c, alias))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	output := string(raw)
-	if strings.Contains(output, "PRIVATE") {
-		t.Fatalf("projection exposed a private value: %s", output)
-	}
+	require.NotContains(t, output, "PRIVATE", "projection exposed a private value")
 	for _, want := range []string{
 		`"ndms_policy_selected":true`,
 		`"ndms_profiles":["ndms-policy-one"]`,
 		`"ndms_profiles":[{"all_groups":false,"id":"ndms-policy-one"},{"all_groups":true,"id":"ndms-policy-two"}]`,
 	} {
-		if !strings.Contains(output, want) {
-			t.Errorf("projection lost %s: %s", want, output)
-		}
+		assert.Contains(t, output, want, "projection lost %s", want)
 	}
 }

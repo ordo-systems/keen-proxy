@@ -1,12 +1,12 @@
 package daemon
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestAppliedIngressWithPendingDependencies(t *testing.T) {
@@ -23,18 +23,16 @@ func TestAppliedIngressWithPendingDependencies(t *testing.T) {
 	}
 
 	lan, ingress, known, _ := d.AppliedIngress()
-	if lan.Interface != lanName || known || !reflect.DeepEqual(ingress, topology.IngressSelection{}) {
-		t.Errorf("pending dependencies: LAN = %q, ingress = %+v, known = %t; want configured LAN and unknown ingress",
-			lan.Interface, ingress, known)
-	}
+	assert.Equal(t, lanName, lan.Interface, "pending dependencies: want configured LAN")
+	assert.False(t, known, "pending dependencies: want unknown ingress")
+	assert.Equal(t, topology.IngressSelection{}, ingress, "pending dependencies: want unknown ingress")
 
 	d.mu.Lock()
 	d.dependenciesPending = false
 	d.mu.Unlock()
 	lan, ingress, known, _ = d.AppliedIngress()
 	want := topology.IngressSelection{Interfaces: []string{lanName}, LegacyInterface: lanName}
-	if lan.Interface != lanName || !known || !reflect.DeepEqual(ingress, want) {
-		t.Errorf("ready dependencies: LAN = %q, ingress = %+v, known = %t; want configured LAN and %+v",
-			lan.Interface, ingress, known, want)
-	}
+	assert.Equal(t, lanName, lan.Interface, "ready dependencies: want configured LAN")
+	assert.True(t, known, "ready dependencies: want known ingress")
+	assert.Equal(t, want, ingress, "ready dependencies")
 }

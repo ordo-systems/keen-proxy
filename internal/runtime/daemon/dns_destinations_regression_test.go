@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSDestinationsApproval(t *testing.T) {
@@ -94,8 +95,10 @@ func TestDNSDestinationsApproval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := CheckDNSProbeAccess(RestrictPanelAccess(t.Context()), tc.before, tc.next)
-			if got != tc.want {
-				t.Fatalf("restricted DNS probe approval = %v, want %v", got, tc.want)
+			if tc.want == nil {
+				require.NoError(t, got, "restricted DNS probe approval")
+			} else {
+				require.Equal(t, tc.want, got, "restricted DNS probe approval")
 			}
 		})
 	}

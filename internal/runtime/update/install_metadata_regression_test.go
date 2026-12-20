@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReadInstallMetadataRegression(t *testing.T) {
@@ -49,9 +52,7 @@ func TestReadInstallMetadataRegression(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := readInstall(strings.NewReader(tt.metadata)); got != tt.want {
-				t.Fatalf("install state = %+v, want %+v", got, tt.want)
-			}
+			require.Equal(t, tt.want, readInstall(strings.NewReader(tt.metadata)), "install state")
 		})
 	}
 
@@ -60,9 +61,7 @@ func TestReadInstallMetadataRegression(t *testing.T) {
 			strings.NewReader("current v2.5.0\nvariant full\nprevious v2.4.0\n"),
 			iotest.ErrReader(errors.New("synthetic read error")),
 		)
-		if got := readInstall(r); got != (installState{}) {
-			t.Fatalf("install state after read error = %+v, want empty state", got)
-		}
+		require.Equal(t, installState{}, readInstall(r), "install state after read error")
 	})
 
 	t.Run("accepts_last_byte_without_reading_past_limit", func(t *testing.T) {
@@ -70,11 +69,7 @@ func TestReadInstallMetadataRegression(t *testing.T) {
 		const trailing = "-ignored\nvariant unexpected\n"
 		r := strings.NewReader(strings.Repeat("x", 512-len(metadata)-1) + "\n" + metadata + trailing)
 		want := installState{Current: "v2.5.0", Variant: "lite", Previous: releaseIdentity{tag: "v2.4.0", variant: "full"}}
-		if got := readInstall(r); got != want {
-			t.Errorf("install state at read limit = %+v, want %+v", got, want)
-		}
-		if got := r.Len(); got != len(trailing) {
-			t.Errorf("unread bytes = %d, want %d", got, len(trailing))
-		}
+		assert.Equal(t, want, readInstall(r), "install state at read limit")
+		assert.Equal(t, len(trailing), r.Len(), "unread bytes")
 	})
 }

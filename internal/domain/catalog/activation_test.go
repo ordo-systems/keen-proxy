@@ -5,22 +5,22 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPresetReintroducedOffEntryIsNotDeleted(t *testing.T) {
 	g := model.Group{Name: "preset", Target: "direct", Disabled: true, Entries: []string{"off.example", "local.example"}, DisabledEntries: []string{"OFF.EXAMPLE"}, Preset: &model.Preset{ID: "test", Version: "old", Base: []string{"off.example", "deleted.example"}, AutoUpdate: true}}
 	g, _ = Update(g, Preset{ID: "test", Domains: []string{"other.example"}})
 	g, _ = Update(g, Preset{ID: "test", Domains: []string{"off.example", "deleted.example", "other.example"}})
-	if !slices.Contains(g.Entries, "off.example") || !slices.Contains(g.Entries, "local.example") || slices.Contains(g.Entries, "deleted.example") {
-		t.Fatalf("merge = %v", g.Entries)
-	}
-	if !g.Disabled || !g.Preset.AutoUpdate || !slices.Equal(g.DisabledEntries, []string{"OFF.EXAMPLE"}) {
-		t.Fatalf("activation state lost: %+v", g)
-	}
+	require.Contains(t, g.Entries, "off.example", "merge = %v", g.Entries)
+	require.Contains(t, g.Entries, "local.example", "merge = %v", g.Entries)
+	require.NotContains(t, g.Entries, "deleted.example", "merge = %v", g.Entries)
+	require.True(t, g.Disabled, "activation state lost: %+v", g)
+	require.True(t, g.Preset.AutoUpdate, "activation state lost: %+v", g)
+	require.Equal(t, []string{"OFF.EXAMPLE"}, g.DisabledEntries, "activation state lost: %+v", g)
 	g.Disabled = false
-	if slices.Contains(slices.Collect(g.ActiveEntries()), "off.example") {
-		t.Fatal("reintroduced off entry became active")
-	}
+	require.NotContains(t, slices.Collect(g.ActiveEntries()), "off.example", "reintroduced off entry became active")
 }
 
 func TestPresetUpdateDoesNotReopenExcludedSuffixes(t *testing.T) {
@@ -36,16 +36,12 @@ func TestPresetUpdateDoesNotReopenExcludedSuffixes(t *testing.T) {
 		"deleted.example", "unrelated.example",
 	}}
 	g, diff := Update(g, p)
-	if !slices.Equal(g.Entries, []string{"disabled.example", "manual.deleted.example", "unrelated.example"}) {
-		t.Fatalf("entries = %v", g.Entries)
-	}
-	if !slices.Equal(diff.Added, []string{"unrelated.example"}) {
-		t.Fatalf("preview additions = %v", diff.Added)
-	}
+	require.Equal(t, []string{"disabled.example", "manual.deleted.example", "unrelated.example"}, g.Entries)
+	require.Equal(t, []string{"unrelated.example"}, diff.Added)
 	g, diff = Update(g, p)
-	if len(diff.Added) != 0 || slices.Contains(g.Entries, "cdn.disabled.example") || slices.Contains(g.Entries, "deleted.example") {
-		t.Fatalf("repeated update reopened exclusions: %v (%+v)", g.Entries, diff)
-	}
+	require.Empty(t, diff.Added, "repeated update reopened exclusions: %v (%+v)", g.Entries, diff)
+	require.NotContains(t, g.Entries, "cdn.disabled.example", "repeated update reopened exclusions: %v (%+v)", g.Entries, diff)
+	require.NotContains(t, g.Entries, "deleted.example", "repeated update reopened exclusions: %v (%+v)", g.Entries, diff)
 }
 
 func TestPresetUpdateDoesNotReopenExcludedPrefixes(t *testing.T) {
@@ -63,15 +59,15 @@ func TestPresetUpdateDoesNotReopenExcludedPrefixes(t *testing.T) {
 		var diff Diff
 		g, diff = Update(g, p)
 		want := []string{"192.0.2.12/32", "2001:db8:0:1::/64"}
-		if got := slices.Collect(g.ActiveEntries()); !slices.Equal(got, want) {
-			t.Fatalf("update %d: active entries = %v, want %v", i, got, want)
+		require.Equal(t, want, slices.Collect(g.ActiveEntries()), "update %d active entries", i)
+		require.Contains(t, g.Entries, "192.0.2.11/32", "update %d lost exclusion history: %+v", i, g)
+		require.Contains(t, g.Preset.Base, "2001:db8::/64", "update %d lost exclusion history: %+v", i, g)
+		if len(wantAdded) == 0 {
+			require.Empty(t, diff.Added, "update %d: preview diff = %+v", i, diff)
+		} else {
+			require.Equal(t, wantAdded, diff.Added, "update %d: preview diff = %+v", i, diff)
 		}
-		if !slices.Contains(g.Entries, "192.0.2.11/32") || !slices.Contains(g.Preset.Base, "2001:db8::/64") {
-			t.Fatalf("update %d lost exclusion history: %+v", i, g)
-		}
-		if !slices.Equal(diff.Added, wantAdded) || len(diff.Removed) != 0 {
-			t.Fatalf("update %d: preview diff = %+v", i, diff)
-		}
+		require.Empty(t, diff.Removed, "update %d: preview diff = %+v", i, diff)
 		wantAdded = nil
 	}
 }
@@ -88,13 +84,10 @@ func TestBundledPresetsDoNotRouteUnrelatedSuffixes(t *testing.T) {
 		{"ru-social", "st-ok.cdn-vk.ru", []string{"cdn-vk.ru", "skillbox.ru", "tarantool.io", "my.games"}},
 	} {
 		p, ok := Find(tc.id)
-		if !ok || !slices.Contains(p.Domains, tc.retained) {
-			t.Fatalf("%s lacks %s", tc.id, tc.retained)
-		}
+		require.True(t, ok, "%s lacks %s", tc.id, tc.retained)
+		require.Contains(t, p.Domains, tc.retained, "%s lacks %s", tc.id, tc.retained)
 		for _, name := range tc.rejected {
-			if slices.Contains(p.Domains, name) {
-				t.Errorf("%s includes unrelated suffix %s", tc.id, name)
-			}
+			assert.NotContains(t, p.Domains, name, "%s includes unrelated suffix %s", tc.id, name)
 		}
 	}
 }
@@ -117,24 +110,21 @@ func TestUpgrade093PresetGroups(t *testing.T) {
 	config := model.Config{Groups: []model.Group{saved, optedIn}}
 	AutoUpdate(&config)
 
-	if got := config.Groups[0]; got.Preset.Version != saved.Preset.Version ||
-		!slices.Equal(got.Entries, saved.Entries) || !slices.Equal(got.DisabledEntries, saved.DisabledEntries) {
-		t.Fatalf("opted-out group changed: %+v", got)
-	}
+	optedOut := config.Groups[0]
+	require.Equal(t, saved.Preset.Version, optedOut.Preset.Version, "opted-out group changed: %+v", optedOut)
+	require.Equal(t, saved.Entries, optedOut.Entries, "opted-out group changed: %+v", optedOut)
+	require.Equal(t, saved.DisabledEntries, optedOut.DisabledEntries, "opted-out group changed: %+v", optedOut)
+
 	got := config.Groups[1]
 	active := slices.Collect(got.ActiveEntries())
 	for _, domain := range []string{"github.com", "manual.example", "githubcopilot.com"} {
-		if !slices.Contains(active, domain) {
-			t.Errorf("opted-in group lost %s: %v", domain, active)
-		}
+		assert.Contains(t, active, domain, "opted-in group lost %s: %v", domain, active)
 	}
 	for _, domain := range []string{"github.io", "githubusercontent.com"} {
-		if slices.Contains(active, domain) {
-			t.Errorf("opted-in group reopened %s", domain)
-		}
+		assert.NotContains(t, active, domain, "opted-in group reopened %s", domain)
 	}
-	if got.Preset.Version == saved.Preset.Version || got.Name != saved.Name || got.Target != saved.Target ||
-		!slices.Equal(got.DisabledEntries, saved.DisabledEntries) {
-		t.Fatalf("group settings or revision were not preserved as expected: %+v", got)
-	}
+	require.NotEqual(t, saved.Preset.Version, got.Preset.Version, "group settings or revision were not preserved as expected: %+v", got)
+	require.Equal(t, saved.Name, got.Name, "group settings or revision were not preserved as expected: %+v", got)
+	require.Equal(t, saved.Target, got.Target, "group settings or revision were not preserved as expected: %+v", got)
+	require.Equal(t, saved.DisabledEntries, got.DisabledEntries, "group settings or revision were not preserved as expected: %+v", got)
 }

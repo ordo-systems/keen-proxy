@@ -1,6 +1,10 @@
 package compile
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
 
 func TestDigestRuleSetFilenameClassification(t *testing.T) {
 	const dnsDigest = "0123456789abcdef"
@@ -19,12 +23,8 @@ func TestDigestRuleSetFilenameClassification(t *testing.T) {
 		{"non_hex_digit", "dns-0123456789abcdeg.json", false, false},
 	} {
 		t.Run(tt.label, func(t *testing.T) {
-			if got := IsDNSRuleSetFilename(tt.name); got != tt.dns {
-				t.Errorf("DNS result for %q = %t, want %t", tt.name, got, tt.dns)
-			}
-			if got := IsPrunableClientRuleSetFilename(tt.name); got != tt.client {
-				t.Errorf("client result for %q = %t, want %t", tt.name, got, tt.client)
-			}
+			assert.Equal(t, tt.dns, IsDNSRuleSetFilename(tt.name), "DNS result for %q", tt.name)
+			assert.Equal(t, tt.client, IsPrunableClientRuleSetFilename(tt.name), "client result for %q", tt.name)
 		})
 	}
 }

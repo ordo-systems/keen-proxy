@@ -3,8 +3,10 @@ package compile
 import (
 	"encoding/json"
 	"net/netip"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
@@ -17,20 +19,18 @@ func TestCompileClientPolicySources(t *testing.T) {
 	}
 	compile := func(t *testing.T, in Input) Output {
 		t.Helper()
-		if err := in.Config.Validate(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, in.Config.Validate())
 		out, err := Compile(in)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return out
 	}
 	assertValues := func(t *testing.T, field string, got, want []string) {
 		t.Helper()
-		if !slices.Equal(got, want) {
-			t.Errorf("%s = %v, want %v", field, got, want)
+		if len(want) == 0 {
+			assert.Empty(t, got, field)
+			return
 		}
+		assert.Equal(t, want, got, field)
 	}
 	prefixes := func(entries []netip.Prefix) []string {
 		values := make([]string, 0, len(entries))
@@ -60,9 +60,8 @@ func TestCompileClientPolicySources(t *testing.T) {
 				Sources []string `json:"source_ip_cidr"`
 			} `json:"rules"`
 		}
-		if err := json.Unmarshal(raw, &set); err != nil || len(set.Rules) != 1 {
-			t.Fatalf("%s: expected one source rule, got %s (%v)", filename, raw, err)
-		}
+		require.NoError(t, json.Unmarshal(raw, &set), "%s: expected one source rule, got %s", filename, raw)
+		require.Len(t, set.Rules, 1, "%s: expected one source rule, got %s", filename, raw)
 		assertValues(t, filename, set.Rules[0].Sources, want)
 	}
 
@@ -143,9 +142,7 @@ func TestCompileClientPolicySources(t *testing.T) {
 			},
 		}}
 		check := func(out Output) {
-			if out.Plan.OpenWrtScope == nil {
-				t.Fatal("configured OpenWrt scope missing")
-			}
+			require.NotNil(t, out.Plan.OpenWrtScope, "configured OpenWrt scope missing")
 			assertValues(t, "global sources", prefixes(out.Plan.Sources), []string{"198.51.100.50/32", "198.51.100.0/24"})
 			assertValues(t, "ingress sources", ingress(out.Plan.SourcesIngress), []string{
 				"198.51.100.90@br0", "198.51.100.90@br-work", "198.51.100.80@br0", "198.51.100.30@br-work",

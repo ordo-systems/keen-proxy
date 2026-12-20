@@ -2,9 +2,10 @@ package api
 
 import (
 	"net/netip"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestParseNDMInterfacesInventoryPrecedence(t *testing.T) {
@@ -158,7 +159,5 @@ func TestParseNDMInterfacesUnavailableOrMalformedReply(t *testing.T) {
 
 func assertNDMInterfaceParse(t *testing.T, raw string, single bool, want map[netip.Addr]ndmInterface) {
 	t.Helper()
-	if got := parseNDMInterfaces([]byte(raw), single); !reflect.DeepEqual(got, want) {
-		t.Errorf("parsed interfaces = %+v, want %+v", got, want)
-	}
+	assert.Equal(t, want, parseNDMInterfaces([]byte(raw), single), "parsed interfaces")
 }

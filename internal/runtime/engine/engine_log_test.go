@@ -3,18 +3,18 @@ package engine
 import (
 	"bufio"
 	"os"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // sing-box writes to a /dev/fd/N pipe so the daemon can collect system logs
 // without creating log files on storage.
 func TestLogOutputPipe(t *testing.T) {
 	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer w.Close()
 	lines := make(chan string, 10)
 	go func() {
@@ -24,16 +24,13 @@ func TestLogOutputPipe(t *testing.T) {
 		}
 	}()
 	e := Engine{LogOutput: PipeLogPath(w.Fd())}
-	if _, err := e.Apply([]byte(`{"log":{"level":"info","timestamp":true},"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
-		t.Fatal(err)
-	}
+	_, err = e.Apply([]byte(`{"log":{"level":"info","timestamp":true},"outbounds":[{"type":"direct","tag":"direct"}]}`))
+	require.NoError(t, err)
 	defer e.Close()
 	select {
 	case l := <-lines:
-		if !strings.Contains(l, "INFO") {
-			t.Errorf("log line: %q", l)
-		}
+		assert.Contains(t, l, "INFO", "log line: %q", l)
 	case <-time.After(3 * time.Second):
-		t.Fatal("sing-box wrote nothing to the channel")
+		require.FailNow(t, "sing-box wrote nothing to the channel")
 	}
 }

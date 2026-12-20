@@ -3,8 +3,9 @@ package model
 import (
 	"encoding/json"
 	"strconv"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // A valid memory recommendation must survive parse, save, clone, and the JSON API encoding.
@@ -17,99 +18,65 @@ func TestSystemMemoryLimitConfiguration(t *testing.T) {
 		text := strconv.FormatInt(int64(value), 10)
 		t.Run(text, func(t *testing.T) {
 			cfg, err := Parse([]byte("system:\n  memory_limit_mib: " + text + "\n"))
-			if err != nil {
-				t.Fatalf("valid memory limit rejected: %v", err)
-			}
-			if cfg.System.MemoryLimitMiB == nil || *cfg.System.MemoryLimitMiB != value {
-				t.Fatalf("parsed limit = %v, want %d", cfg.System.MemoryLimitMiB, value)
-			}
+			require.NoError(t, err, "valid memory limit rejected")
+			require.NotNil(t, cfg.System.MemoryLimitMiB, "parsed limit")
+			require.Equal(t, value, *cfg.System.MemoryLimitMiB, "parsed limit")
 			raw, err := cfg.Marshal()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(raw), "memory_limit_mib: "+text) {
-				t.Fatalf("memory recommendation lost during save: %s", raw)
-			}
+			require.NoError(t, err)
+			require.Contains(t, string(raw), "memory_limit_mib: "+text, "memory recommendation lost during save")
 			again, err := Parse(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if again.System.MemoryLimitMiB == nil || *again.System.MemoryLimitMiB != value {
-				t.Fatalf("reload lost limit: %v", again.System.MemoryLimitMiB)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, again.System.MemoryLimitMiB, "reload lost limit")
+			require.Equal(t, value, *again.System.MemoryLimitMiB, "reload lost limit")
 			cloned := cfg.Clone()
 			*cfg.System.MemoryLimitMiB = 1
-			if cloned.System.MemoryLimitMiB == nil || *cloned.System.MemoryLimitMiB != value {
-				t.Fatalf("clone shares or lost the memory limit: %v", cloned.System.MemoryLimitMiB)
-			}
+			require.NotNil(t, cloned.System.MemoryLimitMiB, "clone shares or lost the memory limit")
+			require.Equal(t, value, *cloned.System.MemoryLimitMiB, "clone shares or lost the memory limit")
 			got, ok := MemoryLimitBytes(again, 1)
-			if !ok || got != tc.bytes {
-				t.Fatalf("byte conversion = %d ok=%v", got, ok)
-			}
+			require.True(t, ok, "byte conversion")
+			require.Equal(t, tc.bytes, got, "byte conversion")
 		})
 	}
 	for _, value := range []string{"0", "-1", "8796093022208", "1.5", "400.5", "8796093022207.5"} {
 		t.Run("reject_"+value, func(t *testing.T) {
-			if _, err := Parse([]byte("system:\n  memory_limit_mib: " + value + "\n")); err == nil {
-				t.Fatal("invalid memory limit accepted")
-			}
+			_, err := Parse([]byte("system:\n  memory_limit_mib: " + value + "\n"))
+			require.Error(t, err, "invalid memory limit accepted")
 		})
 	}
-	if _, ok := MemoryLimitBytes(&Config{System: System{MemoryLimitMiB: new(MemoryLimitMiB(0))}}, 99); ok {
-		t.Fatal("zero was convertible to a runtime limit")
-	}
+	_, ok := MemoryLimitBytes(&Config{System: System{MemoryLimitMiB: new(MemoryLimitMiB(0))}}, 99)
+	require.False(t, ok, "zero was convertible to a runtime limit")
 }
 
 // Existing configurations and an explicit null keep the process-start memory limit.
 func TestSystemMemoryLimitOptional(t *testing.T) {
 	for _, raw := range []string{"{}\n", "system:\n  memory_limit_mib: null\n", "system: {}\n"} {
 		cfg, err := Parse([]byte(raw))
-		if err != nil {
-			t.Fatalf("%q rejected: %v", raw, err)
-		}
-		if cfg.System.MemoryLimitMiB != nil {
-			t.Fatalf("%q became an override: %d", raw, *cfg.System.MemoryLimitMiB)
-		}
+		require.NoError(t, err, "%q rejected", raw)
+		require.Nil(t, cfg.System.MemoryLimitMiB, "%q became an override", raw)
 		saved, err := cfg.Marshal()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(saved), "memory_limit_mib") {
-			t.Fatalf("absent limit was saved: %s", saved)
-		}
-		if got, ok := MemoryLimitBytes(cfg, 99); !ok || got != 99 {
-			t.Fatalf("inherit = %d ok=%v", got, ok)
-		}
+		require.NoError(t, err)
+		require.NotContains(t, string(saved), "memory_limit_mib", "absent limit was saved")
+		got, ok := MemoryLimitBytes(cfg, 99)
+		require.True(t, ok, "inherit")
+		require.Equal(t, int64(99), got, "inherit")
 	}
 }
 
 // The management API encodes this struct directly, so JSON must preserve and clear the field.
 func TestSystemMemoryLimitJSON(t *testing.T) {
 	var cfg Config
-	if err := json.Unmarshal([]byte(`{"system":{"memory_limit_mib":400}}`), &cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(`{"system":{"memory_limit_mib":400}}`), &cfg))
 	cfg.Defaults()
-	if cfg.System.MemoryLimitMiB == nil || *cfg.System.MemoryLimitMiB != 400 {
-		t.Fatalf("json limit = %v", cfg.System.MemoryLimitMiB)
-	}
+	require.NotNil(t, cfg.System.MemoryLimitMiB, "json limit")
+	require.Equal(t, MemoryLimitMiB(400), *cfg.System.MemoryLimitMiB, "json limit")
 	encoded, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(encoded), `"memory_limit_mib":400`) {
-		t.Fatalf("json lost the limit: %s", encoded)
-	}
-	if err := json.Unmarshal([]byte(`{"system":{"memory_limit_mib":null}}`), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.System.MemoryLimitMiB != nil {
-		t.Fatal("json null kept an override")
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"memory_limit_mib":400`, "json lost the limit")
+	require.NoError(t, json.Unmarshal([]byte(`{"system":{"memory_limit_mib":null}}`), &cfg))
+	require.Nil(t, cfg.System.MemoryLimitMiB, "json null kept an override")
 }
 
 func TestSystemMemoryLimitKeepsStrictYAMLFields(t *testing.T) {
-	if _, err := Parse([]byte("system:\n  memory_limt_mib: 400\n")); err == nil {
-		t.Fatal("misspelled system field accepted")
-	}
+	_, err := Parse([]byte("system:\n  memory_limt_mib: 400\n"))
+	require.Error(t, err, "misspelled system field accepted")
 }

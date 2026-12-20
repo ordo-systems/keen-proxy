@@ -2,10 +2,10 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDiagnosticsRejectUnknownDisabledAndStoppedProfiles(t *testing.T) {
@@ -14,8 +14,7 @@ func TestDiagnosticsRejectUnknownDisabledAndStoppedProfiles(t *testing.T) {
 		{ID: "off", Name: "Off", Type: model.ConnLink, Disabled: true},
 	}}}
 	for _, id := range []string{"missing", "off", "one"} {
-		if _, err := d.DiagnosticChecks(context.Background(), id); !errors.Is(err, ErrDiagnosticConnection) {
-			t.Fatalf("%s: %v", id, err)
-		}
+		_, err := d.DiagnosticChecks(context.Background(), id)
+		require.ErrorIs(t, err, ErrDiagnosticConnection, "%s", id)
 	}
 }

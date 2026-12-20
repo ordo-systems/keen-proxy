@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTagConstants(t *testing.T) {
@@ -27,13 +29,9 @@ func TestTagConstants(t *testing.T) {
 		{"ClientProfileTagPrefix", ClientProfileTagPrefix, "clients-profile-"},
 	}
 	for _, tc := range checks {
-		if tc.got != tc.want {
-			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
-		}
+		assert.Equal(t, tc.want, tc.got, "%s", tc.name)
 	}
-	if DNSDigestSize != 8 {
-		t.Errorf("DNSDigestSize = %d, want 8", DNSDigestSize)
-	}
+	assert.Equal(t, 8, DNSDigestSize)
 }
 
 func TestDomainTagFormatAndDeterminism(t *testing.T) {
@@ -44,31 +42,19 @@ func TestDomainTagFormatAndDeterminism(t *testing.T) {
 	}
 
 	got := DomainTag(g)
-	if !strings.HasPrefix(got, DNSTagPrefix) {
-		t.Fatalf("DomainTag(%+v) = %q, want prefix %q", g, got, DNSTagPrefix)
-	}
+	require.True(t, strings.HasPrefix(got, DNSTagPrefix), "DomainTag(%+v) = %q, want prefix %q", g, got, DNSTagPrefix)
 	digest := strings.TrimPrefix(got, DNSTagPrefix)
-	if len(digest) != 2*DNSDigestSize {
-		t.Fatalf("DomainTag digest length = %d, want %d", len(digest), 2*DNSDigestSize)
-	}
+	require.Len(t, digest, 2*DNSDigestSize)
 	for _, r := range digest {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
-			t.Fatalf("DomainTag(%+v) = %q contains non-lowercase-hex char %q", g, got, r)
-		}
+		require.True(t, r >= '0' && r <= '9' || r >= 'a' && r <= 'f', "DomainTag(%+v) = %q contains non-lowercase-hex char %q", g, got, r)
 	}
 
 	raw, err := json.Marshal(g)
-	if err != nil {
-		t.Fatalf("json.Marshal(group): %v", err)
-	}
+	require.NoError(t, err)
 	sum := sha256.Sum256(raw)
 	want := "dns-" + hex.EncodeToString(sum[:8])
-	if got != want {
-		t.Fatalf("DomainTag(%+v) = %q, want %q", g, got, want)
-	}
-	if second := DomainTag(g); second != got {
-		t.Fatalf("DomainTag not deterministic: first %q, second %q", got, second)
-	}
+	require.Equal(t, want, got)
+	require.Equal(t, got, DomainTag(g), "DomainTag not deterministic")
 }
 
 func TestDomainTagIgnoresNativeRuleSetsAndTracksFallbackFields(t *testing.T) {
@@ -81,37 +67,25 @@ func TestDomainTagIgnoresNativeRuleSetsAndTracksFallbackFields(t *testing.T) {
 
 	withEmptyNative := base
 	withEmptyNative.NativeRuleSets = []string{}
-	if got := DomainTag(withEmptyNative); got != baseTag {
-		t.Errorf("empty NativeRuleSets changed DomainTag: got %q, want %q", got, baseTag)
-	}
+	assert.Equal(t, baseTag, DomainTag(withEmptyNative), "empty NativeRuleSets changed DomainTag")
 
 	withNative := base
 	withNative.NativeRuleSets = []string{"feed-a", "feed-b"}
-	if got := DomainTag(withNative); got != baseTag {
-		t.Errorf("NativeRuleSets changed DomainTag: got %q, want %q", got, baseTag)
-	}
+	assert.Equal(t, baseTag, DomainTag(withNative), "NativeRuleSets changed DomainTag")
 
 	changedName := base
 	changedName.Name = "Other"
-	if got := DomainTag(changedName); got == baseTag {
-		t.Errorf("Name change did not change DomainTag: still %q", got)
-	}
+	assert.NotEqual(t, baseTag, DomainTag(changedName), "Name change did not change DomainTag")
 
 	changedEntries := base
 	changedEntries.Entries = []string{"other.example"}
-	if got := DomainTag(changedEntries); got == baseTag {
-		t.Errorf("Entries change did not change DomainTag: still %q", got)
-	}
+	assert.NotEqual(t, baseTag, DomainTag(changedEntries), "Entries change did not change DomainTag")
 
 	changedTarget := base
 	changedTarget.Target = "vpn-2"
-	if got := DomainTag(changedTarget); got == baseTag {
-		t.Errorf("Target change did not change DomainTag: still %q", got)
-	}
+	assert.NotEqual(t, baseTag, DomainTag(changedTarget), "Target change did not change DomainTag")
 
 	changedProfiles := base
 	changedProfiles.NDMSProfiles = []string{"region"}
-	if got := DomainTag(changedProfiles); got == baseTag {
-		t.Errorf("NDMSProfiles change did not change DomainTag: still %q", got)
-	}
+	assert.NotEqual(t, baseTag, DomainTag(changedProfiles), "NDMSProfiles change did not change DomainTag")
 }

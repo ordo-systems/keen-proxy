@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
+	"github.com/stretchr/testify/require"
 )
 
 type packageDefaultRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -36,13 +37,9 @@ func TestPackageDefaultUpdatePreferencesHTTP(t *testing.T) {
 	root := t.TempDir()
 	share := filepath.Join(root, "share/keenproxy")
 	dir := filepath.Join(root, "var/lib/keenproxy/updates")
-	if err := os.MkdirAll(share, 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(share, 0700))
 	metadata := filepath.Join(share, "release")
-	if err := os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600))
 	newServerWithManager := func() *Server {
 		m := update.NewAt(metadata, dir, root, "/bin/sh", "arm64", "entware", slog.New(slog.DiscardHandler))
 		server, _ := newDemoHTTP()
@@ -63,66 +60,53 @@ func TestPackageDefaultUpdatePreferencesHTTP(t *testing.T) {
 	decode := func(t *testing.T, body string) statusJSON {
 		t.Helper()
 		var got statusJSON
-		if err := json.Unmarshal([]byte(body), &got); err != nil {
-			t.Fatalf("decode status: %v: %s", err, body)
-		}
+		require.NoError(t, json.Unmarshal([]byte(body), &got), "decode status: %s", body)
 		return got
 	}
 
 	w := do(t, s.Handler(), "GET", "/api/updates", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("GET updates: %d %s", w.Code, w.Body)
-	}
-	if !strings.Contains(w.Body.String(), `"migrate_to_package":true`) {
-		t.Fatalf("initial status did not serialize enabled migration: %s", w.Body)
-	}
-	if got := decode(t, w.Body.String()); !got.Available || got.Preferences.MigrateToPackage == nil || !*got.Preferences.MigrateToPackage {
-		t.Fatalf("initial update status: %+v", got)
-	}
+	require.Equal(t, 200, w.Code, "GET updates: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"migrate_to_package":true`, "initial status did not serialize enabled migration")
+	got := decode(t, w.Body.String())
+	require.True(t, got.Available, "initial update status: %+v", got)
+	require.NotNil(t, got.Preferences.MigrateToPackage, "initial update status: %+v", got)
+	require.True(t, *got.Preferences.MigrateToPackage, "initial update status: %+v", got)
 
 	// Explicit false creates the marker, persists enabled/time, and appears in GET.
 	w = do(t, s.Handler(), "PUT", "/api/updates/preferences",
 		`{"enabled":true,"time":"04:30","migrate_to_package":false}`, "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("PUT opt-out: %d %s", w.Code, w.Body)
-	}
-	if !strings.Contains(w.Body.String(), `"migrate_to_package":false`) {
-		t.Fatalf("PUT opt-out response omitted false: %s", w.Body)
-	}
+	require.Equal(t, 200, w.Code, "PUT opt-out: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"migrate_to_package":false`, "PUT opt-out response omitted false")
 	marker := filepath.Join(share, "raw-only")
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1\n" {
-		t.Fatalf("opt-out marker = %q, %v", raw, err)
-	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "preferences.json")); err != nil || strings.Contains(string(raw), "migrate_to_package") {
-		t.Fatalf("preferences JSON duplicated migration: %q, %v", raw, err)
-	}
+	raw, err := os.ReadFile(marker)
+	require.NoError(t, err, "opt-out marker")
+	require.Equal(t, "1\n", string(raw), "opt-out marker")
+	raw, err = os.ReadFile(filepath.Join(dir, "preferences.json"))
+	require.NoError(t, err, "preferences JSON")
+	require.NotContains(t, string(raw), "migrate_to_package", "preferences JSON duplicated migration")
 
 	// A schedule-only PUT omitting migrate_to_package preserves false.
 	w = do(t, s.Handler(), "PUT", "/api/updates/preferences",
 		`{"enabled":true,"time":"05:15"}`, "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("schedule PUT: %d %s", w.Code, w.Body)
-	}
-	got := decode(t, w.Body.String())
-	if got.Preferences.Time != "05:15" || !got.Preferences.Enabled ||
-		got.Preferences.MigrateToPackage == nil || *got.Preferences.MigrateToPackage {
-		t.Fatalf("schedule PUT changed opt-out: %+v", got)
-	}
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1\n" {
-		t.Fatalf("schedule PUT changed marker: %q, %v", raw, err)
-	}
+	require.Equal(t, 200, w.Code, "schedule PUT: %s", w.Body)
+	got = decode(t, w.Body.String())
+	require.Equal(t, "05:15", got.Preferences.Time, "schedule PUT changed opt-out: %+v", got)
+	require.True(t, got.Preferences.Enabled, "schedule PUT changed opt-out: %+v", got)
+	require.NotNil(t, got.Preferences.MigrateToPackage, "schedule PUT changed opt-out: %+v", got)
+	require.False(t, *got.Preferences.MigrateToPackage, "schedule PUT changed opt-out: %+v", got)
+	raw, err = os.ReadFile(marker)
+	require.NoError(t, err, "schedule PUT changed marker")
+	require.Equal(t, "1\n", string(raw), "schedule PUT changed marker")
 
 	// Restart preserves the opt-out and schedule through GET.
 	restarted := newServerWithManager()
 	w = do(t, restarted.Handler(), "GET", "/api/updates", "", "secret", lan)
-	if !strings.Contains(w.Body.String(), `"migrate_to_package":false`) {
-		t.Fatalf("restarted GET omitted false: %s", w.Body)
-	}
+	require.Contains(t, w.Body.String(), `"migrate_to_package":false`, "restarted GET omitted false")
 	got = decode(t, w.Body.String())
-	if got.Preferences.Time != "05:15" || !got.Preferences.Enabled ||
-		got.Preferences.MigrateToPackage == nil || *got.Preferences.MigrateToPackage {
-		t.Fatalf("restarted status lost preference: %+v", got)
-	}
+	require.Equal(t, "05:15", got.Preferences.Time, "restarted status lost preference: %+v", got)
+	require.True(t, got.Preferences.Enabled, "restarted status lost preference: %+v", got)
+	require.NotNil(t, got.Preferences.MigrateToPackage, "restarted status lost preference: %+v", got)
+	require.False(t, *got.Preferences.MigrateToPackage, "restarted status lost preference: %+v", got)
 
 	// Invalid migration values are rejected without changing the marker.
 	for _, body := range []string{
@@ -131,45 +115,34 @@ func TestPackageDefaultUpdatePreferencesHTTP(t *testing.T) {
 		`{"enabled":true,"time":"05:15","migrate_to_package":0}`,
 	} {
 		w = do(t, restarted.Handler(), "PUT", "/api/updates/preferences", body, "secret", lan)
-		if w.Code != 400 {
-			t.Fatalf("invalid preference %s: %d %s", body, w.Code, w.Body)
-		}
+		require.Equal(t, 400, w.Code, "invalid preference %s: %s", body, w.Body)
 	}
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1\n" {
-		t.Fatalf("invalid PUT changed marker: %q, %v", raw, err)
-	}
+	raw, err = os.ReadFile(marker)
+	require.NoError(t, err, "invalid PUT changed marker")
+	require.Equal(t, "1\n", string(raw), "invalid PUT changed marker")
 
 	// Re-enabling removes the marker and survives another restart.
 	w = do(t, restarted.Handler(), "PUT", "/api/updates/preferences",
 		`{"enabled":true,"time":"05:15","migrate_to_package":true}`, "secret", lan)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"migrate_to_package":true`) {
-		t.Fatalf("PUT re-enable: %d %s", w.Code, w.Body)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("re-enable left marker: %v", err)
-	}
+	require.Equal(t, 200, w.Code, "PUT re-enable: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"migrate_to_package":true`, "PUT re-enable")
+	_, err = os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist, "re-enable left marker")
 	reenabled := newServerWithManager()
 	w = do(t, reenabled.Handler(), "GET", "/api/updates", "", "secret", lan)
 	got = decode(t, w.Body.String())
-	if got.Preferences.MigrateToPackage == nil || !*got.Preferences.MigrateToPackage {
-		t.Fatalf("re-enabled status lost preference: %s", w.Body)
-	}
+	require.NotNil(t, got.Preferences.MigrateToPackage, "re-enabled status lost preference: %s", w.Body)
+	require.True(t, *got.Preferences.MigrateToPackage, "re-enabled status lost preference: %s", w.Body)
 }
 
 func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	root := t.TempDir()
 	share := filepath.Join(root, "share/keenproxy")
 	dir := filepath.Join(root, "var/lib/keenproxy/updates")
-	if err := os.MkdirAll(share, 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(share, 0700))
 	metadata := filepath.Join(share, "release")
-	if err := os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(share, "package-owner"), []byte("keenproxy\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(share, "package-owner"), []byte("keenproxy\n"), 0600))
 	m := update.NewAt(metadata, dir, root, "/bin/sh", "arm64", "entware", slog.New(slog.DiscardHandler))
 	s, _ := newDemoHTTP()
 	s.Updates = m
@@ -182,18 +155,12 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 		Preferences    json.RawMessage `json:"prefs"`
 	}
 	w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("GET real manager updates: %d %s", w.Code, w.Body)
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
-		t.Fatal(err)
-	}
-	if !status.Available || !status.PackageManaged || status.Demo {
-		t.Fatalf("GET real manager status = %+v", status)
-	}
-	if strings.Contains(string(status.Preferences), "migrate_to_package") {
-		t.Fatalf("managed status advertised inapplicable migration preference: %s", status.Preferences)
-	}
+	require.Equal(t, 200, w.Code, "GET real manager updates: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+	require.True(t, status.Available, "GET real manager status = %+v", status)
+	require.True(t, status.PackageManaged, "GET real manager status = %+v", status)
+	require.False(t, status.Demo, "GET real manager status = %+v", status)
+	require.NotContains(t, string(status.Preferences), "migrate_to_package", "managed status advertised inapplicable migration preference: %s", status.Preferences)
 
 	for _, tc := range []struct {
 		name, body, wantMessage string
@@ -222,43 +189,31 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := do(t, h, "POST", "/api/updates/install", tc.body, "secret", lan)
-			if w.Code != tc.wantStatus || !strings.Contains(w.Body.String(), tc.wantMessage) {
-				t.Fatalf("POST install %s: %d %s, want %d containing %q",
-					tc.body, w.Code, w.Body, tc.wantStatus, tc.wantMessage)
-			}
+			require.Equal(t, tc.wantStatus, w.Code, "POST install %s: %s", tc.body, w.Body)
+			require.Contains(t, w.Body.String(), tc.wantMessage, "POST install %s", tc.body)
 		})
 	}
 
 	// Managed installs still save routine schedule settings but reject migration preferences.
-	if w := do(t, h, "PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:30"}`, "secret", lan); w.Code != 200 {
-		t.Fatalf("managed schedule save: %d %s", w.Code, w.Body)
-	}
+	w = do(t, h, "PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:30"}`, "secret", lan)
+	require.Equal(t, 200, w.Code, "managed schedule save: %s", w.Body)
 	marker := filepath.Join(share, "raw-only")
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("managed fixture created raw-only marker: %v", err)
-	}
+	_, err := os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist, "managed fixture created raw-only marker")
 	// GET preferences round-trip through PUT because the inapplicable migration field is omitted.
 	w = do(t, h, "GET", "/api/updates", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("GET managed preferences: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, 200, w.Code, "GET managed preferences: %s", w.Body)
 	var roundTrip struct {
 		Preferences json.RawMessage `json:"prefs"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &roundTrip); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(roundTrip.Preferences), "migrate_to_package") ||
-		!strings.Contains(string(roundTrip.Preferences), `"enabled":true`) ||
-		!strings.Contains(string(roundTrip.Preferences), `"time":"04:30"`) {
-		t.Fatalf("managed GET preferences = %s", roundTrip.Preferences)
-	}
-	if w := do(t, h, "PUT", "/api/updates/preferences", string(roundTrip.Preferences), "secret", lan); w.Code != 200 {
-		t.Fatalf("managed GET preferences round-trip: %d %s", w.Code, w.Body)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("managed round-trip created raw-only marker: %v", err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &roundTrip))
+	require.NotContains(t, string(roundTrip.Preferences), "migrate_to_package", "managed GET preferences = %s", roundTrip.Preferences)
+	require.Contains(t, string(roundTrip.Preferences), `"enabled":true`, "managed GET preferences = %s", roundTrip.Preferences)
+	require.Contains(t, string(roundTrip.Preferences), `"time":"04:30"`, "managed GET preferences = %s", roundTrip.Preferences)
+	w = do(t, h, "PUT", "/api/updates/preferences", string(roundTrip.Preferences), "secret", lan)
+	require.Equal(t, 200, w.Code, "managed GET preferences round-trip: %s", w.Body)
+	_, err = os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist, "managed round-trip created raw-only marker")
 	for _, tc := range []struct {
 		name, body string
 	}{
@@ -267,16 +222,12 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	} {
 		t.Run("managed_rejects_migration_preference_"+tc.name, func(t *testing.T) {
 			w := do(t, h, "PUT", "/api/updates/preferences", tc.body, "secret", lan)
-			if w.Code != 409 || !strings.Contains(w.Body.String(), "package-managed") {
-				t.Fatalf("managed migration preference: %d %s", w.Code, w.Body)
-			}
-			if _, err := os.Stat(marker); !os.IsNotExist(err) {
-				t.Fatalf("rejected migration preference changed marker: %v", err)
-			}
+			require.Equal(t, 409, w.Code, "managed migration preference: %s", w.Body)
+			require.Contains(t, w.Body.String(), "package-managed", "managed migration preference")
+			_, err := os.Stat(marker)
+			require.ErrorIs(t, err, os.ErrNotExist, "rejected migration preference changed marker")
 			w = do(t, h, "GET", "/api/updates", "", "secret", lan)
-			if w.Code != 200 {
-				t.Fatalf("GET updates: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, 200, w.Code, "GET updates: %s", w.Body)
 			var got struct {
 				Preferences struct {
 					Enabled          bool   `json:"enabled"`
@@ -284,13 +235,10 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 					MigrateToPackage *bool  `json:"migrate_to_package"`
 				} `json:"prefs"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-				t.Fatal(err)
-			}
-			if !got.Preferences.Enabled || got.Preferences.Time != "04:30" ||
-				got.Preferences.MigrateToPackage != nil {
-				t.Fatalf("rejected migration preference changed schedule or exposed managed migration status: %+v", got.Preferences)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			require.True(t, got.Preferences.Enabled, "rejected migration preference changed schedule: %+v", got.Preferences)
+			require.Equal(t, "04:30", got.Preferences.Time, "rejected migration preference changed schedule: %+v", got.Preferences)
+			require.Nil(t, got.Preferences.MigrateToPackage, "rejected migration preference exposed managed migration status: %+v", got.Preferences)
 		})
 	}
 }
@@ -327,25 +275,19 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 	decode := func(t *testing.T, body string) demoStatus {
 		t.Helper()
 		var got demoStatus
-		if err := json.Unmarshal([]byte(body), &got); err != nil {
-			t.Fatalf("decode demo status: %v: %s", err, body)
-		}
+		require.NoError(t, json.Unmarshal([]byte(body), &got), "decode demo status: %s", body)
 		return got
 	}
 	get := func(t *testing.T, h http.Handler) demoStatus {
 		t.Helper()
 		w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET demo updates: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET demo updates: %s", w.Body)
 		return decode(t, w.Body.String())
 	}
 	request := func(t *testing.T, h http.Handler, method, path, body string, want int) demoStatus {
 		t.Helper()
 		w := do(t, h, method, path, body, "secret", lan)
-		if w.Code != want {
-			t.Fatalf("%s %s %s: %d %s, want %d", method, path, body, w.Code, w.Body, want)
-		}
+		require.Equal(t, want, w.Code, "%s %s %s: %s", method, path, body, w.Body)
 		if want >= 400 {
 			return demoStatus{}
 		}
@@ -354,18 +296,20 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 	rollbackAndTick := func(t *testing.T, h http.Handler, clock *time.Time) demoStatus {
 		t.Helper()
 		initial := get(t, h)
-		if initial.Current != "v1.2.3" || initial.Previous != "v1.2.2" ||
-			initial.CheckedAt != nil || initial.Latest != "" {
-			t.Fatalf("initial demo status = %+v", initial)
-		}
+		require.Equal(t, "v1.2.3", initial.Current, "initial demo status = %+v", initial)
+		require.Equal(t, "v1.2.2", initial.Previous, "initial demo status = %+v", initial)
+		require.Nil(t, initial.CheckedAt, "initial demo status = %+v", initial)
+		require.Empty(t, initial.Latest, "initial demo status = %+v", initial)
 		request(t, h, "POST", "/api/updates/install",
 			`{"target":"v1.2.2","rollback":true}`, 202)
 		*clock = clock.Add(3 * time.Second)
 		rolled := get(t, h)
-		if rolled.Current != "v1.2.2" || rolled.PackageManaged || rolled.Latest != "" ||
-			rolled.CheckedAt != nil || rolled.Job == nil || rolled.Job.State != "success" {
-			t.Fatalf("rolled-back unchecked demo status = %+v", rolled)
-		}
+		require.Equal(t, "v1.2.2", rolled.Current, "rolled-back unchecked demo status = %+v", rolled)
+		require.False(t, rolled.PackageManaged, "rolled-back unchecked demo status = %+v", rolled)
+		require.Empty(t, rolled.Latest, "rolled-back unchecked demo status = %+v", rolled)
+		require.Nil(t, rolled.CheckedAt, "rolled-back unchecked demo status = %+v", rolled)
+		require.NotNil(t, rolled.Job, "rolled-back unchecked demo status = %+v", rolled)
+		require.Equal(t, "success", rolled.Job.State, "rolled-back unchecked demo status = %+v", rolled)
 		return initial
 	}
 
@@ -373,15 +317,13 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 		s, clock := newClockedDemoHTTP(t, time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC))
 		h := s.Handler()
 		initial := get(t, h)
-		if initial.Job != nil {
-			t.Fatalf("unexpected initial demo job: %+v", initial.Job)
-		}
+		require.Nil(t, initial.Job, "unexpected initial demo job")
 		request(t, h, "POST", "/api/updates/install",
 			`{"target":"v1.2.2","rollback":true}`, 202)
 		running := get(t, h)
-		if running.Job == nil || running.Job.State != "running" || running.Current != initial.Current {
-			t.Fatalf("rollback did not enter running state: %+v", running)
-		}
+		require.NotNil(t, running.Job, "rollback did not enter running state: %+v", running)
+		require.Equal(t, "running", running.Job.State, "rollback did not enter running state: %+v", running)
+		require.Equal(t, initial.Current, running.Current, "rollback did not enter running state: %+v", running)
 		// Running updates reject schedule and install mutations.
 		for _, req := range []struct{ method, path, body string }{
 			{"PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:05"}`},
@@ -392,10 +334,12 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 		}
 		*clock = clock.Add(3 * time.Second)
 		rolled := get(t, h)
-		if rolled.Current != "v1.2.2" || rolled.PackageManaged || rolled.Latest != "" ||
-			rolled.CheckedAt != nil || rolled.Job == nil || rolled.Job.State != "success" {
-			t.Fatalf("rollback completion = %+v", rolled)
-		}
+		require.Equal(t, "v1.2.2", rolled.Current, "rollback completion = %+v", rolled)
+		require.False(t, rolled.PackageManaged, "rollback completion = %+v", rolled)
+		require.Empty(t, rolled.Latest, "rollback completion = %+v", rolled)
+		require.Nil(t, rolled.CheckedAt, "rollback completion = %+v", rolled)
+		require.NotNil(t, rolled.Job, "rollback completion = %+v", rolled)
+		require.Equal(t, "success", rolled.Job.State, "rollback completion = %+v", rolled)
 		// Without a completed release check, forward installs of every choice are rejected.
 		for _, body := range []string{
 			`{"target":"v1.2.3"}`,
@@ -405,13 +349,13 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 			request(t, h, "POST", "/api/updates/install", body, 409)
 		}
 		after := get(t, h)
-		if after.Current != "v1.2.2" || after.Job == nil || after.Job.State != "success" {
-			t.Fatalf("rejected unchecked installs changed demo state: %+v", after)
-		}
+		require.Equal(t, "v1.2.2", after.Current, "rejected unchecked installs changed demo state: %+v", after)
+		require.NotNil(t, after.Job, "rejected unchecked installs changed demo state: %+v", after)
+		require.Equal(t, "success", after.Job.State, "rejected unchecked installs changed demo state: %+v", after)
 		checked := request(t, h, "POST", "/api/updates/check", `{}`, 200)
-		if checked.CheckedAt == nil || checked.Latest != "v1.2.3" || !checked.PackageMigrationAvailable {
-			t.Fatalf("demo check did not offer release: %+v", checked)
-		}
+		require.NotNil(t, checked.CheckedAt, "demo check did not offer release: %+v", checked)
+		require.Equal(t, "v1.2.3", checked.Latest, "demo check did not offer release: %+v", checked)
+		require.True(t, checked.PackageMigrationAvailable, "demo check did not offer release: %+v", checked)
 	})
 
 	t.Run("scheduled_default_migration_without_panel", func(t *testing.T) {
@@ -420,27 +364,35 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 		initial := rollbackAndTick(t, h, clock)
 		saved := request(t, h, "PUT", "/api/updates/preferences",
 			`{"enabled":true,"time":"04:02"}`, 200)
-		if !saved.Preferences.Enabled || saved.Preferences.Time != "04:02" ||
-			saved.Preferences.MigrateToPackage == nil || !*saved.Preferences.MigrateToPackage {
-			t.Fatalf("saved schedule did not preserve default migration: %+v", saved.Preferences)
-		}
+		require.True(t, saved.Preferences.Enabled, "saved schedule did not preserve default migration: %+v", saved.Preferences)
+		require.Equal(t, "04:02", saved.Preferences.Time, "saved schedule did not preserve default migration: %+v", saved.Preferences)
+		require.NotNil(t, saved.Preferences.MigrateToPackage, "saved schedule did not preserve default migration: %+v", saved.Preferences)
+		require.True(t, *saved.Preferences.MigrateToPackage, "saved schedule did not preserve default migration: %+v", saved.Preferences)
 		*clock = time.Date(2026, 12, 18, 4, 2, 0, 0, time.UTC)
 		scheduled := get(t, h)
-		if !scheduled.PackageTransactionPending || scheduled.Available || scheduled.PackageManaged ||
-			scheduled.Previous != "" || scheduled.CheckedAt == nil || scheduled.Latest != initial.Current ||
-			scheduled.Job == nil || scheduled.Job.State != "running" || scheduled.Job.Target != initial.Current {
-			t.Fatalf("scheduled default did not start migration: %+v", scheduled)
-		}
+		require.True(t, scheduled.PackageTransactionPending, "scheduled default did not start migration: %+v", scheduled)
+		require.False(t, scheduled.Available, "scheduled default did not start migration: %+v", scheduled)
+		require.False(t, scheduled.PackageManaged, "scheduled default did not start migration: %+v", scheduled)
+		require.Empty(t, scheduled.Previous, "scheduled default did not start migration: %+v", scheduled)
+		require.NotNil(t, scheduled.CheckedAt, "scheduled default did not start migration: %+v", scheduled)
+		require.Equal(t, initial.Current, scheduled.Latest, "scheduled default did not start migration: %+v", scheduled)
+		require.NotNil(t, scheduled.Job, "scheduled default did not start migration: %+v", scheduled)
+		require.Equal(t, "running", scheduled.Job.State, "scheduled default did not start migration: %+v", scheduled)
+		require.Equal(t, initial.Current, scheduled.Job.Target, "scheduled default did not start migration: %+v", scheduled)
 		request(t, h, "PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:03"}`, 409)
 		request(t, h, "POST", "/api/updates/install", `{"target":"v1.2.3"}`, 409)
 		*clock = clock.Add(3 * time.Second)
 		managed := get(t, h)
-		if !managed.PackageManaged || !managed.Available || managed.PackageTransactionPending ||
-			managed.Current != initial.Current || managed.Previous != "" || managed.Latest != "" ||
-			managed.PackageMigrationAvailable || !managed.Preferences.Enabled ||
-			managed.Preferences.Time != "04:02" || managed.Preferences.MigrateToPackage != nil {
-			t.Fatalf("scheduled migration completion = %+v", managed)
-		}
+		require.True(t, managed.PackageManaged, "scheduled migration completion = %+v", managed)
+		require.True(t, managed.Available, "scheduled migration completion = %+v", managed)
+		require.False(t, managed.PackageTransactionPending, "scheduled migration completion = %+v", managed)
+		require.Equal(t, initial.Current, managed.Current, "scheduled migration completion = %+v", managed)
+		require.Empty(t, managed.Previous, "scheduled migration completion = %+v", managed)
+		require.Empty(t, managed.Latest, "scheduled migration completion = %+v", managed)
+		require.False(t, managed.PackageMigrationAvailable, "scheduled migration completion = %+v", managed)
+		require.True(t, managed.Preferences.Enabled, "scheduled migration completion = %+v", managed)
+		require.Equal(t, "04:02", managed.Preferences.Time, "scheduled migration completion = %+v", managed)
+		require.Nil(t, managed.Preferences.MigrateToPackage, "scheduled migration completion = %+v", managed)
 	})
 
 	t.Run("scheduled_saved_opt_out_runs_raw", func(t *testing.T) {
@@ -449,24 +401,29 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 		initial := rollbackAndTick(t, h, clock)
 		saved := request(t, h, "PUT", "/api/updates/preferences",
 			`{"enabled":true,"time":"04:02","migrate_to_package":false}`, 200)
-		if !saved.Preferences.Enabled || saved.Preferences.Time != "04:02" ||
-			saved.Preferences.MigrateToPackage == nil || *saved.Preferences.MigrateToPackage {
-			t.Fatalf("saved opt-out schedule = %+v", saved.Preferences)
-		}
+		require.True(t, saved.Preferences.Enabled, "saved opt-out schedule = %+v", saved.Preferences)
+		require.Equal(t, "04:02", saved.Preferences.Time, "saved opt-out schedule = %+v", saved.Preferences)
+		require.NotNil(t, saved.Preferences.MigrateToPackage, "saved opt-out schedule = %+v", saved.Preferences)
+		require.False(t, *saved.Preferences.MigrateToPackage, "saved opt-out schedule = %+v", saved.Preferences)
 		*clock = time.Date(2026, 12, 18, 4, 2, 0, 0, time.UTC)
 		scheduled := get(t, h)
-		if scheduled.PackageManaged || scheduled.PackageTransactionPending || !scheduled.Available ||
-			scheduled.Job == nil || scheduled.Job.State != "running" || scheduled.Job.Target != initial.Current ||
-			scheduled.Preferences.MigrateToPackage == nil || *scheduled.Preferences.MigrateToPackage {
-			t.Fatalf("scheduled opt-out did not start raw update: %+v", scheduled)
-		}
+		require.False(t, scheduled.PackageManaged, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.False(t, scheduled.PackageTransactionPending, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.True(t, scheduled.Available, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.NotNil(t, scheduled.Job, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.Equal(t, "running", scheduled.Job.State, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.Equal(t, initial.Current, scheduled.Job.Target, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.NotNil(t, scheduled.Preferences.MigrateToPackage, "scheduled opt-out did not start raw update: %+v", scheduled)
+		require.False(t, *scheduled.Preferences.MigrateToPackage, "scheduled opt-out did not start raw update: %+v", scheduled)
 		*clock = clock.Add(3 * time.Second)
 		rawDone := get(t, h)
-		if rawDone.Current != initial.Current || rawDone.PackageManaged || !rawDone.Available ||
-			rawDone.Job == nil || rawDone.Job.State != "success" ||
-			rawDone.Preferences.MigrateToPackage == nil || *rawDone.Preferences.MigrateToPackage {
-			t.Fatalf("scheduled opt-out raw completion = %+v", rawDone)
-		}
+		require.Equal(t, initial.Current, rawDone.Current, "scheduled opt-out raw completion = %+v", rawDone)
+		require.False(t, rawDone.PackageManaged, "scheduled opt-out raw completion = %+v", rawDone)
+		require.True(t, rawDone.Available, "scheduled opt-out raw completion = %+v", rawDone)
+		require.NotNil(t, rawDone.Job, "scheduled opt-out raw completion = %+v", rawDone)
+		require.Equal(t, "success", rawDone.Job.State, "scheduled opt-out raw completion = %+v", rawDone)
+		require.NotNil(t, rawDone.Preferences.MigrateToPackage, "scheduled opt-out raw completion = %+v", rawDone)
+		require.False(t, *rawDone.Preferences.MigrateToPackage, "scheduled opt-out raw completion = %+v", rawDone)
 	})
 }
 
@@ -476,23 +433,15 @@ func TestPackageDefaultMigrationPreferenceErrorHTTP(t *testing.T) {
 		root := t.TempDir()
 		share := filepath.Join(root, "share/keenproxy")
 		dir := filepath.Join(root, "var/lib/keenproxy/updates")
-		if err := os.MkdirAll(share, 0700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(share, 0700))
 		metadata := filepath.Join(share, "release")
-		if err := os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600))
 		path := filepath.Join(share, "raw-only")
 		if marker != "" {
-			if err := os.WriteFile(path, []byte(marker), 0600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(path, []byte(marker), 0600))
 		}
 		if pending {
-			if err := os.WriteFile(filepath.Join(share, "package-install-in-progress"), nil, 0600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(filepath.Join(share, "package-install-in-progress"), nil, 0600))
 		}
 		m := update.NewAt(metadata, dir, root, "/bin/sh", "arm64", "entware", slog.New(slog.DiscardHandler))
 		s, _ := newDemoHTTP()
@@ -530,36 +479,26 @@ func TestPackageDefaultMigrationPreferenceErrorHTTP(t *testing.T) {
 			{"POST", "/api/updates/check", "{}"},
 		} {
 			w := do(t, h, req.method, req.path, req.body, "secret", lan)
-			if w.Code != 200 {
-				t.Fatalf("%s %s: %d %s", req.method, req.path, w.Code, w.Body)
-			}
+			require.Equal(t, 200, w.Code, "%s %s: %s", req.method, req.path, w.Body)
 			body := w.Body.String()
-			if !strings.Contains(body, `"migration_preference_error":true`) ||
-				!strings.Contains(body, `"available":false`) ||
-				strings.Contains(body, marker) || strings.Contains(body, "marker content") ||
-				strings.Contains(body, "raw-only migration marker") {
-				t.Fatalf("%s %s status is not a safe flag: %s", req.method, req.path, body)
-			}
+			require.Contains(t, body, `"migration_preference_error":true`, "%s %s status is not a safe flag", req.method, req.path)
+			require.Contains(t, body, `"available":false`, "%s %s status is not a safe flag", req.method, req.path)
+			require.NotContains(t, body, marker, "%s %s status is not a safe flag", req.method, req.path)
+			require.NotContains(t, body, "marker content", "%s %s status is not a safe flag", req.method, req.path)
+			require.NotContains(t, body, "raw-only migration marker", "%s %s status is not a safe flag", req.method, req.path)
 		}
-		if calls != 0 {
-			t.Fatalf("blocked status/check made %d release network requests", calls)
-		}
+		require.Zero(t, calls, "blocked status/check made release network requests")
 		for _, req := range []struct{ method, path, body string }{
 			{"PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:30"}`},
 			{"POST", "/api/updates/install", `{"target":"v0.5.0"}`},
 		} {
 			w := do(t, h, req.method, req.path, req.body, "secret", lan)
-			if w.Code != 409 {
-				t.Fatalf("%s %s: %d %s, want 409", req.method, req.path, w.Code, w.Body)
-			}
+			require.Equal(t, 409, w.Code, "%s %s: %s", req.method, req.path, w.Body)
 			body := w.Body.String()
-			if strings.Contains(body, marker) || strings.Contains(body, "marker content") {
-				t.Fatalf("%s %s leaked marker details: %s", req.method, req.path, body)
-			}
+			require.NotContains(t, body, marker, "%s %s leaked marker details", req.method, req.path)
+			require.NotContains(t, body, "marker content", "%s %s leaked marker details", req.method, req.path)
 		}
-		if calls != 0 {
-			t.Fatalf("blocked mutations made %d release network requests", calls)
-		}
+		require.Zero(t, calls, "blocked mutations made release network requests")
 	})
 
 	t.Run("absent_marker_omits_flag", func(t *testing.T) {
@@ -574,28 +513,19 @@ func TestPackageDefaultMigrationPreferenceErrorHTTP(t *testing.T) {
 		h := s.Handler()
 
 		w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET updates: %d %s", w.Code, w.Body)
-		}
-		if body := w.Body.String(); !strings.Contains(body, `"available":true`) ||
-			strings.Contains(body, "migration_preference_error") || strings.Contains(body, marker) {
-			t.Fatalf("absent marker status = %s", body)
-		}
-		if calls != 0 {
-			t.Fatalf("GET status made %d release network requests", calls)
-		}
-		w = do(t, h, "POST", "/api/updates/check", `{}`, "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("POST check: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET updates: %s", w.Body)
 		body := w.Body.String()
-		if !strings.Contains(body, `"latest":"v0.5.0"`) ||
-			strings.Contains(body, "migration_preference_error") || strings.Contains(body, marker) {
-			t.Fatalf("absent marker check status = %s", body)
-		}
-		if calls != 1 {
-			t.Fatalf("normal check made %d release network requests, want 1", calls)
-		}
+		require.Contains(t, body, `"available":true`, "absent marker status")
+		require.NotContains(t, body, "migration_preference_error", "absent marker status")
+		require.NotContains(t, body, marker, "absent marker status")
+		require.Zero(t, calls, "GET status made release network requests")
+		w = do(t, h, "POST", "/api/updates/check", `{}`, "secret", lan)
+		require.Equal(t, 200, w.Code, "POST check: %s", w.Body)
+		body = w.Body.String()
+		require.Contains(t, body, `"latest":"v0.5.0"`, "absent marker check status")
+		require.NotContains(t, body, "migration_preference_error", "absent marker check status")
+		require.NotContains(t, body, marker, "absent marker check status")
+		require.Equal(t, 1, calls, "normal check release network requests")
 	})
 
 	t.Run("transaction_precedence_keeps_safe_flag", func(t *testing.T) {
@@ -604,19 +534,14 @@ func TestPackageDefaultMigrationPreferenceErrorHTTP(t *testing.T) {
 		s, marker := newManagerServer(t, "0\n", true)
 		h := s.Handler()
 		w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET updates: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET updates: %s", w.Body)
 		body := w.Body.String()
-		if !strings.Contains(body, `"package_transaction_pending":true`) ||
-			!strings.Contains(body, `"migration_preference_error":true`) ||
-			!strings.Contains(body, `"available":false`) ||
-			strings.Contains(body, marker) || strings.Contains(body, "marker content") {
-			t.Fatalf("transaction precedence status = %s", body)
-		}
-		if calls != 0 {
-			t.Fatalf("transaction-blocked status made %d release network requests", calls)
-		}
+		require.Contains(t, body, `"package_transaction_pending":true`, "transaction precedence status")
+		require.Contains(t, body, `"migration_preference_error":true`, "transaction precedence status")
+		require.Contains(t, body, `"available":false`, "transaction precedence status")
+		require.NotContains(t, body, marker, "transaction precedence status")
+		require.NotContains(t, body, "marker content", "transaction precedence status")
+		require.Zero(t, calls, "transaction-blocked status made release network requests")
 	})
 }
 
@@ -624,17 +549,11 @@ func TestPackageDefaultInvalidMarkerHTTP(t *testing.T) {
 	root := t.TempDir()
 	share := filepath.Join(root, "share/keenproxy")
 	dir := filepath.Join(root, "var/lib/keenproxy/updates")
-	if err := os.MkdirAll(share, 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(share, 0700))
 	metadata := filepath.Join(share, "release")
-	if err := os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(metadata, []byte("current v0.4.0\nprevious v0.3.0\nvariant full\n"), 0600))
 	marker := filepath.Join(share, "raw-only")
-	if err := os.WriteFile(marker, []byte("0\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(marker, []byte("0\n"), 0600))
 	var logs bytes.Buffer
 	m := update.NewAt(metadata, dir, root, "/bin/sh", "arm64", "entware",
 		slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
@@ -652,33 +571,24 @@ func TestPackageDefaultInvalidMarkerHTTP(t *testing.T) {
 		{"PUT", "/api/updates/preferences", `{"enabled":true,"time":"04:30"}`, 409},
 	} {
 		w := do(t, h, req.method, req.path, req.body, "secret", lan)
-		if w.Code != req.want {
-			t.Fatalf("%s %s: %d %s", req.method, req.path, w.Code, w.Body)
-		}
+		require.Equal(t, req.want, w.Code, "%s %s: %s", req.method, req.path, w.Body)
 		if req.want != 409 {
 			continue
 		}
 		body := w.Body.String()
-		if !strings.Contains(body, "raw-only migration marker") || !strings.Contains(body, "repair or remove") ||
-			strings.Contains(body, "managed installation") || strings.Contains(body, marker) ||
-			strings.Contains(body, "marker content") {
-			t.Fatalf("%s %s error is not distinct and safe: %s", req.method, req.path, body)
-		}
+		require.Contains(t, body, "raw-only migration marker", "%s %s error is not distinct and safe", req.method, req.path)
+		require.Contains(t, body, "repair or remove", "%s %s error is not distinct and safe", req.method, req.path)
+		require.NotContains(t, body, "managed installation", "%s %s error is not distinct and safe", req.method, req.path)
+		require.NotContains(t, body, marker, "%s %s error is not distinct and safe", req.method, req.path)
+		require.NotContains(t, body, "marker content", "%s %s error is not distinct and safe", req.method, req.path)
 	}
-	if got := strings.Count(logs.String(), `"level":"WARN"`); got != 1 {
-		t.Fatalf("marker warnings = %d, want 1: %s", got, logs.String())
-	}
-	if !strings.Contains(logs.String(), marker) || !strings.Contains(logs.String(), "marker content") {
-		t.Fatalf("local warning lacks path or cause: %s", logs.String())
-	}
+	require.Equal(t, 1, strings.Count(logs.String(), `"level":"WARN"`), "marker warnings: %s", logs.String())
+	require.Contains(t, logs.String(), marker, "local warning lacks path")
+	require.Contains(t, logs.String(), "marker content", "local warning lacks cause")
 
-	if err := os.Remove(marker); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(marker))
 	w := do(t, h, "PUT", "/api/updates/preferences", `{"enabled":false,"time":"04:00"}`, "secret", lan)
-	if w.Code != 200 {
-		t.Fatalf("PUT after marker recovery: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, 200, w.Code, "PUT after marker recovery: %s", w.Body)
 }
 
 func TestPackageDefaultDemoUpdatesHTTP(t *testing.T) {
@@ -710,126 +620,119 @@ func TestPackageDefaultDemoUpdatesHTTP(t *testing.T) {
 	decode := func(t *testing.T, body string) statusJSON {
 		t.Helper()
 		var got statusJSON
-		if err := json.Unmarshal([]byte(body), &got); err != nil {
-			t.Fatalf("decode demo status: %v: %s", err, body)
-		}
+		require.NoError(t, json.Unmarshal([]byte(body), &got), "decode demo status: %s", body)
 		return got
 	}
 	get := func(t *testing.T) statusJSON {
 		t.Helper()
 		w := do(t, h, "GET", "/api/updates", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET demo updates: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET demo updates: %s", w.Body)
 		return decode(t, w.Body.String())
 	}
 
 	initial := get(t)
-	if !initial.Available || !initial.Demo || initial.PackageManaged ||
-		initial.PackageMigrationAvailable || initial.PackageTransactionPending ||
-		initial.Current != "v1.2.3" || initial.Previous != "v1.2.2" || initial.Latest != "" ||
-		initial.Preferences.Enabled || initial.Preferences.Time != "04:00" ||
-		initial.Preferences.MigrateToPackage == nil || !*initial.Preferences.MigrateToPackage || initial.Job != nil {
-		t.Fatalf("initial Go demo did not mirror static demo raw+rollback: %+v", initial)
-	}
+	require.True(t, initial.Available, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.True(t, initial.Demo, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.False(t, initial.PackageManaged, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.False(t, initial.PackageMigrationAvailable, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.False(t, initial.PackageTransactionPending, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.Equal(t, "v1.2.3", initial.Current, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.Equal(t, "v1.2.2", initial.Previous, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.Empty(t, initial.Latest, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.False(t, initial.Preferences.Enabled, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.Equal(t, "04:00", initial.Preferences.Time, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.NotNil(t, initial.Preferences.MigrateToPackage, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.True(t, *initial.Preferences.MigrateToPackage, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
+	require.Nil(t, initial.Job, "initial Go demo did not mirror static demo raw+rollback: %+v", initial)
 	build := func(t *testing.T) (string, string) {
 		t.Helper()
 		w := do(t, h, "GET", "/api/status", "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("GET demo status: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "GET demo status: %s", w.Body)
 		var got struct {
 			Build struct {
 				Version, Revision, Variant, Arch string
 			} `json:"build"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.Build.Variant != "lite" || got.Build.Arch != "arm64" {
-			t.Fatalf("demo build identity = %+v", got.Build)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		require.Equal(t, "lite", got.Build.Variant, "demo build identity = %+v", got.Build)
+		require.Equal(t, "arm64", got.Build.Arch, "demo build identity = %+v", got.Build)
 		return got.Build.Version, got.Build.Revision
 	}
-	if version, revision := build(t); version != "v1.2.3" || revision != "sim123" {
-		t.Fatalf("initial demo build = %q %q", version, revision)
-	}
-	if w := do(t, h, "POST", "/api/updates/check", `{}`, "secret", lan); w.Code != 200 {
-		t.Fatalf("demo check: %d %s", w.Code, w.Body)
-	}
+	version, revision := build(t)
+	require.Equal(t, "v1.2.3", version, "initial demo build")
+	require.Equal(t, "sim123", revision, "initial demo build")
+	w := do(t, h, "POST", "/api/updates/check", `{}`, "secret", lan)
+	require.Equal(t, 200, w.Code, "demo check: %s", w.Body)
 
 	save := func(t *testing.T, body string) statusJSON {
 		t.Helper()
 		w := do(t, h, "PUT", "/api/updates/preferences", body, "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("demo save: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 200, w.Code, "demo save: %s", w.Body)
 		return decode(t, w.Body.String())
 	}
-	if got := save(t, `{"enabled":false,"time":"04:00","migrate_to_package":false}`); got.Preferences.MigrateToPackage == nil || *got.Preferences.MigrateToPackage {
-		t.Fatalf("demo opt-out not saved: %+v", got)
-	}
-	if got := save(t, `{"enabled":false,"time":"04:00"}`); got.Preferences.MigrateToPackage == nil || *got.Preferences.MigrateToPackage {
-		t.Fatalf("demo schedule save lost opt-out: %+v", got)
-	}
+	savedOptOut := save(t, `{"enabled":false,"time":"04:00","migrate_to_package":false}`)
+	require.NotNil(t, savedOptOut.Preferences.MigrateToPackage, "demo opt-out not saved: %+v", savedOptOut)
+	require.False(t, *savedOptOut.Preferences.MigrateToPackage, "demo opt-out not saved: %+v", savedOptOut)
+	savedSchedule := save(t, `{"enabled":false,"time":"04:00"}`)
+	require.NotNil(t, savedSchedule.Preferences.MigrateToPackage, "demo schedule save lost opt-out: %+v", savedSchedule)
+	require.False(t, *savedSchedule.Preferences.MigrateToPackage, "demo schedule save lost opt-out: %+v", savedSchedule)
 
 	install := func(t *testing.T, body string) statusJSON {
 		t.Helper()
 		w := do(t, h, "POST", "/api/updates/install", body, "secret", lan)
-		if w.Code != 202 {
-			t.Fatalf("demo install: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, 202, w.Code, "demo install: %s", w.Body)
 		return decode(t, w.Body.String())
 	}
 	// Rollback runs raw and remains managed=false after completion.
 	pending := install(t, `{"target":"v1.2.2","rollback":true}`)
-	if pending.Job == nil || pending.Job.State != "running" || pending.PackageManaged {
-		t.Fatalf("demo rollback did not start raw: %+v", pending)
-	}
+	require.NotNil(t, pending.Job, "demo rollback did not start raw: %+v", pending)
+	require.Equal(t, "running", pending.Job.State, "demo rollback did not start raw: %+v", pending)
+	require.False(t, pending.PackageManaged, "demo rollback did not start raw: %+v", pending)
 	clock = clock.Add(3 * time.Second)
 	rolledBack := get(t)
-	if rolledBack.Current != "v1.2.2" || rolledBack.Previous != "v1.2.3" ||
-		rolledBack.PackageManaged || !rolledBack.PackageMigrationAvailable || rolledBack.Latest != "v1.2.3" {
-		t.Fatalf("demo rollback completion: %+v", rolledBack)
-	}
-	if version, revision := build(t); version != "v1.2.2" || revision != "sim122" {
-		t.Fatalf("rolled-back demo build = %q %q", version, revision)
-	}
+	require.Equal(t, "v1.2.2", rolledBack.Current, "demo rollback completion: %+v", rolledBack)
+	require.Equal(t, "v1.2.3", rolledBack.Previous, "demo rollback completion: %+v", rolledBack)
+	require.False(t, rolledBack.PackageManaged, "demo rollback completion: %+v", rolledBack)
+	require.True(t, rolledBack.PackageMigrationAvailable, "demo rollback completion: %+v", rolledBack)
+	require.Equal(t, "v1.2.3", rolledBack.Latest, "demo rollback completion: %+v", rolledBack)
+	version, revision = build(t)
+	require.Equal(t, "v1.2.2", version, "rolled-back demo build")
+	require.Equal(t, "sim122", revision, "rolled-back demo build")
 	// Omitted migration follows saved false and keeps the installation raw.
 	rawUpdate := install(t, `{"target":"v1.2.3"}`)
-	if rawUpdate.PackageTransactionPending || !rawUpdate.Available {
-		t.Fatalf("demo raw update used migration: %+v", rawUpdate)
-	}
+	require.False(t, rawUpdate.PackageTransactionPending, "demo raw update used migration: %+v", rawUpdate)
+	require.True(t, rawUpdate.Available, "demo raw update used migration: %+v", rawUpdate)
 	clock = clock.Add(3 * time.Second)
 	rawDone := get(t)
-	if rawDone.Current != "v1.2.3" || rawDone.PackageManaged || rawDone.Preferences.MigrateToPackage == nil ||
-		*rawDone.Preferences.MigrateToPackage {
-		t.Fatalf("demo raw update completion: %+v", rawDone)
-	}
+	require.Equal(t, "v1.2.3", rawDone.Current, "demo raw update completion: %+v", rawDone)
+	require.False(t, rawDone.PackageManaged, "demo raw update completion: %+v", rawDone)
+	require.NotNil(t, rawDone.Preferences.MigrateToPackage, "demo raw update completion: %+v", rawDone)
+	require.False(t, *rawDone.Preferences.MigrateToPackage, "demo raw update completion: %+v", rawDone)
 	// Roll back again, re-enable migration, and migrate explicitly.
 	install(t, `{"target":"v1.2.2","rollback":true}`)
 	clock = clock.Add(3 * time.Second)
 	save(t, `{"enabled":false,"time":"04:00","migrate_to_package":true}`)
 	migrating := install(t, `{"target":"v1.2.3","migrate_to_package":true}`)
-	if !migrating.PackageTransactionPending || migrating.Available || migrating.PackageManaged ||
-		migrating.Previous != "" || migrating.Job == nil || migrating.Job.State != "running" {
-		t.Fatalf("demo migration did not enter pending state: %+v", migrating)
-	}
+	require.True(t, migrating.PackageTransactionPending, "demo migration did not enter pending state: %+v", migrating)
+	require.False(t, migrating.Available, "demo migration did not enter pending state: %+v", migrating)
+	require.False(t, migrating.PackageManaged, "demo migration did not enter pending state: %+v", migrating)
+	require.Empty(t, migrating.Previous, "demo migration did not enter pending state: %+v", migrating)
+	require.NotNil(t, migrating.Job, "demo migration did not enter pending state: %+v", migrating)
+	require.Equal(t, "running", migrating.Job.State, "demo migration did not enter pending state: %+v", migrating)
 	clock = clock.Add(3 * time.Second)
 	managed := get(t)
-	if !managed.PackageManaged || !managed.Available || managed.Previous != "" || managed.Latest != "" ||
-		managed.PackageMigrationAvailable || managed.PackageTransactionPending {
-		t.Fatalf("demo migration completion: %+v", managed)
-	}
-	if w := do(t, h, "PUT", "/api/updates/preferences",
-		`{"enabled":false,"time":"04:00","migrate_to_package":false}`, "secret", lan); w.Code != 409 {
-		t.Fatalf("demo package-managed migration preference: %d %s", w.Code, w.Body)
-	}
-	if w := do(t, h, "POST", "/api/updates/install",
-		`{"target":"v1.2.2","rollback":true}`, "secret", lan); w.Code != 409 {
-		t.Fatalf("demo package-managed rollback: %d %s", w.Code, w.Body)
-	}
-	if got := save(t, `{"enabled":false,"time":"04:00"}`); got.Preferences.MigrateToPackage != nil {
-		t.Fatalf("demo package-managed schedule save exposed migration preference: %+v", got)
-	}
+	require.True(t, managed.PackageManaged, "demo migration completion: %+v", managed)
+	require.True(t, managed.Available, "demo migration completion: %+v", managed)
+	require.Empty(t, managed.Previous, "demo migration completion: %+v", managed)
+	require.Empty(t, managed.Latest, "demo migration completion: %+v", managed)
+	require.False(t, managed.PackageMigrationAvailable, "demo migration completion: %+v", managed)
+	require.False(t, managed.PackageTransactionPending, "demo migration completion: %+v", managed)
+	w = do(t, h, "PUT", "/api/updates/preferences",
+		`{"enabled":false,"time":"04:00","migrate_to_package":false}`, "secret", lan)
+	require.Equal(t, 409, w.Code, "demo package-managed migration preference: %s", w.Body)
+	w = do(t, h, "POST", "/api/updates/install",
+		`{"target":"v1.2.2","rollback":true}`, "secret", lan)
+	require.Equal(t, 409, w.Code, "demo package-managed rollback: %s", w.Body)
+	got := save(t, `{"enabled":false,"time":"04:00"}`)
+	require.Nil(t, got.Preferences.MigrateToPackage, "demo package-managed schedule save exposed migration preference: %+v", got)
 }

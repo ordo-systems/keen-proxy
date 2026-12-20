@@ -2,13 +2,12 @@ package api
 
 import (
 	"net"
-	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestDescribeInterfacesRegression(t *testing.T) {
@@ -90,18 +89,11 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 			{Name: "ghost-lan", Missing: true, Ingress: "unknown", IngressReason: unknown},
 			{Name: "ghost-wan", Role: "wan", Missing: true, Ingress: "unselected", IngressReason: missing, DiscoveryWarning: manual},
 		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("described rows:\n got: %+v\nwant: %+v", got, want)
-		}
-		if !slices.Equal(verified, []string{"wg-policy", "wg-rejected"}) {
-			t.Errorf("DNS VPN callback order/eligibility: %v", verified)
-		}
-		if !slices.Equal(lan.AdditionalWANs, []string{"wan0", "alias-only", "kernel-only", "ghost-wan"}) {
-			t.Errorf("alias filtering modified configured WANs: %v", lan.AdditionalWANs)
-		}
-		if roles.Protected["wg-manual"] != "lower-priority evidence" || roles.Protected["wan0"] != "detected WAN" {
-			t.Errorf("manual evidence modified firmware metadata: %v", roles.Protected)
-		}
+		assert.Equal(t, want, got, "described rows")
+		assert.Equal(t, []string{"wg-policy", "wg-rejected"}, verified, "DNS VPN callback order/eligibility")
+		assert.Equal(t, []string{"wan0", "alias-only", "kernel-only", "ghost-wan"}, []string(lan.AdditionalWANs), "alias filtering modified configured WANs")
+		assert.Equal(t, "lower-priority evidence", roles.Protected["wg-manual"], "manual evidence modified firmware metadata: %v", roles.Protected)
+		assert.Equal(t, "detected WAN", roles.Protected["wan0"], "manual evidence modified firmware metadata: %v", roles.Protected)
 	})
 
 	t.Run("append order and row backing storage", func(t *testing.T) {
@@ -125,7 +117,7 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 				rows := make([]routerInterface, 1, tc.capacity)
 				rows[0] = original
 				got := describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, topology.IngressSelection{}, false, func(name string) bool {
-					t.Errorf("unexpected DNS VPN verification of %q", name)
+					assert.Failf(t, "unexpected DNS VPN verification", "name=%q", name)
 					return false
 				})
 				want := []routerInterface{
@@ -135,12 +127,8 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 					{Name: "z-wan", Role: "wan", Missing: true, Ingress: "unselected", IngressReason: missing, DiscoveryWarning: manual},
 					{Name: "a-wan", Role: "wan", Missing: true, Ingress: "unselected", IngressReason: missing, DiscoveryWarning: manual},
 				}
-				if !reflect.DeepEqual(got, want) {
-					t.Errorf("rows and placeholders:\n got: %+v\nwant: %+v", got, want)
-				}
-				if !reflect.DeepEqual(rows[0], tc.wantSource) {
-					t.Errorf("input row = %+v, want %+v", rows[0], tc.wantSource)
-				}
+				assert.Equal(t, want, got, "rows and placeholders")
+				assert.Equal(t, tc.wantSource, rows[0], "input row")
 			})
 		}
 	})

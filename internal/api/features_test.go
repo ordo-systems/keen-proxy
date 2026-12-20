@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -13,32 +12,26 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/filterlist"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCatalogAndPresetPreview(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()
 	for _, path := range []string{"/api/catalog", "/api/features"} {
-		if w := do(t, h, "GET", path, "", "", lan); w.Code != 401 {
-			t.Fatal(path, w.Code)
-		}
+		w := do(t, h, "GET", path, "", "", lan)
+		require.Equal(t, http.StatusUnauthorized, w.Code, path)
 	}
 	w := do(t, h, "GET", "/api/catalog", "", "secret", lan)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Steam") {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "Steam")
 	req := map[string]any{"config": d.cfg, "id": "steam", "target": "direct"}
 	raw, _ := json.Marshal(req)
 	w = do(t, h, "POST", "/api/presets/preview", string(raw), "secret", lan)
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	if d.applied != nil || len(d.cfg.Groups) != 0 {
-		t.Fatal("preview changed live config")
-	}
-	if !strings.Contains(w.Body.String(), "steampowered.com") {
-		t.Fatal(w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Nil(t, d.applied, "preview changed live config")
+	require.Empty(t, d.cfg.Groups, "preview changed live config")
+	require.Contains(t, w.Body.String(), "steampowered.com")
 }
 
 func TestPresetPreviewPreservesMissingMember(t *testing.T) {
@@ -47,18 +40,16 @@ func TestPresetPreviewPreservesMissingMember(t *testing.T) {
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/list", Mode: model.SubscriptionAuto}}
 	cfg.Groups = []model.Group{{Name: "Steam", Target: "feed", SubscriptionMember: "gone", Preset: &model.Preset{ID: "steam", Version: "old"}}}
 	raw, err := json.Marshal(map[string]any{"config": cfg, "id": "steam", "target": "direct", "index": 0})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	w := do(t, s.Handler(), "POST", "/api/presets/preview", string(raw), "secret", lan)
 	var got struct{ Config model.Config }
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Config.Groups) != 1 {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), w.Body.String())
+	require.Len(t, got.Config.Groups, 1, w.Body.String())
 	g := got.Config.Groups[0]
-	if g.Target != "feed" || g.SubscriptionMember != "gone" || d.applied != nil {
-		t.Fatal("preview lost the pin or applied the draft")
-	}
+	require.Equal(t, "feed", g.Target, "preview lost the pin")
+	require.Equal(t, "gone", g.SubscriptionMember, "preview lost the pin")
+	require.Nil(t, d.applied, "preview applied the draft")
 }
 
 func TestPresetPreviewIncludesCatalogPrefixes(t *testing.T) {
@@ -83,35 +74,28 @@ func TestPresetPreviewIncludesCatalogPrefixes(t *testing.T) {
 				req["include_prefixes"] = tc.includePrefixes
 			}
 			raw, err := json.Marshal(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			w := do(t, h, "POST", "/api/presets/preview", string(raw), "secret", lan)
-			if w.Code != 200 {
-				t.Fatal(w.Code, w.Body.String())
-			}
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			var got struct {
 				Config model.Config `json:"config"`
 				Diff   catalog.Diff `json:"diff"`
 			}
-			if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
-				t.Fatal(err)
-			}
-			if len(got.Config.Groups) != 1 {
-				t.Fatalf("preview groups: %+v", got.Config.Groups)
-			}
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+			require.Len(t, got.Config.Groups, 1, "preview groups: %+v", got.Config.Groups)
 			g := got.Config.Groups[0]
 			want := []string{"192.0.2.20/32", "discord.example"}
-			if g.Preset == nil || g.Preset.AutoUpdate || g.Preset.Version != canonical.Preset.Version ||
-				!slices.Equal(g.Entries, want) || !slices.Equal(g.Preset.Base, want) ||
-				!slices.Equal(got.Diff.Added, want) || len(got.Diff.Removed) != 0 {
-				t.Fatalf("preview group: %+v (preset %+v, diff %+v)", g, g.Preset, got.Diff)
-			}
+			require.NotNil(t, g.Preset, "preview group: %+v", g)
+			require.False(t, g.Preset.AutoUpdate, "preview preset: %+v", g.Preset)
+			require.Equal(t, canonical.Preset.Version, g.Preset.Version, "preview preset: %+v", g.Preset)
+			require.Equal(t, want, g.Entries, "preview group: %+v", g)
+			require.Equal(t, want, g.Preset.Base, "preview preset: %+v", g.Preset)
+			require.Equal(t, want, got.Diff.Added, "preview diff: %+v", got.Diff)
+			require.Empty(t, got.Diff.Removed, "preview diff: %+v", got.Diff)
 		})
 	}
-	if d.applied != nil || len(d.cfg.Groups) != 0 {
-		t.Fatal("preview changed live config")
-	}
+	require.Nil(t, d.applied, "preview changed live config")
+	require.Empty(t, d.cfg.Groups, "preview changed live config")
 }
 
 func TestDNSCheckRequiresSameOriginJSON(t *testing.T) {
@@ -133,9 +117,7 @@ func TestDNSCheckRequiresSameOriginJSON(t *testing.T) {
 			r.Header.Set("Content-Type", tt.contentType)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != tt.status {
-				t.Fatalf("status = %d, want %d: %s", w.Code, tt.status, w.Body)
-			}
+			require.Equal(t, tt.status, w.Code, "body: %s", w.Body)
 		})
 	}
 }
@@ -169,37 +151,36 @@ func TestFeaturesOpenWrtScopeAvailability(t *testing.T) {
 	features := func(path string) map[string]any {
 		t.Helper()
 		w := do(t, h, "GET", path, "", "secret", lan)
-		if w.Code != 200 {
-			t.Fatalf("features: %d %s", w.Code, w.Body.String())
-		}
+		require.Equal(t, http.StatusOK, w.Code, "features: %s", w.Body.String())
 		var got map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 		return got
 	}
 
 	const scopeFeatures = "/api/features?openwrt_scope=1"
-	if got := features("/api/features"); got["openwrt_scope_available"] != nil || d.probes != 0 {
-		t.Fatalf("ordinary features probed OpenWrt capability: %v, probes = %d", got["openwrt_scope_available"], d.probes)
-	}
-	if got := features(scopeFeatures); got["openwrt_scope_available"] != true || d.probes != 1 {
-		t.Fatalf("available field = %v, probes = %d", got["openwrt_scope_available"], d.probes)
-	}
-	if w := do(t, h, "GET", "/api/status", "", "secret", lan); w.Code != 200 || d.probes != 1 {
-		t.Fatalf("status probed OpenWrt capability: code %d, probes %d", w.Code, d.probes)
-	}
+	got := features("/api/features")
+	require.Nil(t, got["openwrt_scope_available"], "ordinary features probed OpenWrt capability")
+	require.Zero(t, d.probes, "ordinary features probed OpenWrt capability")
+
+	got = features(scopeFeatures)
+	require.Equal(t, true, got["openwrt_scope_available"])
+	require.Equal(t, 1, d.probes)
+
+	w := do(t, h, "GET", "/api/status", "", "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, 1, d.probes, "status probed OpenWrt capability")
+
 	d.available = false
-	if got := features(scopeFeatures); got["openwrt_scope_available"] != nil || d.probes != 2 {
-		t.Fatalf("failed probe field = %v, probes = %d", got["openwrt_scope_available"], d.probes)
-	}
+	got = features(scopeFeatures)
+	require.Nil(t, got["openwrt_scope_available"])
+	require.Equal(t, 2, d.probes)
+
 	d.retryable = true
-	if got := features(scopeFeatures); got["openwrt_scope_probe_failed"] != true || got["openwrt_scope_available"] != nil {
-		t.Fatalf("native probe failure did not advertise retry: %v", got)
-	}
+	got = features(scopeFeatures)
+	require.Equal(t, true, got["openwrt_scope_probe_failed"], "native probe failure did not advertise retry: %v", got)
+	require.Nil(t, got["openwrt_scope_available"])
 
 	s.D = fake
-	if got := features(scopeFeatures); got["openwrt_scope_available"] != nil {
-		t.Fatalf("old daemon field = %v", got["openwrt_scope_available"])
-	}
+	got = features(scopeFeatures)
+	require.Nil(t, got["openwrt_scope_available"])
 }

@@ -3,13 +3,14 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoSubscriptionsStatus(t *testing.T) {
@@ -65,49 +66,39 @@ func TestDemoSubscriptionsStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Server{D: demo.New(&tc.cfg), Token: "test-token"}
 			w := do(t, s.Handler(), http.MethodGet, "/api/status", "", s.Token, lan)
-			if w.Code != http.StatusOK {
-				t.Fatalf("GET /api/status: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusOK, w.Code, "GET /api/status: %s", w.Body)
 			var st struct {
 				Started       time.Time       `json:"started"`
 				Subscriptions json.RawMessage `json:"subscriptions"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &st))
 			if len(tc.want) == 0 {
-				if len(st.Subscriptions) != 0 {
-					t.Fatalf("empty demo should omit subscriptions; got %s", st.Subscriptions)
-				}
+				require.Empty(t, st.Subscriptions, "empty demo should omit subscriptions; got %s", st.Subscriptions)
 				return
 			}
 			var feeds map[string]daemon.SubscriptionInfo
-			if err := json.Unmarshal(st.Subscriptions, &feeds); err != nil {
-				t.Fatalf("decode subscriptions: %v (got %q)", err, st.Subscriptions)
-			}
-			if len(feeds) != len(tc.want) || st.Started.IsZero() {
-				t.Fatalf("started=%v, got %d subscriptions, want %d", st.Started, len(feeds), len(tc.want))
-			}
+			require.NoError(t, json.Unmarshal(st.Subscriptions, &feeds), "decode subscriptions: got %q", st.Subscriptions)
+			require.Len(t, feeds, len(tc.want), "started=%v", st.Started)
+			require.False(t, st.Started.IsZero(), "started=%v", st.Started)
 			for _, want := range tc.want {
 				t.Run(want.id, func(t *testing.T) {
 					info := feeds[want.id]
-					if info.Active != want.active || !slices.Equal(info.Members, want.members) {
-						t.Errorf("active=%q members=%v, want %q %v", info.Active, info.Members, want.active, want.members)
-					}
-					if !info.LastCheck.Equal(st.Started) || !info.LastUpdated.Equal(st.Started) || info.Pending {
-						t.Errorf("want checked and updated at startup (%v) without a pending update; got checked=%v updated=%v pending=%t",
-							st.Started, info.LastCheck, info.LastUpdated, info.Pending)
-					}
+					assert.Equal(t, want.active, info.Active)
+					assert.Equal(t, want.members, info.Members)
+					assert.True(t, info.LastCheck.Equal(st.Started), "want checked at startup (%v); got %v", st.Started, info.LastCheck)
+					assert.True(t, info.LastUpdated.Equal(st.Started), "want updated at startup (%v); got %v", st.Started, info.LastUpdated)
+					assert.False(t, info.Pending, "want no pending update")
 					var next time.Time
 					if want.refresh > 0 {
 						next = st.Started.Add(want.refresh)
 					}
-					if !info.NextCheck.Equal(next) {
-						t.Errorf("next check=%v, want %v", info.NextCheck, next)
-					}
-					if quota := info.Userinfo; quota == nil || quota.Upload <= 0 || quota.Download <= 0 ||
-						quota.Upload+quota.Download >= quota.Total || quota.Expire <= st.Started.Unix() {
-						t.Errorf("want synthetic traffic usage below quota with a future expiry; got %+v", quota)
+					assert.True(t, info.NextCheck.Equal(next), "next check=%v, want %v", info.NextCheck, next)
+					quota := info.Userinfo
+					if assert.NotNil(t, quota, "want synthetic traffic usage") {
+						assert.Positive(t, quota.Upload, "quota=%+v", quota)
+						assert.Positive(t, quota.Download, "quota=%+v", quota)
+						assert.Less(t, quota.Upload+quota.Download, quota.Total, "want synthetic traffic usage below quota: %+v", quota)
+						assert.Greater(t, quota.Expire, st.Started.Unix(), "want future expiry: %+v", quota)
 					}
 				})
 			}

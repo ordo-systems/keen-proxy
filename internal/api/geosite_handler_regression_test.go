@@ -5,11 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type geoSiteFixtureCall struct {
@@ -46,9 +47,9 @@ func geoSiteFixtureRequest(ctx context.Context, body string) *http.Request {
 
 func checkGeoSiteFixtureResponse(t *testing.T, w *httptest.ResponseRecorder, status int, body string) {
 	t.Helper()
-	if got := strings.TrimSpace(w.Body.String()); w.Code != status || got != body {
-		t.Errorf("GeoSite response = %d %s, want %d %s", w.Code, got, status, body)
-	}
+	got := strings.TrimSpace(w.Body.String())
+	assert.Equal(t, status, w.Code, "GeoSite response body: %s", got)
+	assert.Equal(t, body, got, "GeoSite response body")
 }
 
 func TestGeoSiteHandlerContract(t *testing.T) {
@@ -95,18 +96,12 @@ func TestGeoSiteHandlerContract(t *testing.T) {
 			if tt.wantCall.mode != "" {
 				expected = []geoSiteFixtureCall{tt.wantCall}
 			}
-			if !reflect.DeepEqual(calls, expected) {
-				t.Errorf("GeoSite backend calls = %+v, want %+v", calls, expected)
-			}
+			assert.Equal(t, expected, calls, "GeoSite backend calls")
 			if len(expected) == 0 {
 				return
 			}
-			if backendContext == nil {
-				t.Fatal("expected a non-nil GeoSite backend context")
-			}
-			if err := backendContext.Err(); err != context.Canceled {
-				t.Errorf("backend context after return = %v, want cancellation", err)
-			}
+			require.NotNil(t, backendContext, "expected a non-nil GeoSite backend context")
+			assert.Equal(t, context.Canceled, backendContext.Err(), "backend context after return")
 		})
 	}
 }
@@ -132,9 +127,7 @@ func TestGeoSiteHandlerReleasesConversionGate(t *testing.T) {
 		s.geoSite(backend, w, geoSiteFixtureRequest(t.Context(), preview))
 		checkGeoSiteFixtureResponse(t, w, http.StatusOK, geoSiteFixturePreview)
 	}
-	if calls != 2 {
-		t.Errorf("GeoSite backend calls = %d, want one per admitted request", calls)
-	}
+	assert.Equal(t, 2, calls, "GeoSite backend calls, want one per admitted request")
 }
 
 func TestGeoSiteHandlerReusesServerAfterConversionError(t *testing.T) {
@@ -156,7 +149,5 @@ func TestGeoSiteHandlerReusesServerAfterConversionError(t *testing.T) {
 	succeeded := httptest.NewRecorder()
 	s.geoSite(backend, succeeded, geoSiteFixtureRequest(t.Context(), request))
 	checkGeoSiteFixtureResponse(t, succeeded, http.StatusOK, `{"digest":"`+stageSRSDigest+`"}`)
-	if calls != 2 {
-		t.Errorf("GeoSite backend calls = %d, want one for each sequential request", calls)
-	}
+	assert.Equal(t, 2, calls, "GeoSite backend calls, want one for each sequential request")
 }

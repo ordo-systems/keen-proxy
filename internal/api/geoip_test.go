@@ -3,13 +3,15 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/netip"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGeoEndpoints(t *testing.T) {
@@ -17,46 +19,37 @@ func TestGeoEndpoints(t *testing.T) {
 	cfg.Defaults()
 	s := &Server{D: demo.New(cfg), Token: "secret"}
 	h := s.Handler()
-	if w := do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8"}`, "", lan); w.Code != 401 {
-		t.Fatal("authorization required", w.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8"}`, "", lan).Code, "authorization required")
 	for _, body := range []string{`{"ip":"example.com"}`, `{"ip":"fe80::1%eth0"}`, `{"ip":"1.1.1.1","extra":1}`} {
-		if w := do(t, h, "POST", "/api/geoip/lookup", body, "secret", lan); w.Code != 400 {
-			t.Errorf("%s: %d", body, w.Code)
-		}
+		assert.Equal(t, http.StatusBadRequest, do(t, h, "POST", "/api/geoip/lookup", body, "secret", lan).Code, body)
 	}
 	w := do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8"}`, "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "enabled: %s", w.Body)
 	var res daemon.GeoLookup
-	json.Unmarshal(w.Body.Bytes(), &res)
-	if w.Code != 200 || res.Country != "RU" || res.Database != "dbip" || len(res.Results) != 1 {
-		t.Fatalf("enabled: %d %s", w.Code, w.Body)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res), "enabled: %s", w.Body)
+	require.Equal(t, "RU", res.Country, "enabled: %s", w.Body)
+	require.Equal(t, "dbip", res.Database, "enabled: %s", w.Body)
+	require.Len(t, res.Results, 1, "enabled: %s", w.Body)
 	// A disabled database is tested only on request and only after a download.
 	w = do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8","id":"loyalsoldier"}`, "secret", lan)
-	if !strings.Contains(w.Body.String(), "not downloaded") {
-		t.Fatalf("before download: %s", w.Body)
-	}
-	if w := do(t, h, "POST", "/api/geoip/update", `{"id":"loyalsoldier"}`, "secret", lan); w.Code != 200 || !strings.Contains(w.Body.String(), `"demo":true`) {
-		t.Fatalf("download: %d %s", w.Code, w.Body)
-	}
+	require.Contains(t, w.Body.String(), "not downloaded", "before download")
+	w = do(t, h, "POST", "/api/geoip/update", `{"id":"loyalsoldier"}`, "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "download: %s", w.Body)
+	require.Contains(t, w.Body.String(), `"demo":true`, "download")
 	w = do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8","id":"loyalsoldier"}`, "secret", lan)
-	json.Unmarshal(w.Body.Bytes(), &res)
-	if res.Country != "RU" || res.Results[0].Enabled {
-		t.Fatalf("disabled database: %s", w.Body)
-	}
-	if w := do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8","id":"nope"}`, "secret", lan); w.Code != 400 {
-		t.Fatalf("unknown database: %d", w.Code)
-	}
+	res = daemon.GeoLookup{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res), "disabled database: %s", w.Body)
+	require.Equal(t, "RU", res.Country, "disabled database: %s", w.Body)
+	require.NotEmpty(t, res.Results, "disabled database: %s", w.Body)
+	require.False(t, res.Results[0].Enabled, "disabled database: %s", w.Body)
+	require.Equal(t, http.StatusBadRequest, do(t, h, "POST", "/api/geoip/lookup", `{"ip":"77.88.8.8","id":"nope"}`, "secret", lan).Code, "unknown database")
 	w = do(t, h, "GET", "/api/geoip", "", "secret", lan)
 	var list geoResponse
-	json.Unmarshal(w.Body.Bytes(), &list)
-	if len(list.Databases) != len(cfg.GeoIP.Databases) || !list.Demo {
-		t.Fatalf("list: %s", w.Body)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list), "list: %s", w.Body)
+	require.Len(t, list.Databases, len(cfg.GeoIP.Databases), "list: %s", w.Body)
+	require.True(t, list.Demo, "list: %s", w.Body)
 	w = do(t, h, "GET", "/api/catalog", "", "secret", lan)
-	if !strings.Contains(w.Body.String(), `"geoip":[{"id":"dbip"`) {
-		t.Fatalf("catalog: %s", w.Body)
-	}
+	require.Contains(t, w.Body.String(), `"geoip":[{"id":"dbip"`, "catalog")
 }
 
 func TestDemoGeoUpdateHonorsCarrier(t *testing.T) {
@@ -70,40 +63,38 @@ func TestDemoGeoUpdateHonorsCarrier(t *testing.T) {
 		{ID: "local", File: "/opt/etc/demo.mmdb"},
 	}}}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	d := demo.New(cfg)
 	h := (&Server{D: d, Token: "secret"}).Handler()
 	update := func(body string) geoResponse {
 		t.Helper()
 		w := do(t, h, "POST", "/api/geoip/update", body, "secret", lan)
+		require.Equal(t, http.StatusOK, w.Code, "update: %s", w.Body)
 		var res geoResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || w.Code != 200 || !res.Demo || len(res.Databases) < 2 {
-			t.Fatalf("update: %d %s", w.Code, w.Body)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res), "update: %s", w.Body)
+		require.True(t, res.Demo, "update: %s", w.Body)
+		require.GreaterOrEqual(t, len(res.Databases), 2, "update: %s", w.Body)
 		return res
 	}
 
 	blocked := update(`{}`)
-	if !strings.Contains(blocked.Error, `"edge": detour carrier is unavailable`) || blocked.Databases[0].Present || blocked.Databases[0].Loaded {
-		t.Fatalf("blocked remote source: %+v", blocked)
-	}
+	require.Contains(t, blocked.Error, `"edge": detour carrier is unavailable`, "blocked remote source: %+v", blocked)
+	require.False(t, blocked.Databases[0].Present, "blocked remote source: %+v", blocked)
+	require.False(t, blocked.Databases[0].Loaded, "blocked remote source: %+v", blocked)
 	local := update(`{"id":"local"}`)
-	if info := local.Databases[1]; local.Error != "" || !info.Present || !info.Local || !info.Updated.IsZero() {
-		t.Fatalf("local fixture: %+v", local)
-	}
+	info := local.Databases[1]
+	require.Empty(t, local.Error, "local fixture: %+v", local)
+	require.True(t, info.Present, "local fixture: %+v", local)
+	require.True(t, info.Local, "local fixture: %+v", local)
+	require.True(t, info.Updated.IsZero(), "local fixture: %+v", local)
 	result, err := d.LookupGeo(netip.MustParseAddr("77.88.8.8"), "local")
-	if err != nil || result.Country != "RU" {
-		t.Fatalf("local lookup: %+v, %v", result, err)
-	}
+	require.NoError(t, err, "local lookup: %+v", result)
+	require.Equal(t, "RU", result.Country, "local lookup: %+v", result)
 
 	draft := d.Config()
 	draft.Connections[1].Disabled = false
-	if err := d.Apply(context.Background(), draft); err != nil {
-		t.Fatal(err)
-	}
-	if info := d.GeoDatabases()[0]; !info.Present || !info.Loaded {
-		t.Fatalf("remote source after applying an available carrier: %+v", info)
-	}
+	require.NoError(t, d.Apply(context.Background(), draft))
+	info = d.GeoDatabases()[0]
+	require.True(t, info.Present, "remote source after applying an available carrier: %+v", info)
+	require.True(t, info.Loaded, "remote source after applying an available carrier: %+v", info)
 }

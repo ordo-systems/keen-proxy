@@ -4,8 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestEntwarePackagesGETAndDemoContract(t *testing.T) {
@@ -16,19 +17,19 @@ func TestEntwarePackagesGETAndDemoContract(t *testing.T) {
 
 	// Trusted network without session cookie: token_required is true, non-applicable with empty arrays.
 	w := do(t, h, "GET", path, "", "", lan)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("GET demo: %d %s (Cache-Control=%q)", w.Code, w.Body, w.Header().Get("Cache-Control"))
-	}
-	if !strings.Contains(w.Body.String(), `"packages":[]`) || !strings.Contains(w.Body.String(), `"config_issues":[]`) {
-		t.Fatalf("expected non-null empty arrays in JSON, got %s", w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "GET demo: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.Contains(t, w.Body.String(), `"packages":[]`, "expected non-null empty arrays in JSON")
+	require.Contains(t, w.Body.String(), `"config_issues":[]`, "expected non-null empty arrays in JSON")
 	var got entwarePackagesResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode response: %v: %s", err, w.Body)
-	}
-	if got.Applicable || got.Ready || got.CanInstall || got.OpkgAvailable || !got.TokenRequired || len(got.Packages) != 0 || len(got.ConfigIssues) != 0 {
-		t.Fatalf("unexpected demo GET response: %+v", got)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "decode response: %s", w.Body)
+	require.False(t, got.Applicable, "unexpected demo GET response: %+v", got)
+	require.False(t, got.Ready, "unexpected demo GET response: %+v", got)
+	require.False(t, got.CanInstall, "unexpected demo GET response: %+v", got)
+	require.False(t, got.OpkgAvailable, "unexpected demo GET response: %+v", got)
+	require.True(t, got.TokenRequired, "unexpected demo GET response: %+v", got)
+	require.Empty(t, got.Packages, "unexpected demo GET response: %+v", got)
+	require.Empty(t, got.ConfigIssues, "unexpected demo GET response: %+v", got)
 
 	// With panel session cookie: token_required is false.
 	cookie := loginPanelSession(t, h, routerOrigin)
@@ -37,13 +38,11 @@ func TestEntwarePackagesGETAndDemoContract(t *testing.T) {
 	r.AddCookie(cookie)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("GET with session: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "GET with session: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	got = entwarePackagesResponse{}
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.TokenRequired {
-		t.Fatalf("expected token_required=false with session cookie: %+v (%v)", got, err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.False(t, got.TokenRequired, "expected token_required=false with session cookie: %+v", got)
 
 	// Demo POST with valid token and same-origin returns 409 because Updates is nil.
 	r = httptest.NewRequest("POST", routerOrigin+path+"/install", nil)
@@ -52,9 +51,9 @@ func TestEntwarePackagesGETAndDemoContract(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer secret")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != http.StatusConflict || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-		t.Fatalf("POST demo: got %d %s, want 409", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusConflict, w.Code, "POST demo: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.Empty(t, w.Header().Get("Set-Cookie"))
 }
 
 func TestEntwarePackagesInstallRequiresTokenAndSameOrigin(t *testing.T) {
@@ -90,9 +89,9 @@ func TestEntwarePackagesInstallRequiresTokenAndSameOrigin(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-				t.Fatalf("got %d %s, want %d", w.Code, w.Body, tc.want)
-			}
+			require.Equal(t, tc.want, w.Code, "body: %s", w.Body)
+			require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+			require.Empty(t, w.Header().Get("Set-Cookie"))
 		})
 	}
 }

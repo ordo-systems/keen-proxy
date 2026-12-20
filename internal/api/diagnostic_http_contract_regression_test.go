@@ -13,6 +13,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // diagnosticHTTPConfig only implements the ordinary config capability.
@@ -101,33 +103,27 @@ func TestDiagnosticHTTPContractRegression(t *testing.T) {
 			start := time.Now()
 			s.diagnosticCheck(w, req)
 			end := time.Now()
-			if w.Code != tc.code {
-				t.Fatalf("diagnostic status = %d, want %d: %s", w.Code, tc.code, w.Body)
-			}
-			if config.reads != tc.configReads || checks != tc.checks {
-				t.Fatalf("config reads = %d, diagnostic calls = %d; want %d, %d", config.reads, checks, tc.configReads, tc.checks)
-			}
+			require.Equal(t, tc.code, w.Code, "diagnostic status: %s", w.Body)
+			require.Equal(t, tc.configReads, config.reads, "config reads")
+			require.Equal(t, tc.checks, checks, "diagnostic calls")
 			if tc.checks != 0 {
-				if checkedID != "relay" {
-					t.Errorf("checked connection = %q, want relay", checkedID)
-				}
+				assert.Equal(t, "relay", checkedID, "checked connection")
 				deadline, ok := checkCtx.Deadline()
-				if !ok || deadline.Before(start.Add(25*time.Second)) || deadline.After(end.Add(25*time.Second)) {
-					t.Errorf("diagnostic deadline = %v, want 25 seconds from admission", deadline)
-				}
-				var wantErr error
+				assert.True(t, ok, "diagnostic deadline missing")
+				assert.False(t, deadline.Before(start.Add(25*time.Second)), "diagnostic deadline = %v, want 25 seconds from admission", deadline)
+				assert.False(t, deadline.After(end.Add(25*time.Second)), "diagnostic deadline = %v, want 25 seconds from admission", deadline)
 				if tc.canceled {
-					wantErr = context.Canceled
+					assert.Equal(t, context.Canceled, checkErr, "diagnostic context error during operation")
+				} else {
+					assert.NoError(t, checkErr, "diagnostic context error during operation")
 				}
-				if checkErr != wantErr || checkCtx.Err() != context.Canceled {
-					t.Errorf("diagnostic context error during/after operation = %v/%v, want %v/canceled", checkErr, checkCtx.Err(), wantErr)
-				}
+				assert.Equal(t, context.Canceled, checkCtx.Err(), "diagnostic context error after operation")
 			}
 			if tc.message != "" {
 				var got map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got["error"] != tc.message {
-					t.Fatalf("diagnostic response = %q, want only error %q", w.Body, tc.message)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "diagnostic response = %q", w.Body)
+				require.Len(t, got, 1, "diagnostic response = %q, want only error %q", w.Body, tc.message)
+				require.Equal(t, tc.message, got["error"], "diagnostic response = %q", w.Body)
 				return
 			}
 			var got struct {
@@ -140,13 +136,15 @@ func TestDiagnosticHTTPContractRegression(t *testing.T) {
 					Bytes   int    `json:"bytes"`
 				} `json:"results"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Connection != "relay" || len(got.Results) != 1 {
-				t.Fatalf("invalid diagnostic report: %s", w.Body)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "invalid diagnostic report: %s", w.Body)
+			require.Equal(t, "relay", got.Connection, "invalid diagnostic report: %s", w.Body)
+			require.Len(t, got.Results, 1, "invalid diagnostic report: %s", w.Body)
 			result := got.Results[0]
-			if result.Kind != "transfer" || !result.OK || result.Checked != "2026-01-02T03:04:05Z" || result.Latency != 17 || result.Bytes != 4096 {
-				t.Fatalf("invalid diagnostic result: %+v", result)
-			}
+			require.Equal(t, "transfer", result.Kind, "invalid diagnostic result: %+v", result)
+			require.True(t, result.OK, "invalid diagnostic result: %+v", result)
+			require.Equal(t, "2026-01-02T03:04:05Z", result.Checked, "invalid diagnostic result: %+v", result)
+			require.Equal(t, 17, result.Latency, "invalid diagnostic result: %+v", result)
+			require.Equal(t, 4096, result.Bytes, "invalid diagnostic result: %+v", result)
 		})
 	}
 }

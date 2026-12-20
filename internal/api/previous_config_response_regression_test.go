@@ -10,6 +10,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 type previousConfigResponseDaemon struct {
@@ -61,22 +62,20 @@ func TestPreviousConfigResponseRegression(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.previousConfig(w, r)
 
-			if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("previous config = status %d, Cache-Control %q, body %s; want status %d and no-store", w.Code, w.Header().Get("Cache-Control"), w.Body, tc.status)
-			}
+			require.Equal(t, tc.status, w.Code, "previous config body %s", w.Body)
+			require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "previous config body %s", w.Body)
 			if tc.message != "" {
 				var got map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got["error"] != tc.message {
-					t.Fatalf("previous config error = %s (decode: %v); want %q without raw error details", w.Body, err, tc.message)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "previous config error body %s", w.Body)
+				require.Equal(t, map[string]string{"error": tc.message}, got, "previous config error without raw error details: %s", w.Body)
 				return
 			}
 
 			var got model.Config
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.SchemaVersion != 1 ||
-				got.LAN.Interface != "saved-lan" || got.Revision != "saved-revision" {
-				t.Fatalf("previous config body = %s (decode: %v); want saved-lan and saved-revision at version 1", w.Body, err)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "previous config body %s", w.Body)
+			require.Equal(t, 1, got.SchemaVersion, "previous config body %s", w.Body)
+			require.Equal(t, "saved-lan", got.LAN.Interface, "previous config body %s", w.Body)
+			require.Equal(t, "saved-revision", got.Revision, "previous config body %s", w.Body)
 		})
 	}
 }

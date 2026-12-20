@@ -2,16 +2,15 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 // dnsCheckConfigDaemon supplies an unchanged in-memory configuration and no probe.
@@ -82,13 +81,8 @@ func TestDNSCheckResponseRegression(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.checkDNS(w, r)
 
-			var got, want any
-			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
-				t.Fatal(err)
-			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != tc.status || !reflect.DeepEqual(got, want) {
-				t.Fatalf("DNS check = status %d, body %s (decode: %v); want status %d, body %s", w.Code, w.Body, err, tc.status, tc.want)
-			}
+			require.Equal(t, tc.status, w.Code, "DNS check status, body %s", w.Body)
+			require.JSONEq(t, tc.want, w.Body.String(), "DNS check body")
 		})
 	}
 }

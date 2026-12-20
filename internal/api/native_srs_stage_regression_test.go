@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Only staging and fetching are available, and both are purely in-memory.
@@ -65,9 +67,9 @@ func assertNativeSRSStageResponse(t *testing.T, w *httptest.ResponseRecorder, st
 		field = "digest"
 	}
 	var got map[string]string
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != status || len(got) != 1 || got[field] != value {
-		t.Fatalf("stage response = %d %q (decode error: %v), want %d with only %s=%q", w.Code, w.Body.String(), err, status, field, value)
-	}
+	require.Equal(t, status, w.Code, "stage response body %q", w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "stage response body %q", w.Body.String())
+	require.Equal(t, map[string]string{field: value}, got, "stage response body %q", w.Body.String())
 }
 
 func assertNativeSRSStageReusable(t *testing.T, s *Server) {
@@ -75,17 +77,14 @@ func assertNativeSRSStageReusable(t *testing.T, s *Server) {
 	calls := 0
 	d := nativeSRSStageBackend{run: func(_ context.Context, mode, input string) (string, error) {
 		calls++
-		if mode != "upload" || input != "next" {
-			t.Errorf("next request dispatched as %s %q", mode, input)
-		}
+		assert.Equal(t, "upload", mode, "next request mode")
+		assert.Equal(t, "next", input, "next request input")
 		return stageSRSDigest, nil
 	}}
 	w := httptest.NewRecorder()
 	s.stageNativeSRS(d, w, nativeSRSStageRequest(t.Context(), stageSRSBinary, strings.NewReader("next")))
 	assertNativeSRSStageResponse(t, w, http.StatusOK, stageSRSDigest)
-	if calls != 1 {
-		t.Fatalf("next request reached backend %d times, want one", calls)
-	}
+	require.Equal(t, 1, calls, "next request backend calls")
 }
 
 func TestNativeSRSStageRegression(t *testing.T) {
@@ -123,9 +122,8 @@ func TestNativeSRSStageRegression(t *testing.T) {
 			var contexts []context.Context
 			d := nativeSRSStageBackend{run: func(ctx context.Context, mode, input string) (string, error) {
 				contexts = append(contexts, ctx)
-				if mode != tc.mode || input != tc.input {
-					t.Errorf("dispatched %s with %d bytes (input matches: %t), want %s with %d bytes", mode, len(input), input == tc.input, tc.mode, len(tc.input))
-				}
+				assert.Equal(t, tc.mode, mode, "dispatched mode")
+				assert.True(t, input == tc.input, "dispatched %s with %d bytes, want %d bytes", mode, len(input), len(tc.input))
 				return stageSRSDigest, tc.backendErr
 			}}
 			s := &Server{}
@@ -140,11 +138,9 @@ func TestNativeSRSStageRegression(t *testing.T) {
 			if tc.mode != "" {
 				wantCalls = 1
 			}
-			if len(contexts) != wantCalls {
-				t.Fatalf("backend calls = %d, want %d", len(contexts), wantCalls)
-			}
-			if wantCalls == 1 && contexts[0].Err() != context.Canceled {
-				t.Fatalf("backend context not canceled on return: %v", contexts[0].Err())
+			require.Len(t, contexts, wantCalls, "backend calls")
+			if wantCalls == 1 {
+				require.ErrorIs(t, contexts[0].Err(), context.Canceled, "backend context not canceled on return")
 			}
 			assertNativeSRSStageReusable(t, s)
 		})
@@ -155,7 +151,7 @@ func TestNativeSRSStageRegression(t *testing.T) {
 		r := nativeSRSStageRequest(t.Context(), stageSRSBinary, iotest.ErrReader(errors.New("synthetic read failure")))
 		w := httptest.NewRecorder()
 		d := nativeSRSStageBackend{run: func(context.Context, string, string) (string, error) {
-			t.Error("unreadable upload reached backend")
+			assert.Fail(t, "unreadable upload reached backend")
 			return stageSRSDigest, nil
 		}}
 		s.stageNativeSRS(d, w, r)
@@ -190,17 +186,17 @@ func TestNativeSRSStageRegression(t *testing.T) {
 			select {
 			case <-done:
 			case <-time.After(2 * time.Second):
-				t.Error("staging owner did not exit after cleanup")
+				assert.Fail(t, "staging owner did not exit after cleanup")
 			}
 		}()
 		select {
 		case c := <-entered:
 			deadline, ok := c.Deadline()
-			if !ok || deadline.Before(start.Add(time.Minute)) || deadline.After(time.Now().Add(time.Minute)) {
-				t.Errorf("backend deadline = %v (present: %t), want a one-minute bound", deadline, ok)
-			}
+			assert.True(t, ok, "backend deadline missing")
+			assert.False(t, deadline.Before(start.Add(time.Minute)), "backend deadline = %v, want at least one minute from start", deadline)
+			assert.False(t, deadline.After(time.Now().Add(time.Minute)), "backend deadline = %v, want at most one minute from now", deadline)
 		case <-time.After(2 * time.Second):
-			t.Fatal("staging owner did not reach backend")
+			require.Fail(t, "staging owner did not reach backend")
 		}
 
 		for _, attempt := range []struct {
@@ -221,14 +217,13 @@ func TestNativeSRSStageRegression(t *testing.T) {
 			r.ContentLength = attempt.length
 			w := httptest.NewRecorder()
 			rejected := nativeSRSStageBackend{run: func(context.Context, string, string) (string, error) {
-				t.Error("competing request reached backend while the owner was blocked")
+				assert.Fail(t, "competing request reached backend while the owner was blocked")
 				return stageSRSDigest, nil
 			}}
 			s.stageNativeSRS(rejected, w, r)
 			assertNativeSRSStageResponse(t, w, attempt.status, attempt.value)
-			if body.read || w.Header().Get("Connection") != "close" {
-				t.Fatalf("competing request %q (%d): read=%t, Connection=%q, want unread/close", attempt.media, attempt.length, body.read, w.Header().Get("Connection"))
-			}
+			require.False(t, body.read, "competing request %q (%d) read body", attempt.media, attempt.length)
+			require.Equal(t, "close", w.Header().Get("Connection"), "competing request %q (%d) Connection header", attempt.media, attempt.length)
 		}
 
 		cancel()
@@ -236,7 +231,7 @@ func TestNativeSRSStageRegression(t *testing.T) {
 		case <-done:
 			assertNativeSRSStageResponse(t, w, http.StatusInternalServerError, stageSRSFailed)
 		case <-time.After(2 * time.Second):
-			t.Fatal("request cancellation did not reach staging owner")
+			require.Fail(t, "request cancellation did not reach staging owner")
 		}
 		assertNativeSRSStageReusable(t, s)
 	})

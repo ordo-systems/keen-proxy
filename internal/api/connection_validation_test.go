@@ -7,14 +7,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigValidationAllowsStagedWireGuardRepair(t *testing.T) {
@@ -40,24 +40,17 @@ func TestConfigValidationAllowsStagedWireGuardRepair(t *testing.T) {
 	validate := func(want int) string {
 		t.Helper()
 		raw, err := json.Marshal(draft)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		w := do(t, h, http.MethodPost, "/api/config/validate", string(raw), "secret", lan)
-		if w.Code != want {
-			t.Fatalf("validation status %d, want %d: %s", w.Code, want, w.Body)
-		}
+		require.Equal(t, want, w.Code, "validation response: %s", w.Body)
 		return w.Body.String()
 	}
 	validate(http.StatusOK)
 	draft.Connections[1].Disabled = false
 	body := validate(http.StatusUnprocessableEntity)
-	if !strings.Contains(body, "private_key: must be a 32-byte key") || strings.Contains(body, malformed) {
-		t.Fatalf("validation must identify the field without echoing the key: %s", body)
-	}
-	if d.applied != nil {
-		t.Fatal("validation applied the draft")
-	}
+	require.Contains(t, body, "private_key: must be a 32-byte key", "validation must identify the field without echoing the key")
+	require.NotContains(t, body, malformed, "validation must identify the field without echoing the key")
+	require.Nil(t, d.applied, "validation applied the draft")
 }
 
 func TestTLSRequiredLinkDraftValidationAndImport(t *testing.T) {
@@ -69,20 +62,17 @@ func TestTLSRequiredLinkDraftValidationAndImport(t *testing.T) {
 	check := func(path, body string, want int) {
 		t.Helper()
 		w := do(t, h, http.MethodPost, path, body, "secret", lan)
-		if w.Code != want {
-			t.Fatalf("%s: status %d, want %d: %s", path, w.Code, want, w.Body)
-		}
-		if want >= 400 && (!strings.Contains(w.Body.String(), "TLS is required") ||
-			strings.Contains(w.Body.String(), password) || strings.Contains(w.Body.String(), "vpn.example.test")) {
-			t.Fatalf("%s did not safely identify the TLS problem: %s", path, w.Body)
+		require.Equal(t, want, w.Code, "%s: %s", path, w.Body)
+		if want >= 400 {
+			require.Contains(t, w.Body.String(), "TLS is required", "%s did not safely identify the TLS problem: %s", path, w.Body)
+			require.NotContains(t, w.Body.String(), password, "%s did not safely identify the TLS problem: %s", path, w.Body)
+			require.NotContains(t, w.Body.String(), "vpn.example.test", "%s did not safely identify the TLS problem: %s", path, w.Body)
 		}
 	}
 	validate := func(c model.Connection, want int) {
 		t.Helper()
 		raw, err := json.Marshal(model.Config{Connections: []model.Connection{c}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		check("/api/config/validate", string(raw), want)
 	}
 
@@ -103,9 +93,7 @@ func TestTLSRequiredLinkDraftValidationAndImport(t *testing.T) {
 
 	check("/api/links/parse", `{"link":"`+link+`"}`, http.StatusUnprocessableEntity)
 	check("/api/config/import", `{"yaml":"connections: [{id: saved, type: link, disabled: true, link: '`+link+`'}]"}`, http.StatusBadRequest)
-	if d.applied != nil {
-		t.Fatal("validation or import applied the configuration")
-	}
+	require.Nil(t, d.applied, "validation or import applied the configuration")
 }
 
 func TestDemoDraftValidationAndApplyRejectZeroDNSPort(t *testing.T) {
@@ -117,24 +105,20 @@ func TestDemoDraftValidationAndApplyRejectZeroDNSPort(t *testing.T) {
 	draft := d.Config()
 	draft.DNS.Upstreams[1] = "udp://9.9.9.9:0"
 	raw, err := json.Marshal(draft)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, req := range []struct{ method, path string }{
 		{http.MethodPost, "/api/config/validate"},
 		{http.MethodPut, "/api/config"},
 	} {
 		w := do(t, h, req.method, req.path, string(raw), "secret", lan)
-		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "dns.upstreams[1]: port must be a number from 1 to 65535") {
-			t.Errorf("%s %s: %d %s", req.method, req.path, w.Code, w.Body)
-		}
+		assert.Equal(t, http.StatusUnprocessableEntity, w.Code, "%s %s: %s", req.method, req.path, w.Body)
+		assert.Contains(t, w.Body.String(), "dns.upstreams[1]: port must be a number from 1 to 65535", "%s %s", req.method, req.path)
 	}
 	w := do(t, h, http.MethodGet, "/api/config", "", "secret", lan)
 	var saved model.Config
-	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || w.Code != http.StatusOK ||
-		!slices.Equal(saved.DNS.Upstreams, []string{"1.1.1.1", "udp://9.9.9.9:53"}) {
-		t.Fatalf("GET after rejected Apply: %d, upstreams %v (%v)", w.Code, saved.DNS.Upstreams, err)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "GET after rejected Apply: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &saved), "GET after rejected Apply")
+	require.Equal(t, []string{"1.1.1.1", "udp://9.9.9.9:53"}, saved.DNS.Upstreams, "GET after rejected Apply")
 }
 
 func TestConfigValidationRejectsInvalidEngineProfiles(t *testing.T) {
@@ -147,9 +131,7 @@ func TestConfigValidationRejectsInvalidEngineProfiles(t *testing.T) {
 		d.cfg.Connections = []model.Connection{profile}
 		raw, _ := json.Marshal(d.cfg)
 		w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
-		if w.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("invalid profile accepted: %s / %s", profile.Type, w.Body.String())
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "invalid profile accepted: %s / %s", profile.Type, w.Body.String())
 	}
 }
 
@@ -170,13 +152,9 @@ func TestConfigValidationWizardProtocols(t *testing.T) {
 			s, d := newServer()
 			d.cfg.Connections = []model.Connection{{ID: "one", Name: "One", Type: model.ConnSingBox, Outbound: o}}
 			raw, err := json.Marshal(d.cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
-			if w.Code != want {
-				t.Fatalf("expected HTTP %d, got %d: %s", want, w.Code, w.Body)
-			}
+			require.Equal(t, want, w.Code, "response: %s", w.Body)
 		})
 	}
 }
@@ -207,17 +185,13 @@ func TestConfigValidationSubscriptionHysteria2Ports(t *testing.T) {
 			}
 			d.cfg.Connections = []model.Connection{cn}
 			raw, err := json.Marshal(d.cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want := http.StatusUnprocessableEntity
 			if tc.valid {
 				want = http.StatusOK
 			}
 			w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
-			if w.Code != want {
-				t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
-			}
+			require.Equal(t, want, w.Code, "response: %s", w.Body.String())
 		})
 	}
 }
@@ -227,9 +201,7 @@ func TestConfigValidationSubscriptionHysteria2Ports(t *testing.T) {
 func TestTokenlessValidationRefusesRawProfileFile(t *testing.T) {
 	const content = "local-file-content-marker"
 	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	withFile := model.Connection{ID: "raw", Type: model.ConnSingBox, Outbound: map[string]any{
 		"type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p",
 		"tls": map[string]any{"enabled": true, "server_name": "example.com", "certificate_path": path},
@@ -254,16 +226,14 @@ func TestTokenlessValidationRefusesRawProfileFile(t *testing.T) {
 			draft := d.cfg.Clone()
 			draft.Connections = []model.Connection{tc.connection}
 			raw, err := json.Marshal(draft)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			w := do(t, s.Handler(), http.MethodPost, "/api/config/validate", string(raw), tc.token, lan)
-			if w.Code != tc.want || strings.Contains(w.Body.String(), content) {
-				t.Fatalf("validation: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, tc.want, w.Code, "validation: %s", w.Body)
+			require.NotContains(t, w.Body.String(), content, "validation leaked local file content")
 			var refusal struct{ Code string }
-			if tc.want == http.StatusForbidden && (json.Unmarshal(w.Body.Bytes(), &refusal) != nil || refusal.Code != "panel_token_required") {
-				t.Fatalf("refusal does not carry the token requirement code: %s", w.Body)
+			if tc.want == http.StatusForbidden {
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal), "refusal does not carry the token requirement code: %s", w.Body)
+				require.Equal(t, "panel_token_required", refusal.Code, "refusal does not carry the token requirement code: %s", w.Body)
 			}
 		})
 	}
@@ -280,16 +250,11 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 		d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 		d.failErr = engineErr
 		w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
-		if w.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("tokenless Apply status %d, want %d: %s", w.Code, http.StatusUnprocessableEntity, w.Body)
-		}
-		if strings.Contains(w.Body.String(), marker) {
-			t.Fatalf("tokenless Apply leaked internal engine error marker: %s", w.Body)
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "tokenless Apply: %s", w.Body)
+		require.NotContains(t, w.Body.String(), marker, "tokenless Apply leaked internal engine error marker")
 		var resp struct{ Error string }
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Error == "" {
-			t.Fatalf("tokenless Apply did not return a neutral error message: %s", w.Body)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "tokenless Apply did not return a neutral error message: %s", w.Body)
+		require.NotEmpty(t, resp.Error, "tokenless Apply did not return a neutral error message: %s", w.Body)
 	})
 
 	t.Run("reports rollback failure without exposing the underlying error", func(t *testing.T) {
@@ -302,10 +267,9 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 				token = s.Token
 			}
 			w := do(t, s.Handler(), http.MethodPut, "/api/config", body, token, lan)
-			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "rollback failed") ||
-				strings.Contains(w.Body.String(), marker) {
-				t.Errorf("Apply (authenticated=%t) gave an unsafe or incomplete rollback response: %d %s", authenticated, w.Code, w.Body)
-			}
+			assert.Equal(t, http.StatusUnprocessableEntity, w.Code, "Apply (authenticated=%t): %s", authenticated, w.Body)
+			assert.Contains(t, w.Body.String(), "rollback failed", "Apply (authenticated=%t): %s", authenticated, w.Body)
+			assert.NotContains(t, w.Body.String(), marker, "Apply (authenticated=%t) leaked marker", authenticated)
 		}
 	})
 
@@ -325,9 +289,8 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 				d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 				d.failErr = tc.err
 				w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
-				if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantBody) {
-					t.Fatalf("tokenless Apply %s: %d %s", tc.name, w.Code, w.Body)
-				}
+				require.Equal(t, tc.wantCode, w.Code, "tokenless Apply %s: %s", tc.name, w.Body)
+				require.Contains(t, w.Body.String(), tc.wantBody, "tokenless Apply %s", tc.name)
 			})
 		}
 	})
@@ -339,9 +302,7 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 		}}
 		cycle.Defaults()
 		cycleErr := cycle.ValidateDraft()
-		if cycleErr == nil || !strings.Contains(cycleErr.Error(), "fallback cycle") {
-			t.Fatalf("fixture did not produce a fallback cycle error: %v", cycleErr)
-		}
+		require.ErrorContains(t, cycleErr, "fallback cycle", "fixture did not produce a fallback cycle error")
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -356,9 +317,9 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 				d.failErr = tc.err
 				w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
 				var resp struct{ Error string }
-				if w.Code != http.StatusUnprocessableEntity || json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.Error != tc.err.Error() {
-					t.Fatalf("tokenless Apply hid the reason %q: %d %s", tc.err, w.Code, w.Body)
-				}
+				require.Equal(t, http.StatusUnprocessableEntity, w.Code, "tokenless Apply hid the reason %q: %s", tc.err, w.Body)
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "tokenless Apply hid the reason %q: %s", tc.err, w.Body)
+				require.Equal(t, tc.err.Error(), resp.Error, "tokenless Apply hid the reason %q: %s", tc.err, w.Body)
 			})
 		}
 	})
@@ -368,18 +329,15 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 		d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 		d.failErr = engineErr
 		w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "secret", lan)
-		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), marker) {
-			t.Fatalf("authenticated Apply: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "authenticated Apply: %s", w.Body)
+		require.Contains(t, w.Body.String(), marker, "authenticated Apply")
 	})
 }
 
 func TestTokenlessEnableDisabledRawProfileRejected(t *testing.T) {
 	const content = "disabled-raw-profile-secret-marker"
 	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	s, d := newServer()
 	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 	d.cfg.Connections = []model.Connection{{
@@ -395,23 +353,18 @@ func TestTokenlessEnableDisabledRawProfileRejected(t *testing.T) {
 	draft := d.cfg.Clone()
 	draft.Connections[0].Disabled = false
 	raw, err := json.Marshal(draft)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, req := range []struct{ method, path string }{
 		{http.MethodPost, "/api/config/validate"},
 		{http.MethodPut, "/api/config"},
 	} {
 		w := do(t, s.Handler(), req.method, req.path, string(raw), "", lan)
-		if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), content) {
-			t.Fatalf("%s %s enabling disabled raw profile without token: %d %s", req.method, req.path, w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusForbidden, w.Code, "%s %s enabling disabled raw profile without token: %s", req.method, req.path, w.Body)
+		require.NotContains(t, w.Body.String(), content, "%s %s enabling disabled raw profile without token leaked file content", req.method, req.path)
 		var refusal struct{ Code string }
-		if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil || refusal.Code != "panel_token_required" {
-			t.Fatalf("%s %s missing panel_token_required: %s", req.method, req.path, w.Body)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal), "%s %s missing panel_token_required: %s", req.method, req.path, w.Body)
+		require.Equal(t, "panel_token_required", refusal.Code, "%s %s missing panel_token_required: %s", req.method, req.path, w.Body)
 	}
-	if d.applied != nil || !d.cfg.Connections[0].Disabled {
-		t.Fatalf("saved configuration changed after refused enable: applied=%v disabled=%v", d.applied != nil, d.cfg.Connections[0].Disabled)
-	}
+	require.Nil(t, d.applied, "saved configuration changed after refused enable")
+	require.True(t, d.cfg.Connections[0].Disabled, "saved configuration changed after refused enable")
 }

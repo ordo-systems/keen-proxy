@@ -12,13 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 const nativeSRSPath = "/api/native-rule-sets"
@@ -95,15 +95,14 @@ func TestNativeSRSManagementAuth(t *testing.T) {
 		{"GET", nativeSRSPath + "/blob/" + strings.Repeat("a", 64)},
 	} {
 		w := do(t, h, route.method, route.path, "", "", lan)
-		if got := decodeResourceResponse[map[string]string](t, w, http.StatusForbidden); got["code"] != "panel_token_required" {
-			t.Fatalf("%s %s: %+v", route.method, route.path, got)
-		}
+		got := decodeResourceResponse[map[string]string](t, w, http.StatusForbidden)
+		require.Equal(t, "panel_token_required", got["code"], "%s %s: %+v", route.method, route.path, got)
 		w = do(t, h, route.method, route.path, "", "", "192.168.8.88:5000")
 		decodeResourceResponse[map[string]string](t, w, http.StatusUnauthorized)
 	}
-	if got := do(t, h, "GET", nativeSRSPath, "", "", lan); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != "[]" {
-		t.Fatalf("trusted-network status = %d %s", got.Code, got.Body)
-	}
+	gotStatus := do(t, h, "GET", nativeSRSPath, "", "", lan)
+	require.Equal(t, http.StatusOK, gotStatus.Code, "trusted-network status: %s", gotStatus.Body)
+	require.Equal(t, "[]", strings.TrimSpace(gotStatus.Body.String()), "trusted-network status")
 
 	cookie := loginPanelSession(t, h, routerOrigin)
 	for _, origin := range []string{"https://cross-origin.example", routerTLSOrigin} {
@@ -113,9 +112,7 @@ func TestNativeSRSManagementAuth(t *testing.T) {
 		r.Header.Set("Content-Type", "application/octet-stream")
 		r.AddCookie(cookie)
 		decodeResourceResponse[map[string]string](t, servePanelRequest(h, r), http.StatusForbidden)
-		if body.read {
-			t.Fatal("cross-origin request read its upload")
-		}
+		require.False(t, body.read, "cross-origin request read its upload")
 	}
 	r := httptest.NewRequest("POST", routerOrigin+nativeSRSPath+"/remote/refresh", nil)
 	r.AddCookie(cookie)
@@ -126,9 +123,8 @@ func TestNativeSRSManagementAuth(t *testing.T) {
 	r.Header.Set("Content-Type", "application/octet-stream")
 	r.Header.Set("Origin", routerOrigin)
 	r.AddCookie(cookie)
-	if got := decodeResourceResponse[map[string]string](t, servePanelRequest(h, r), http.StatusOK); got["digest"] != fmt.Sprintf("%x", sha256.Sum256([]byte("file"))) {
-		t.Fatalf("session stage returned %+v", got)
-	}
+	sessionStage := decodeResourceResponse[map[string]string](t, servePanelRequest(h, r), http.StatusOK)
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("file"))), sessionStage["digest"], "session stage returned %+v", sessionStage)
 }
 
 func TestNativeSRSYAMLAndBinaryRestore(t *testing.T) {
@@ -137,9 +133,8 @@ func TestNativeSRSYAMLAndBinaryRestore(t *testing.T) {
 	data := []byte{'S', 'R', 'S', 3, 0xff, 0, '\n'}
 	stage := resourceResponse[map[string]string](t, h, resourceRequest(nativeSRSPath+"/stage", "application/octet-stream", bytes.NewReader(data), s.Token), http.StatusOK)
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
-	if stage["digest"] != digest || len(original.cfg.NativeRuleSets) != 0 {
-		t.Fatalf("stage should return the digest without applying: %+v", stage)
-	}
+	require.Equal(t, digest, stage["digest"], "stage should return the digest without applying: %+v", stage)
+	require.Empty(t, original.cfg.NativeRuleSets, "stage should return the digest without applying: %+v", stage)
 	const id = "private-source"
 	const url = "https://example.com/raw/rules.srs?private-query-token=example"
 	source := model.NativeRuleSet{ID: id, Name: "Private list", Digest: digest, URL: url}
@@ -147,49 +142,42 @@ func TestNativeSRSYAMLAndBinaryRestore(t *testing.T) {
 	cfg.NativeRuleSets = []model.NativeRuleSet{source}
 	cfg.Groups = []model.Group{{Name: "Routing", Target: model.TargetDirect, NativeRuleSets: []string{id}}}
 	draft, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := do(t, h, "PUT", "/api/config", string(draft), s.Token, lan); got.Code != http.StatusOK {
-		t.Fatalf("apply staged file: %d %s", got.Code, got.Body)
-	}
+	require.NoError(t, err)
+	applied := do(t, h, "PUT", "/api/config", string(draft), s.Token, lan)
+	require.Equal(t, http.StatusOK, applied.Code, "apply staged file: %s", applied.Body)
 
 	yaml := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "native_rule_sets") ||
-		strings.Contains(redacted.Body.String(), digest) || strings.Contains(redacted.Body.String(), "private-query-token") {
-		t.Fatalf("redacted backup exposed source or group reference: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted backup: %s", redacted.Body)
+	require.NotContains(t, redacted.Body.String(), "native_rule_sets", "redacted backup exposed source or group reference")
+	require.NotContains(t, redacted.Body.String(), digest, "redacted backup exposed source or group reference")
+	require.NotContains(t, redacted.Body.String(), "private-query-token", "redacted backup exposed source or group reference")
 	path := nativeSRSPath + "/blob/" + digest
 	// A separate clean router must be able to preview the metadata before its matching blob is staged.
 	clean, restored := nativeSRSTestServer(t)
 	cleanHandler := clean.Handler()
 	imported := previewYAMLBackup(t, cleanHandler, yaml, clean.Token)
-	if !slices.Equal(imported.NativeRuleSets, []model.NativeRuleSet{source}) ||
-		len(imported.Groups) != 1 || !slices.Equal(imported.Groups[0].NativeRuleSets, []string{id}) {
-		t.Fatalf("preview lost metadata or group ref: %+v", imported)
-	}
+	require.Equal(t, []model.NativeRuleSet{source}, imported.NativeRuleSets, "preview lost metadata: %+v", imported)
+	require.Len(t, imported.Groups, 1, "preview lost group ref: %+v", imported)
+	require.Equal(t, []string{id}, imported.Groups[0].NativeRuleSets, "preview lost group ref: %+v", imported)
 	draft, err = json.Marshal(imported)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	missing := do(t, cleanHandler, "PUT", "/api/config", string(draft), clean.Token, lan)
-	if missing.Code != http.StatusUnprocessableEntity || strings.Contains(missing.Body.String(), restored.dir) || !strings.Contains(missing.Body.String(), "upload or fetch it again") || len(restored.cfg.NativeRuleSets) != 0 {
-		t.Fatalf("missing blob must not apply or expose the storage path: %d %s", missing.Code, missing.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, missing.Code, "missing blob must not apply: %s", missing.Body)
+	require.NotContains(t, missing.Body.String(), restored.dir, "missing blob must not expose the storage path")
+	require.Contains(t, missing.Body.String(), "upload or fetch it again", "missing blob error")
+	require.Empty(t, restored.cfg.NativeRuleSets, "missing blob must not apply")
 	backup := do(t, h, "GET", path, "", s.Token, lan)
-	if backup.Code != http.StatusOK || !bytes.Equal(backup.Body.Bytes(), data) ||
-		backup.Header().Get("Content-Type") != "application/octet-stream" || backup.Header().Get("Cache-Control") != "no-store" ||
-		backup.Header().Get("Content-Disposition") != `attachment; filename="`+digest+`.srs"` {
-		t.Fatalf("binary backup: %d %v %x", backup.Code, backup.Header(), backup.Body.Bytes())
-	}
+	require.Equal(t, http.StatusOK, backup.Code, "binary backup headers %v", backup.Header())
+	require.Equal(t, data, backup.Body.Bytes(), "binary backup payload")
+	require.Equal(t, "application/octet-stream", backup.Header().Get("Content-Type"), "binary backup Content-Type")
+	require.Equal(t, "no-store", backup.Header().Get("Cache-Control"), "binary backup Cache-Control")
+	require.Equal(t, `attachment; filename="`+digest+`.srs"`, backup.Header().Get("Content-Disposition"), "binary backup Content-Disposition")
 	staged := resourceResponse[map[string]string](t, cleanHandler, resourceRequest(nativeSRSPath+"/stage", "application/octet-stream", bytes.NewReader(backup.Body.Bytes()), clean.Token), http.StatusOK)
-	if staged["digest"] != digest {
-		t.Fatalf("restored file digest = %+v, want %s", staged, digest)
-	}
-	if got := do(t, cleanHandler, "PUT", "/api/config", string(draft), clean.Token, lan); got.Code != http.StatusOK || !slices.Equal(restored.cfg.NativeRuleSets, []model.NativeRuleSet{source}) {
-		t.Fatalf("apply restored file: %d %s", got.Code, got.Body)
-	}
+	require.Equal(t, digest, staged["digest"], "restored file digest = %+v", staged)
+	restoredPut := do(t, cleanHandler, "PUT", "/api/config", string(draft), clean.Token, lan)
+	require.Equal(t, http.StatusOK, restoredPut.Code, "apply restored file: %s", restoredPut.Body)
+	require.Equal(t, []model.NativeRuleSet{source}, restored.cfg.NativeRuleSets, "apply restored file")
 }
 
 func TestNativeSRSURLRefreshAndStatus(t *testing.T) {
@@ -198,9 +186,9 @@ func TestNativeSRSURLRefreshAndStatus(t *testing.T) {
 	const sourceURL = "https://example.com/raw/rules.srs?private-query-token=example"
 	r := resourceRequest(nativeSRSPath+"/stage", "application/json; charset=utf-8", strings.NewReader(`{"url":"`+sourceURL+`"}`), s.Token)
 	got := resourceResponse[map[string]string](t, h, r, http.StatusOK)
-	if got["digest"] != fmt.Sprintf("%x", sha256.Sum256([]byte("remote rule set"))) || d.fetchURL != sourceURL || d.applyCalls != 0 {
-		t.Fatalf("URL staging response = %+v, apply count = %d", got, d.applyCalls)
-	}
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("remote rule set"))), got["digest"], "URL staging response = %+v", got)
+	require.Equal(t, sourceURL, d.fetchURL)
+	require.Zero(t, d.applyCalls)
 
 	d.statuses = []daemon.NativeSRSStatus{
 		{ID: "remote", ActiveDigest: got["digest"], ActiveRuleCount: 7, PendingDigest: strings.Repeat("a", 64), CheckedAt: 1710000000, ActiveAt: 1709999999},
@@ -208,25 +196,29 @@ func TestNativeSRSURLRefreshAndStatus(t *testing.T) {
 	}
 	const refresh = nativeSRSPath + "/remote/refresh"
 	d.err = fmt.Errorf("%w: /private/storage/config.yaml", daemon.ErrConfigNotSaved)
-	if w := do(t, h, "POST", refresh, "", s.Token, lan); w.Code != http.StatusNoContent || w.Body.Len() != 0 {
-		t.Fatalf("active but unsaved refresh: %d %s", w.Code, w.Body)
-	}
+	w := do(t, h, "POST", refresh, "", s.Token, lan)
+	require.Equal(t, http.StatusNoContent, w.Code, "active but unsaved refresh: %s", w.Body)
+	require.Empty(t, w.Body.Bytes(), "active but unsaved refresh")
 	d.err = nil
-	if w := do(t, h, "POST", refresh, "", s.Token, lan); w.Code != http.StatusNoContent || w.Body.Len() != 0 {
-		t.Fatalf("pending refresh: %d %s", w.Code, w.Body)
-	}
+	w = do(t, h, "POST", refresh, "", s.Token, lan)
+	require.Equal(t, http.StatusNoContent, w.Code, "pending refresh: %s", w.Body)
+	require.Empty(t, w.Body.Bytes(), "pending refresh")
 	d.err = fmt.Errorf("%w: /private/storage/config.yaml", daemon.ErrNativeSRSActivationBlocked)
-	if got := decodeResourceResponse[map[string]string](t, do(t, h, "POST", refresh, "", s.Token, lan), http.StatusConflict); got["error"] != daemon.ErrNativeSRSActivationBlocked.Error() {
-		t.Fatalf("blocked refresh response = %+v", got)
-	}
+	blocked := decodeResourceResponse[map[string]string](t, do(t, h, "POST", refresh, "", s.Token, lan), http.StatusConflict)
+	require.Equal(t, daemon.ErrNativeSRSActivationBlocked.Error(), blocked["error"], "blocked refresh response = %+v", blocked)
 	d.err = nil
 	status := decodeResourceResponse[[]map[string]any](t, do(t, h, "GET", nativeSRSPath, "", s.Token, lan), http.StatusOK)
-	if len(status) != 2 || len(status[0]) != 6 || status[0]["id"] != "remote" || status[0]["active_digest"] != got["digest"] ||
-		status[0]["active_rule_count"] != float64(7) || status[0]["pending_digest"] != strings.Repeat("a", 64) ||
-		status[0]["checked_at"] != float64(1710000000) || status[0]["active_at"] != float64(1709999999) ||
-		len(status[1]) != 1 || status[1]["id"] != "inactive" {
-		t.Fatalf("status wire shape = %+v", status)
-	}
+	require.Equal(t, []map[string]any{
+		{
+			"id":                "remote",
+			"active_digest":     got["digest"],
+			"active_rule_count": float64(7),
+			"pending_digest":    strings.Repeat("a", 64),
+			"checked_at":        float64(1710000000),
+			"active_at":         float64(1709999999),
+		},
+		{"id": "inactive"},
+	}, status, "status wire shape")
 	decodeResourceResponse[map[string]string](t, do(t, h, "POST", refresh, `{}`, s.Token, lan), http.StatusBadRequest)
 	decodeResourceResponse[map[string]string](t, do(t, h, "POST", nativeSRSPath+"/staged-only/refresh", "", s.Token, lan), http.StatusNotFound)
 }
@@ -239,9 +231,7 @@ func TestNativeSRSBodyLimitsAndDiagnostics(t *testing.T) {
 	r := resourceRequest(stage, "application/octet-stream", body, s.Token)
 	r.ContentLength = resourceexchange.MaxNativeSRSBytes + 1
 	resourceError(t, h, r, http.StatusRequestEntityTooLarge)
-	if body.read {
-		t.Fatal("advertised oversized upload was read")
-	}
+	require.False(t, body.read, "advertised oversized upload was read")
 	oversized := io.MultiReader(strings.NewReader(strings.Repeat("x", resourceexchange.MaxNativeSRSBytes)), strings.NewReader("x"))
 	resourceError(t, h, resourceRequest(stage, "application/octet-stream", oversized, s.Token), http.StatusRequestEntityTooLarge)
 	trailing := io.MultiReader(strings.NewReader(`{"url":"https://example.com/file.srs"}`), strings.NewReader(strings.Repeat(" ", 8<<10)))
@@ -262,24 +252,17 @@ func TestNativeSRSBodyLimitsAndDiagnostics(t *testing.T) {
 	} {
 		d.err = fmt.Errorf("%s: %w", secret, tc.err)
 		response := resourceResponse[map[string]string](t, h, resourceRequest(stage, "application/json", strings.NewReader(`{"url":"https://example.com/secret"}`), s.Token), tc.status)
-		if response["error"] != tc.want {
-			t.Fatalf("error response = %+v, want %q", response, tc.want)
-		}
+		require.Equal(t, tc.want, response["error"], "error response = %+v", response)
 	}
 	d.err = &os.PathError{Op: "open", Path: secret, Err: os.ErrPermission}
 	digest := strings.Repeat("a", 64)
 	blob := nativeSRSPath + "/blob/" + digest
-	if got := decodeResourceResponse[map[string]string](t, do(t, h, "GET", blob, "", s.Token, lan), http.StatusInternalServerError); got["error"] != "could not read native SRS backup" {
-		t.Fatalf("unsafe backup error: %+v", got)
-	}
+	backupErr := decodeResourceResponse[map[string]string](t, do(t, h, "GET", blob, "", s.Token, lan), http.StatusInternalServerError)
+	require.Equal(t, "could not read native SRS backup", backupErr["error"], "unsafe backup error: %+v", backupErr)
 	d.err = nil
 	decodeResourceResponse[map[string]string](t, do(t, h, "GET", blob, "", s.Token, lan), http.StatusNotFound)
 	file, err := os.Create(filepath.Join(d.dir, digest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := errors.Join(file.Truncate(resourceexchange.MaxNativeSRSBytes+1), file.Close()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, errors.Join(file.Truncate(resourceexchange.MaxNativeSRSBytes+1), file.Close()))
 	decodeResourceResponse[map[string]string](t, do(t, h, "GET", blob, "", s.Token, lan), http.StatusInternalServerError)
 }

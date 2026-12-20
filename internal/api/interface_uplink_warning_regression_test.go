@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestInterfaceUplinkWarningProjection(t *testing.T) {
@@ -72,19 +73,12 @@ func TestInterfaceUplinkWarningProjection(t *testing.T) {
 		"route-leaf": firmwareFamily,
 	}
 	wantAliases := map[string]bool{"wan-alt": true, "wan-alt-later": true, "backup-old": true, "backup-new": true}
-	if !maps.Equal(warnings, wantWarnings) {
-		t.Errorf("warnings = %v, want %v", warnings, wantWarnings)
-	}
-	if !maps.Equal(manual, wantManual) {
-		t.Errorf("manual WAN warnings = %v, want %v", manual, wantManual)
-	}
-	if !maps.Equal(aliases, wantAliases) {
-		t.Errorf("WAN aliases = %v, want %v", aliases, wantAliases)
-	}
+	assert.Equal(t, wantWarnings, warnings, "warnings")
+	assert.Equal(t, wantManual, manual, "manual WAN warnings")
+	assert.Equal(t, wantAliases, aliases, "WAN aliases")
 	// Clearing the caller's warning snapshot must not affect firmware input
 	// or the separate manual exclusions that govern DNS tunnel eligibility.
 	clear(warnings)
-	if !maps.Equal(detected, originalDetected) || !maps.Equal(manual, wantManual) {
-		t.Errorf("clearing warnings changed firmware input or manual exclusions: detected=%v manual=%v", detected, manual)
-	}
+	assert.Equal(t, originalDetected, detected, "clearing warnings changed firmware input")
+	assert.Equal(t, wantManual, manual, "clearing warnings changed manual exclusions")
 }

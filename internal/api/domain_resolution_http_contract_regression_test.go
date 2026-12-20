@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type domainResolutionHTTPFake struct {
@@ -68,9 +69,8 @@ func TestDomainResolutionHTTPContractRegression(t *testing.T) {
 			fake := &domainResolutionHTTPFake{refresh: func(ctx context.Context, names []string, preview bool) (daemon.DomainStatus, error) {
 				calls++
 				callCtx, callErr = ctx, ctx.Err()
-				if !slices.Equal(names, tc.names) || preview != tc.preview {
-					t.Errorf("refresh arguments = %q, %t; want %q, %t", names, preview, tc.names, tc.preview)
-				}
+				assert.Equal(t, tc.names, names, "refresh names")
+				assert.Equal(t, tc.preview, preview, "refresh preview")
 				if tc.backendErr != nil {
 					return daemon.DomainStatus{}, tc.backendErr
 				}
@@ -101,30 +101,29 @@ func TestDomainResolutionHTTPContractRegression(t *testing.T) {
 			start := time.Now()
 			s.resolveDomains(w, req)
 			end := time.Now()
-			if w.Code != tc.code {
-				t.Fatalf("resolve status = %d, want %d: %s", w.Code, tc.code, w.Body)
+			require.Equal(t, tc.code, w.Code, "resolve body: %s", w.Body)
+			wantCalls := 1
+			if tc.names == nil {
+				wantCalls = 0
 			}
-			if tc.names == nil && calls != 0 || tc.names != nil && calls != 1 {
-				t.Fatalf("unexpected refresh calls = %d for status %d and names %q", calls, tc.code, tc.names)
-			}
+			require.Equal(t, wantCalls, calls, "refresh calls for status %d and names %q", tc.code, tc.names)
 			if calls == 1 {
 				deadline, ok := callCtx.Deadline()
-				if !ok || deadline.Before(start.Add(30*time.Second)) || deadline.After(end.Add(30*time.Second)) {
-					t.Errorf("refresh deadline = %v, want 30 seconds from admission", deadline)
+				if assert.True(t, ok, "refresh deadline missing") {
+					assert.False(t, deadline.Before(start.Add(30*time.Second)), "refresh deadline = %v, want 30 seconds from admission", deadline)
+					assert.False(t, deadline.After(end.Add(30*time.Second)), "refresh deadline = %v, want 30 seconds from admission", deadline)
 				}
 				var wantErr error
 				if tc.canceled {
 					wantErr = context.Canceled
 				}
-				if callErr != wantErr || callCtx.Err() != context.Canceled {
-					t.Errorf("refresh context error during/after operation = %v/%v, want %v/canceled", callErr, callCtx.Err(), wantErr)
-				}
+				assert.Equal(t, wantErr, callErr, "refresh context error during operation")
+				assert.Equal(t, context.Canceled, callCtx.Err(), "refresh context error after operation")
 			}
 			if tc.message != "" {
 				var got map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got["error"] != tc.message {
-					t.Fatalf("resolve response = %q, want only error %q", w.Body, tc.message)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "resolve response = %q", w.Body)
+				require.Equal(t, map[string]string{"error": tc.message}, got, "resolve response = %q", w.Body)
 				return
 			}
 			var got struct {
@@ -137,21 +136,21 @@ func TestDomainResolutionHTTPContractRegression(t *testing.T) {
 				WrittenAt   string              `json:"written_at"`
 				Application string              `json:"application"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Records) != 1 {
-				t.Fatalf("invalid resolve report: %s", w.Body)
-			}
-			if got.Records[0].Name != "a.test" || got.Records[0].Source != "resolved" {
-				t.Fatalf("invalid resolve record: %+v", got.Records[0])
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "invalid resolve report: %s", w.Body)
+			require.Len(t, got.Records, 1, "invalid resolve report: %s", w.Body)
+			require.Equal(t, "a.test", got.Records[0].Name, "invalid resolve record: %+v", got.Records[0])
+			require.Equal(t, "resolved", got.Records[0].Source, "invalid resolve record: %+v", got.Records[0])
 			if tc.preview {
-				if got.Application != "preview" || got.Conflicts == nil || len(got.Conflicts) != 0 ||
-					got.Limited || got.WrittenAt != "0001-01-01T00:00:00Z" {
-					t.Fatalf("invalid preview report: %s", w.Body)
-				}
-			} else if got.Application != "files_written_reload_pending" || !got.Limited ||
-				got.WrittenAt != "2026-02-03T04:05:06Z" || len(got.Conflicts) != 1 ||
-				!slices.Equal(got.Conflicts["a.test"], []string{"rule-a", "rule-b"}) {
-				t.Fatalf("invalid applied report: %s", w.Body)
+				require.Equal(t, "preview", got.Application, "invalid preview report: %s", w.Body)
+				require.NotNil(t, got.Conflicts, "invalid preview report: %s", w.Body)
+				require.Empty(t, got.Conflicts, "invalid preview report: %s", w.Body)
+				require.False(t, got.Limited, "invalid preview report: %s", w.Body)
+				require.Equal(t, "0001-01-01T00:00:00Z", got.WrittenAt, "invalid preview report: %s", w.Body)
+			} else {
+				require.Equal(t, "files_written_reload_pending", got.Application, "invalid applied report: %s", w.Body)
+				require.True(t, got.Limited, "invalid applied report: %s", w.Body)
+				require.Equal(t, "2026-02-03T04:05:06Z", got.WrittenAt, "invalid applied report: %s", w.Body)
+				require.Equal(t, map[string][]string{"a.test": {"rule-a", "rule-b"}}, got.Conflicts, "invalid applied report: %s", w.Body)
 			}
 		})
 	}

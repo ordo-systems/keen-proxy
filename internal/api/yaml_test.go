@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -24,48 +25,36 @@ func TestYAMLExportBeforeStartup(t *testing.T) {
 	s := &Server{D: daemon.New(daemon.Options{}), Token: "secret"}
 	for _, path := range []string{"/api/config/yaml", "/api/config/yaml?redacted=1"} {
 		w := do(t, s.Handler(), "GET", path, "", s.Token, lan)
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Content-Disposition") != "" {
-			t.Fatalf("%s: expected startup error, got %d %s", path, w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "%s: expected startup error: %s", path, w.Body)
+		require.Empty(t, w.Header().Get("Content-Disposition"), "%s: expected startup error: %s", path, w.Body)
 	}
 }
 
 func TestYAMLPreviewAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()
-	if w := do(t, h, "GET", "/api/config/yaml", "", "", lan); w.Code != http.StatusUnauthorized {
-		t.Fatal(w.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, do(t, h, "GET", "/api/config/yaml", "", "", lan).Code)
 	w := do(t, h, "POST", "/api/config/import", `{"yaml":"{}"}`, "secret", lan)
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	if d.applied != nil {
-		t.Fatal("preview applied")
-	}
+	require.Equal(t, 200, w.Code, "body: %s", w.Body.String())
+	require.Nil(t, d.applied, "preview applied")
 	var c map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
-		t.Fatal(err)
-	}
-	if c["schema_version"] != float64(1) {
-		t.Fatal(c)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &c))
+	require.Equal(t, float64(1), c["schema_version"], "decoded: %v", c)
 	w = do(t, h, "POST", "/api/config/import", `{"yaml":"{}\n---\n{}"}`, "secret", lan)
-	if w.Code != 400 {
-		t.Fatal(w.Code)
-	}
+	require.Equal(t, 400, w.Code)
 	w = do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if w.Code != http.StatusOK || w.Header().Get("Content-Disposition") != `attachment; filename="keenproxy-backup.yaml"` ||
-		w.Header().Get("Content-Type") != "application/yaml; charset=utf-8" || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("download: %d %v", w.Code, w.Header())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "download: %v", w.Header())
+	require.Equal(t, `attachment; filename="keenproxy-backup.yaml"`, w.Header().Get("Content-Disposition"), "download: %v", w.Header())
+	require.Equal(t, "application/yaml; charset=utf-8", w.Header().Get("Content-Type"), "download: %v", w.Header())
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "download: %v", w.Header())
 	var wire model.Config
-	if err := yaml.Unmarshal(w.Body.Bytes(), &wire); err != nil || wire.SchemaVersion != 2 || wire.Groups == nil || len(wire.Groups) != 0 {
-		t.Fatalf("empty portable backup: version=%d groups=%#v (%v)", wire.SchemaVersion, wire.Groups, err)
-	}
-	if restored := previewYAMLBackup(t, h, w, s.Token); restored.SchemaVersion != 1 || len(restored.Groups) != 0 {
-		t.Fatalf("empty backup preview: version=%d groups=%v", restored.SchemaVersion, restored.Groups)
-	}
+	require.NoError(t, yaml.Unmarshal(w.Body.Bytes(), &wire), "empty portable backup")
+	require.Equal(t, 2, wire.SchemaVersion, "empty portable backup")
+	require.NotNil(t, wire.Groups, "empty portable backup")
+	require.Empty(t, wire.Groups, "empty portable backup")
+	restored := previewYAMLBackup(t, h, w, s.Token)
+	require.Equal(t, 1, restored.SchemaVersion, "empty backup preview")
+	require.Empty(t, restored.Groups, "empty backup preview")
 }
 
 func TestPortableYAMLPreviewWithVersionLast(t *testing.T) {
@@ -79,17 +68,15 @@ schema_version: 2
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, yamlImportRequest(strings.NewReader(backup), s.Token))
 	var draft model.Config
-	if err := json.Unmarshal(w.Body.Bytes(), &draft); w.Code != http.StatusOK || err != nil {
-		t.Fatalf("portable preview = %d %s (%v)", w.Code, w.Body, err)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "portable preview: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &draft), "portable preview: %s", w.Body)
 	want := []model.Group{
 		{Name: "Office", Target: "direct", Entries: []string{"office.test"}},
 		{Name: "Lab", Target: "direct", Entries: []string{"lab.test"}},
 	}
-	if draft.SchemaVersion != 1 || !reflect.DeepEqual(draft.Groups, want) || d.applyCalls != 0 {
-		t.Errorf("portable preview = version %d, groups %+v, Apply calls %d; want version 1, groups %+v, no Apply",
-			draft.SchemaVersion, draft.Groups, d.applyCalls, want)
-	}
+	assert.Equal(t, 1, draft.SchemaVersion, "portable preview schema version")
+	assert.Equal(t, want, draft.Groups, "portable preview groups")
+	assert.Zero(t, d.applyCalls, "portable preview should not call Apply")
 }
 
 func TestPortableYAMLRoundTrip(t *testing.T) {
@@ -114,50 +101,47 @@ groups:
 	h := source.Handler()
 	legacyPreview := httptest.NewRecorder()
 	h.ServeHTTP(legacyPreview, yamlImportRequest(strings.NewReader(legacy), source.Token))
-	if legacyPreview.Code != http.StatusOK || d.applyCalls != 0 {
-		t.Fatalf("legacy preview: %d %s, apply calls=%d", legacyPreview.Code, legacyPreview.Body, d.applyCalls)
-	}
+	require.Equal(t, http.StatusOK, legacyPreview.Code, "legacy preview: %s", legacyPreview.Body)
+	require.Zero(t, d.applyCalls, "legacy preview apply calls")
 	// A save failure can leave the entire new revision live.
 	d.afterApply = func(*model.Config) error { return daemon.ErrConfigNotSaved }
-	if w := do(t, h, http.MethodPut, "/api/config", legacyPreview.Body.String(), source.Token, lan); w.Code != http.StatusOK {
-		t.Fatalf("apply legacy preview: %d %s", w.Code, w.Body)
-	}
-	if w := do(t, h, http.MethodPost, "/api/config/import", `{"yaml":"schema_version: 2\ngroups: []"}`, source.Token, lan); w.Code != http.StatusOK {
-		t.Fatalf("preview a different draft: %d %s", w.Code, w.Body)
-	}
+	w := do(t, h, http.MethodPut, "/api/config", legacyPreview.Body.String(), source.Token, lan)
+	require.Equal(t, http.StatusOK, w.Code, "apply legacy preview: %s", w.Body)
+	w = do(t, h, http.MethodPost, "/api/config/import", `{"yaml":"schema_version: 2\ngroups: []"}`, source.Token, lan)
+	require.Equal(t, http.StatusOK, w.Code, "preview a different draft: %s", w.Body)
 	backup := do(t, h, http.MethodGet, "/api/config/yaml", "", source.Token, lan)
 	var wire model.Config
-	if err := yaml.Unmarshal(backup.Body.Bytes(), &wire); backup.Code != http.StatusOK || err != nil || wire.SchemaVersion != 2 ||
-		len(wire.Groups) != 3 || wire.Groups[0].Name != "mixed" || wire.Groups[1].Name != "geo-block" || wire.Groups[2].Name != "empty" {
-		t.Fatalf("download did not embed applied groups in order: %d %s (%v)", backup.Code, backup.Body, err)
-	}
-	if d.cfg.SchemaVersion != 1 || d.applyCalls != 1 {
-		t.Fatalf("export changed applied config: version=%d apply calls=%d", d.cfg.SchemaVersion, d.applyCalls)
-	}
+	require.Equal(t, http.StatusOK, backup.Code, "download: %s", backup.Body)
+	require.NoError(t, yaml.Unmarshal(backup.Body.Bytes(), &wire), "download: %s", backup.Body)
+	require.Equal(t, 2, wire.SchemaVersion, "download schema version")
+	require.Len(t, wire.Groups, 3, "download groups")
+	require.Equal(t, "mixed", wire.Groups[0].Name, "download group order")
+	require.Equal(t, "geo-block", wire.Groups[1].Name, "download group order")
+	require.Equal(t, "empty", wire.Groups[2].Name, "download group order")
+	require.Equal(t, 1, d.cfg.SchemaVersion, "export changed applied config")
+	require.Equal(t, 1, d.applyCalls, "export changed applied config")
 
 	target, fresh := newServer()
 	h = target.Handler()
 	preview := httptest.NewRecorder()
 	h.ServeHTTP(preview, yamlImportRequest(bytes.NewReader(backup.Body.Bytes()), target.Token))
 	var restored model.Config
-	if err := json.Unmarshal(preview.Body.Bytes(), &restored); preview.Code != http.StatusOK || err != nil || restored.SchemaVersion != 1 ||
-		!reflect.DeepEqual(restored.Groups, d.cfg.Groups) || !slices.Equal(restored.NDMSProfiles, d.cfg.NDMSProfiles) {
-		t.Fatalf("portable preview lost rules or profile mappings: %d %s (%v)", preview.Code, preview.Body, err)
-	}
-	if restored.API.TLSCertFile != "/etc/panel/cert.pem" || restored.API.TLSKeyFile != "/etc/panel/key.pem" {
-		t.Fatalf("portable preview lost TLS paths: %s", preview.Body)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "portable preview: %s", preview.Body)
+	require.NoError(t, json.Unmarshal(preview.Body.Bytes(), &restored), "portable preview: %s", preview.Body)
+	require.Equal(t, 1, restored.SchemaVersion, "portable preview schema version")
+	require.Equal(t, d.cfg.Groups, restored.Groups, "portable preview lost rules")
+	require.Equal(t, d.cfg.NDMSProfiles, restored.NDMSProfiles, "portable preview lost profile mappings")
+	require.Equal(t, "/etc/panel/cert.pem", restored.API.TLSCertFile, "portable preview lost TLS cert path: %s", preview.Body)
+	require.Equal(t, "/etc/panel/key.pem", restored.API.TLSKeyFile, "portable preview lost TLS key path: %s", preview.Body)
 	redacted := do(t, source.Handler(), http.MethodGet, "/api/config/yaml?redacted=1", "", source.Token, lan)
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "/etc/panel/") {
-		t.Fatalf("redacted export exposed TLS paths: %d %s", redacted.Code, redacted.Body)
-	}
-	if fresh.applyCalls != 0 || len(fresh.cfg.Groups) != 0 {
-		t.Fatal("portable preview changed the live configuration")
-	}
-	if w := do(t, h, http.MethodPut, "/api/config", preview.Body.String(), target.Token, lan); w.Code != http.StatusOK ||
-		fresh.applyCalls != 1 || !reflect.DeepEqual(fresh.cfg.Groups, d.cfg.Groups) {
-		t.Fatalf("apply portable preview: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
+	require.NotContains(t, redacted.Body.String(), "/etc/panel/", "redacted export exposed TLS paths")
+	require.Zero(t, fresh.applyCalls, "portable preview changed the live configuration")
+	require.Empty(t, fresh.cfg.Groups, "portable preview changed the live configuration")
+	w = do(t, h, http.MethodPut, "/api/config", preview.Body.String(), target.Token, lan)
+	require.Equal(t, http.StatusOK, w.Code, "apply portable preview: %s", w.Body)
+	require.Equal(t, 1, fresh.applyCalls, "apply portable preview")
+	require.Equal(t, d.cfg.Groups, fresh.cfg.Groups, "apply portable preview")
 }
 
 func TestPortableYAMLRejectsInvalidInput(t *testing.T) {
@@ -188,9 +172,9 @@ func TestPortableYAMLRejectsInvalidInput(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, yamlImportRequest(strings.NewReader(tt.yaml), s.Token))
-			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tt.want) || d.applyCalls != 0 {
-				t.Fatalf("expected rejection mentioning %q: %d %s, apply calls=%d", tt.want, w.Code, w.Body, d.applyCalls)
-			}
+			require.Equal(t, http.StatusBadRequest, w.Code, "expected rejection mentioning %q: %s", tt.want, w.Body)
+			require.Contains(t, w.Body.String(), tt.want)
+			require.Zero(t, d.applyCalls)
 		})
 	}
 }
@@ -199,41 +183,36 @@ func TestAdditionalLANInterfacesAPIAndBackup(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()
 	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"lan: {interface: br0, additional_interfaces: [guest-private, nwg0]}"}`, "secret", lan)
-	if preview.Code != http.StatusOK || d.applied != nil {
-		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "preview: %s", preview.Body)
+	require.Nil(t, d.applied)
 	configJSON := preview.Body.String()
-	if w := do(t, h, "POST", "/api/config/validate", configJSON, "secret", lan); w.Code != http.StatusOK {
-		t.Fatalf("validate: %d %s", w.Code, w.Body)
-	}
-	if w := do(t, h, "PUT", "/api/config", configJSON, "secret", lan); w.Code != http.StatusOK {
-		t.Fatalf("apply: %d %s", w.Code, w.Body)
-	}
+	w := do(t, h, "POST", "/api/config/validate", configJSON, "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "validate: %s", w.Body)
+	w = do(t, h, "PUT", "/api/config", configJSON, "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "apply: %s", w.Body)
 	want := []string{"guest-private", "nwg0"}
 	current := do(t, h, "GET", "/api/config", "", "secret", lan)
 	var cfg model.Config
-	if err := json.Unmarshal(current.Body.Bytes(), &cfg); current.Code != http.StatusOK || err != nil || !slices.Equal(cfg.LAN.AdditionalInterfaces, want) {
-		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
-	}
+	require.Equal(t, http.StatusOK, current.Code, "GET: %s", current.Body)
+	require.NoError(t, json.Unmarshal(current.Body.Bytes(), &cfg), "GET: %s", current.Body)
+	require.Equal(t, want, []string(cfg.LAN.AdditionalInterfaces))
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
 	restored := previewYAMLBackup(t, h, backup, s.Token)
-	if !slices.Equal(restored.LAN.AdditionalInterfaces, want) {
-		t.Fatalf("full backup additional interfaces: %v", restored.LAN.AdditionalInterfaces)
-	}
+	require.Equal(t, want, []string(restored.LAN.AdditionalInterfaces), "full backup additional interfaces")
 	support := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if raw := support.Body.String(); support.Code != http.StatusOK || strings.Contains(raw, want[0]) ||
-		strings.Contains(raw, want[1]) || strings.Contains(raw, "br0") ||
-		!strings.Contains(raw, "interface:2") || !strings.Contains(raw, "interface:3") {
-		t.Fatalf("support export: %d %s", support.Code, support.Body)
-	}
+	raw := support.Body.String()
+	require.Equal(t, http.StatusOK, support.Code, "support export: %s", support.Body)
+	require.NotContains(t, raw, want[0], "support export")
+	require.NotContains(t, raw, want[1], "support export")
+	require.NotContains(t, raw, "br0", "support export")
+	require.Contains(t, raw, "interface:2", "support export")
+	require.Contains(t, raw, "interface:3", "support export")
 	bad := do(t, h, "PUT", "/api/config", `{"lan":{"interface":"br0,br1"}}`, "secret", lan)
-	if bad.Code != http.StatusUnprocessableEntity || !slices.Equal(d.Config().LAN.AdditionalInterfaces, want) {
-		t.Fatalf("bad scalar changed live config: %d %s", bad.Code, bad.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, bad.Code, "bad scalar: %s", bad.Body)
+	require.Equal(t, want, []string(d.Config().LAN.AdditionalInterfaces), "bad scalar changed live config")
 	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"interface":"br0","additional_interfaces":[]}}`, "secret", lan)
-	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_interfaces") {
-		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
-	}
+	require.Equal(t, http.StatusOK, cleared.Code, "clear: %s", cleared.Body)
+	require.NotContains(t, cleared.Body.String(), "additional_interfaces")
 }
 
 func TestAdditionalWANsAPIAndBackup(t *testing.T) {
@@ -241,12 +220,10 @@ func TestAdditionalWANsAPIAndBackup(t *testing.T) {
 	h := s.Handler()
 	const primary = " primary-wan+ "
 	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"lan: {wan: '`+primary+`', additional_wans: [backup-wan, policy-wan]}"}`, s.Token, lan)
-	if preview.Code != http.StatusOK || d.applied != nil {
-		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
-	}
-	if w := do(t, h, "PUT", "/api/config", preview.Body.String(), s.Token, lan); w.Code != http.StatusOK {
-		t.Fatalf("apply: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "preview: %s", preview.Body)
+	require.Nil(t, d.applied)
+	w := do(t, h, "PUT", "/api/config", preview.Body.String(), s.Token, lan)
+	require.Equal(t, http.StatusOK, w.Code, "apply: %s", w.Body)
 	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
 	want := []string{"backup-wan", "policy-wan"}
 	var got struct {
@@ -255,10 +232,10 @@ func TestAdditionalWANsAPIAndBackup(t *testing.T) {
 			More []string `json:"additional_wans"`
 		} `json:"lan"`
 	}
-	if err := json.Unmarshal(current.Body.Bytes(), &got); current.Code != http.StatusOK || err != nil ||
-		got.LAN.WAN != primary || !slices.Equal(got.LAN.More, want) {
-		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
-	}
+	require.Equal(t, http.StatusOK, current.Code, "GET: %s", current.Body)
+	require.NoError(t, json.Unmarshal(current.Body.Bytes(), &got), "GET: %s", current.Body)
+	require.Equal(t, primary, got.LAN.WAN)
+	require.Equal(t, want, got.LAN.More)
 
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
 	var support struct {
@@ -267,31 +244,28 @@ func TestAdditionalWANsAPIAndBackup(t *testing.T) {
 			More []string `yaml:"additional_wans"`
 		} `yaml:"lan"`
 	}
-	if err := yaml.Unmarshal(redacted.Body.Bytes(), &support); redacted.Code != http.StatusOK || err != nil ||
-		support.LAN.WAN != "interface:2" || !slices.Equal(support.LAN.More, []string{"interface:3", "interface:4"}) ||
-		strings.Contains(redacted.Body.String(), "-wan") {
-		t.Fatalf("support export: %d %s (%v)", redacted.Code, redacted.Body, err)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "support export: %s", redacted.Body)
+	require.NoError(t, yaml.Unmarshal(redacted.Body.Bytes(), &support), "support export: %s", redacted.Body)
+	require.Equal(t, "interface:2", support.LAN.WAN)
+	require.Equal(t, []string{"interface:3", "interface:4"}, support.LAN.More)
+	require.NotContains(t, redacted.Body.String(), "-wan")
 	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
 	restored := previewYAMLBackup(t, h, backup, s.Token)
-	if restored.LAN.WAN != primary || !slices.Equal(restored.LAN.AdditionalWANs, want) {
-		t.Fatalf("portable backup after redaction lost WANs: %+v", restored.LAN)
-	}
+	require.Equal(t, primary, restored.LAN.WAN, "portable backup after redaction lost WANs: %+v", restored.LAN)
+	require.Equal(t, want, []string(restored.LAN.AdditionalWANs), "portable backup after redaction lost WANs: %+v", restored.LAN)
 
 	bad := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[null]}}`, s.Token, lan)
-	if bad.Code != http.StatusUnprocessableEntity || !strings.Contains(bad.Body.String(), "lan.additional_wans[0]") ||
-		d.cfg.LAN.WAN != primary || !slices.Equal(d.cfg.LAN.AdditionalWANs, want) {
-		t.Fatalf("null entry applied: %d %s", bad.Code, bad.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, bad.Code, "null entry applied: %s", bad.Body)
+	require.Contains(t, bad.Body.String(), "lan.additional_wans[0]")
+	require.Equal(t, primary, d.cfg.LAN.WAN)
+	require.Equal(t, want, []string(d.cfg.LAN.AdditionalWANs))
 	bad = do(t, h, "PUT", "/api/config", `{"lan":{"wan":["ppp0"]}}`, s.Token, lan)
-	if bad.Code != http.StatusBadRequest || d.cfg.LAN.WAN != primary {
-		t.Fatalf("WAN accepted as array: %d %s", bad.Code, bad.Body)
-	}
+	require.Equal(t, http.StatusBadRequest, bad.Code, "WAN accepted as array: %s", bad.Body)
+	require.Equal(t, primary, d.cfg.LAN.WAN)
 	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[]}}`, s.Token, lan)
-	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_wans") ||
-		!strings.Contains(cleared.Body.String(), `"wan":""`) {
-		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
-	}
+	require.Equal(t, http.StatusOK, cleared.Code, "clear: %s", cleared.Body)
+	require.NotContains(t, cleared.Body.String(), "additional_wans")
+	require.Contains(t, cleared.Body.String(), `"wan":""`)
 }
 
 func TestLANConfirmationsAreNotPortable(t *testing.T) {
@@ -300,44 +274,40 @@ func TestLANConfirmationsAreNotPortable(t *testing.T) {
 	const name = "private-lan"
 	digest := strings.Repeat("ab", 32)
 	cfg, err := model.Parse([]byte("lan: {interface: " + name + ", confirmed_lans: {" + name + ": " + digest + "}}"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d.cfg = cfg
 	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
-	if current.Code != http.StatusOK || !strings.Contains(current.Body.String(), `"confirmed_lans":{"`+name+`":"`+digest+`"}`) {
-		t.Fatalf("full configuration lost confirmation: %d %s", current.Code, current.Body)
-	}
+	require.Equal(t, http.StatusOK, current.Code, "full configuration: %s", current.Body)
+	require.Contains(t, current.Body.String(), `"confirmed_lans":{"`+name+`":"`+digest+`"}`, "full configuration lost confirmation")
 
 	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
-	if backup.Code != http.StatusOK || !strings.Contains(backup.Body.String(), "strict_ingress: true") ||
-		strings.Contains(backup.Body.String(), "confirmed_lans") || strings.Contains(backup.Body.String(), digest) {
-		t.Fatalf("portable backup did not drop confirmation and require strict ingress: %d %s", backup.Code, backup.Body)
-	}
+	require.Equal(t, http.StatusOK, backup.Code, "portable backup: %s", backup.Body)
+	require.Contains(t, backup.Body.String(), "strict_ingress: true", "portable backup did not require strict ingress")
+	require.NotContains(t, backup.Body.String(), "confirmed_lans", "portable backup did not drop confirmation")
+	require.NotContains(t, backup.Body.String(), digest, "portable backup did not drop confirmation")
 	restored, err := json.Marshal(previewYAMLBackup(t, h, backup, s.Token))
-	if err != nil || !bytes.Contains(restored, []byte(`"strict_ingress":true`)) || bytes.Contains(restored, []byte(`"confirmed_lans"`)) {
-		t.Fatalf("portable preview lost strict ingress or introduced confirmation: %s (%v)", restored, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(restored), `"strict_ingress":true`, "portable preview lost strict ingress")
+	require.NotContains(t, string(restored), `"confirmed_lans"`, "portable preview introduced confirmation")
 
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
-	if redacted.Code != http.StatusOK || !strings.Contains(redacted.Body.String(), "redacted: true") ||
-		strings.Contains(redacted.Body.String(), "confirmed_lans") || strings.Contains(redacted.Body.String(), name) ||
-		strings.Contains(redacted.Body.String(), digest) {
-		t.Fatalf("support YAML exposed confirmation: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "support YAML: %s", redacted.Body)
+	require.Contains(t, redacted.Body.String(), "redacted: true")
+	require.NotContains(t, redacted.Body.String(), "confirmed_lans", "support YAML exposed confirmation")
+	require.NotContains(t, redacted.Body.String(), name, "support YAML exposed confirmation")
+	require.NotContains(t, redacted.Body.String(), digest, "support YAML exposed confirmation")
 
 	for _, header := range []string{"", "schema_version: 2\ngroups: []\n"} {
 		injected := httptest.NewRecorder()
 		h.ServeHTTP(injected, yamlImportRequest(strings.NewReader(header+"lan: {interface: "+name+", confirmed_lans: {"+name+": "+digest+"}}"), s.Token))
-		if injected.Code != http.StatusBadRequest || !strings.Contains(injected.Body.String(), "lan.confirmed_lans") ||
-			strings.Contains(injected.Body.String(), digest) || d.applied != nil {
-			t.Fatalf("portable preview accepted or exposed injected confirmation: %d %s", injected.Code, injected.Body)
-		}
+		require.Equal(t, http.StatusBadRequest, injected.Code, "portable preview accepted injected confirmation: %s", injected.Body)
+		require.Contains(t, injected.Body.String(), "lan.confirmed_lans")
+		require.NotContains(t, injected.Body.String(), digest, "portable preview exposed injected confirmation")
+		require.Nil(t, d.applied)
 	}
 	again := do(t, h, "GET", "/api/config", "", s.Token, lan)
-	if again.Code != http.StatusOK || again.Body.String() != current.Body.String() {
-		t.Fatalf("exports or preview changed the live configuration: %d %s", again.Code, again.Body)
-	}
+	require.Equal(t, http.StatusOK, again.Code, "exports or preview changed the live configuration: %s", again.Body)
+	require.Equal(t, current.Body.String(), again.Body.String(), "exports or preview changed the live configuration")
 }
 
 type previousDraftDaemon struct {
@@ -392,20 +362,30 @@ func TestPreviousConfigFiltersLANConfirmations(t *testing.T) {
 			s.D = dd
 			w := do(t, s.Handler(), "GET", "/api/config/previous", "", s.Token, lan)
 			var draft model.Config
-			if err := json.Unmarshal(w.Body.Bytes(), &draft); err != nil || w.Code != http.StatusOK ||
-				draft.LAN.Interface != "br0" || !slices.Equal(draft.LAN.AdditionalInterfaces, []string{"br1"}) ||
-				!maps.Equal(draft.LAN.ConfirmedLANs, tc.want) || draft.LAN.StrictIngress != tc.wantStrict {
-				t.Fatalf("previous draft LAN did not retain only current grants: %d %s (%v)", w.Code, w.Body, err)
+			require.Equal(t, http.StatusOK, w.Code, "previous draft: %s", w.Body)
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &draft), "previous draft: %s", w.Body)
+			require.Equal(t, "br0", draft.LAN.Interface)
+			require.Equal(t, []string{"br1"}, []string(draft.LAN.AdditionalInterfaces))
+			if len(tc.want) == 0 {
+				require.Empty(t, draft.LAN.ConfirmedLANs)
+			} else {
+				require.Equal(t, tc.want, draft.LAN.ConfirmedLANs)
 			}
-			if draft.Revision != wantRevision || dd.configReads != 1 {
-				t.Fatalf("draft revision = %q after %d live reads, want %q from one live snapshot", draft.Revision, dd.configReads, wantRevision)
-			}
-			if previous.Revision != "" || previous.LAN.StrictIngress || !maps.Equal(previous.LAN.ConfirmedLANs, stored) {
-				t.Fatalf("previous snapshot changed: revision=%q LAN=%+v", previous.Revision, previous.LAN)
-			}
-			if d.applyCalls != 0 || (d.cfg != nil && (d.cfg.Revision != wantRevision || d.cfg.LAN.StrictIngress ||
-				!maps.Equal(d.cfg.LAN.ConfirmedLANs, tc.grants))) {
-				t.Fatal("reading previous draft changed the live configuration")
+			require.Equal(t, tc.wantStrict, draft.LAN.StrictIngress)
+			require.Equal(t, wantRevision, draft.Revision)
+			require.Equal(t, 1, dd.configReads, "want one live snapshot read")
+			require.Empty(t, previous.Revision, "previous snapshot changed")
+			require.False(t, previous.LAN.StrictIngress, "previous snapshot changed")
+			require.Equal(t, stored, previous.LAN.ConfirmedLANs, "previous snapshot changed")
+			require.Zero(t, d.applyCalls, "reading previous draft changed the live configuration")
+			if d.cfg != nil {
+				require.Equal(t, wantRevision, d.cfg.Revision, "reading previous draft changed the live configuration")
+				require.False(t, d.cfg.LAN.StrictIngress, "reading previous draft changed the live configuration")
+				if len(tc.grants) == 0 {
+					require.Empty(t, d.cfg.LAN.ConfirmedLANs, "reading previous draft changed the live configuration")
+				} else {
+					require.Equal(t, tc.grants, d.cfg.LAN.ConfirmedLANs, "reading previous draft changed the live configuration")
+				}
 			}
 		})
 	}
@@ -416,61 +396,48 @@ func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	h := s.Handler()
 	const resolver = "192.168.37.53"
 	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"dns: {bypass_sources: [`+resolver+`]}"}`, "secret", lan)
-	if preview.Code != http.StatusOK || d.applied != nil || !strings.Contains(preview.Body.String(), `"bypass_sources":["`+resolver+`"]`) {
-		t.Fatalf("preview: %d %s, applied=%v", preview.Code, preview.Body, d.applied != nil)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "preview: %s", preview.Body)
+	require.Nil(t, d.applied)
+	require.Contains(t, preview.Body.String(), `"bypass_sources":["`+resolver+`"]`)
 	applied := do(t, h, "PUT", "/api/config", preview.Body.String(), "secret", lan)
-	if applied.Code != http.StatusOK || !strings.Contains(applied.Body.String(), `"bypass_sources":["`+resolver+`"]`) {
-		t.Fatalf("apply: %d %s", applied.Code, applied.Body)
-	}
+	require.Equal(t, http.StatusOK, applied.Code, "apply: %s", applied.Body)
+	require.Contains(t, applied.Body.String(), `"bypass_sources":["`+resolver+`"]`)
 	bad := do(t, h, "PUT", "/api/config", `{"dns":{"bypass_sources":["192.168.37.0/24"]}}`, "secret", lan)
-	if bad.Code != http.StatusUnprocessableEntity || !strings.Contains(bad.Body.String(), "dns.bypass_sources[0]") {
-		t.Fatalf("invalid apply: %d %s", bad.Code, bad.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, bad.Code, "invalid apply: %s", bad.Body)
+	require.Contains(t, bad.Body.String(), "dns.bypass_sources[0]")
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), resolver) {
-		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
+	require.NotContains(t, redacted.Body.String(), resolver)
 	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
 	cfg := previewYAMLBackup(t, h, full, s.Token)
-	if got := cfg.DNS.BypassSources; len(got) != 1 || got[0] != resolver {
-		t.Fatalf("bypass sources in backup = %v", got)
-	}
+	require.Equal(t, []string{resolver}, cfg.DNS.BypassSources, "bypass sources in backup")
 	cleared := do(t, h, "PUT", "/api/config", `{"dns":{"bypass_sources":[]}}`, "secret", lan)
-	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "bypass_sources") {
-		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
-	}
+	require.Equal(t, http.StatusOK, cleared.Code, "clear: %s", cleared.Body)
+	require.NotContains(t, cleared.Body.String(), "bypass_sources")
 }
 
 func TestFakeIPGroupApplyAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()
 	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"intercept: {mode: tproxy}\ngroups: [{name: Work, target: direct, fake_ip: true, entries: [work.example]}]"}`, "secret", lan)
-	if preview.Code != http.StatusOK || d.applied != nil {
-		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "preview: %s", preview.Body)
+	require.Nil(t, d.applied)
 	applied := do(t, h, "PUT", "/api/config", preview.Body.String(), "secret", lan)
-	if applied.Code != http.StatusOK {
-		t.Fatalf("apply: %d %s", applied.Code, applied.Body)
-	}
+	require.Equal(t, http.StatusOK, applied.Code, "apply: %s", applied.Body)
 	var response struct {
 		Groups []model.Group              `json:"groups"`
 		DNS    map[string]json.RawMessage `json:"dns"`
 	}
-	if err := json.Unmarshal(applied.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if len(response.Groups) != 1 || !response.Groups[0].FakeIP || response.DNS["fake_ip"] != nil {
-		t.Fatalf("incorrect API FakeIP placement: %s", applied.Body)
-	}
+	require.NoError(t, json.Unmarshal(applied.Body.Bytes(), &response))
+	require.Len(t, response.Groups, 1, "incorrect API FakeIP placement: %s", applied.Body)
+	require.True(t, response.Groups[0].FakeIP, "incorrect API FakeIP placement: %s", applied.Body)
+	require.Nil(t, response.DNS["fake_ip"], "incorrect API FakeIP placement: %s", applied.Body)
 	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if cfg := previewYAMLBackup(t, h, full, s.Token); !slices.Equal(cfg.FakeIPNames(), []string{"work.example"}) {
-		t.Fatalf("backup lost FakeIP selection: %v", cfg.FakeIPNames())
-	}
+	cfg := previewYAMLBackup(t, h, full, s.Token)
+	require.Equal(t, []string{"work.example"}, cfg.FakeIPNames(), "backup lost FakeIP selection")
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if redacted.Code != http.StatusOK || !strings.Contains(redacted.Body.String(), "fake_ip: true") {
-		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
+	require.Contains(t, redacted.Body.String(), "fake_ip: true")
 }
 
 func TestSupportExportRemovesURLSecrets(t *testing.T) {
@@ -481,13 +448,9 @@ func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	d.cfg.Failover.URL = "https://health.example/health-token"
 	d.cfg.OpenWrtScope = &model.OpenWrtScope{Ingress: "work-test", Group: "Work", DNSUpstream: "udp://10.77.0.53"}
 	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatal(w.Code)
-	}
+	require.Equal(t, 200, w.Code)
 	for _, v := range []string{"private-token", "geo-token", "health-token", "openwrt_scope", "10.77.0.53", "work-test"} {
-		if strings.Contains(w.Body.String(), v) {
-			t.Fatal("secret leaked", v)
-		}
+		require.NotContains(t, w.Body.String(), v, "secret leaked")
 	}
 }
 
@@ -500,31 +463,25 @@ func TestSupportExportClearsSubscriptionUserAgent(t *testing.T) {
 	}}
 	h := s.Handler()
 	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if full.Code != http.StatusOK || !strings.Contains(full.Body.String(), identity) {
-		t.Fatalf("full backup lost subscription User-Agent: %d %s", full.Code, full.Body)
-	}
+	require.Equal(t, http.StatusOK, full.Code, "full backup: %s", full.Body)
+	require.Contains(t, full.Body.String(), identity, "full backup lost subscription User-Agent")
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if redacted.Code != http.StatusOK {
-		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
 	body := redacted.Body.String()
 	for _, private := range []string{identity, "user_agent", "private-token"} {
-		if strings.Contains(body, private) {
-			t.Fatalf("redacted export contains %q: %s", private, body)
-		}
+		require.NotContains(t, body, private, "redacted export contains %q", private)
 	}
 	support := readYAMLExportConfig(t, strings.TrimPrefix(body, yamlSupport))
-	if len(support.Subscriptions) != 1 || support.Subscriptions[0].UserAgent != "" || support.Subscriptions[0].URL != "REDACTED" {
-		t.Fatalf("redacted subscription = %+v", support.Subscriptions)
-	}
+	require.Len(t, support.Subscriptions, 1, "redacted subscription = %+v", support.Subscriptions)
+	require.Empty(t, support.Subscriptions[0].UserAgent, "redacted subscription = %+v", support.Subscriptions)
+	require.Equal(t, "REDACTED", support.Subscriptions[0].URL, "redacted subscription = %+v", support.Subscriptions)
 	live := d.Config().Subscriptions
-	if len(live) != 1 || live[0].UserAgent != identity || live[0].URL != d.cfg.Subscriptions[0].URL {
-		t.Fatalf("redacted export mutated the active subscription: %+v", live)
-	}
+	require.Len(t, live, 1, "redacted export mutated the active subscription: %+v", live)
+	require.Equal(t, identity, live[0].UserAgent, "redacted export mutated the active subscription: %+v", live)
+	require.Equal(t, d.cfg.Subscriptions[0].URL, live[0].URL, "redacted export mutated the active subscription: %+v", live)
 	after := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if after.Code != http.StatusOK || !strings.Contains(after.Body.String(), identity) {
-		t.Fatalf("redacted export changed the full backup: %d %s", after.Code, after.Body)
-	}
+	require.Equal(t, http.StatusOK, after.Code, "redacted export changed the full backup: %s", after.Body)
+	require.Contains(t, after.Body.String(), identity, "redacted export changed the full backup")
 }
 
 func TestInterceptionBypassYAMLBackupAndRedaction(t *testing.T) {
@@ -538,23 +495,17 @@ func TestInterceptionBypassYAMLBackupAndRedaction(t *testing.T) {
 	}}
 	d.cfg.InterceptionBypass = want
 	full := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
-	if restored := previewYAMLBackup(t, h, full, s.Token); !reflect.DeepEqual(restored.InterceptionBypass, want) {
-		t.Errorf("backup bypass rules = %+v; want %+v", restored.InterceptionBypass, want)
-	}
+	restored := previewYAMLBackup(t, h, full, s.Token)
+	assert.Equal(t, want, restored.InterceptionBypass, "backup bypass rules")
 
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
-	if redacted.Code != http.StatusOK {
-		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
 	for _, private := range []string{"interception_bypass", name, iface, source, destination} {
-		if strings.Contains(redacted.Body.String(), private) {
-			t.Errorf("redacted export contains %q", private)
-		}
+		assert.NotContains(t, redacted.Body.String(), private, "redacted export contains %q", private)
 	}
 	after := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
-	if after.Code != http.StatusOK || !bytes.Equal(after.Body.Bytes(), full.Body.Bytes()) {
-		t.Fatal("redacted export changed the restorable backup")
-	}
+	require.Equal(t, http.StatusOK, after.Code, "redacted export changed the restorable backup")
+	require.Equal(t, full.Body.Bytes(), after.Body.Bytes(), "redacted export changed the restorable backup")
 }
 
 func TestRedactedYAMLOmitsAmneziaWGSecrets(t *testing.T) {
@@ -569,38 +520,25 @@ func TestRedactedYAMLOmitsAmneziaWGSecrets(t *testing.T) {
 	d.cfg.Connections = []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}
 	h := s.Handler()
 	plain := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if plain.Code != 200 {
-		t.Fatal(plain.Code, plain.Body.String())
-	}
+	require.Equal(t, 200, plain.Code, "body: %s", plain.Body.String())
 	for _, secret := range []string{privateKey, psk, hpk, endpoint} {
-		if !strings.Contains(plain.Body.String(), secret) {
-			t.Fatalf("fixture did not retain %s", secret)
-		}
+		require.Contains(t, plain.Body.String(), secret, "fixture did not retain %s", secret)
 	}
 	w := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, 200, w.Code, "body: %s", w.Body.String())
 	body := w.Body.String()
 	for _, secret := range []string{privateKey, psk, hpk, endpoint} {
-		if strings.Contains(body, secret) {
-			t.Fatalf("redacted YAML leaked %s", secret)
-		}
+		require.NotContains(t, body, secret, "redacted YAML leaked %s", secret)
 	}
-	if !strings.Contains(body, "redacted: true") || !strings.Contains(body, "type: amneziawg") {
-		t.Fatalf("redacted export lost connection identity: %s", body)
-	}
-	if w.Header().Get("Content-Disposition") != `attachment; filename="keenproxy-support-redacted.yaml"` {
-		t.Fatalf("support download: %v", w.Header())
-	}
+	require.Contains(t, body, "redacted: true", "redacted export lost marker")
+	require.Contains(t, body, "type: amneziawg", "redacted export lost connection identity")
+	require.Equal(t, `attachment; filename="keenproxy-support-redacted.yaml"`, w.Header().Get("Content-Disposition"), "support download: %v", w.Header())
 	rejected := httptest.NewRecorder()
 	h.ServeHTTP(rejected, yamlImportRequest(strings.NewReader(body), s.Token))
-	if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), "redacted") || d.applyCalls != 0 {
-		t.Fatalf("support YAML was not rejected by its marker: %d %s", rejected.Code, rejected.Body)
-	}
-	if d.cfg.Connections[0].AmneziaWG != profile {
-		t.Fatal("export mutated the live profile")
-	}
+	require.Equal(t, http.StatusBadRequest, rejected.Code, "support YAML was not rejected by its marker: %s", rejected.Body)
+	require.Contains(t, rejected.Body.String(), "redacted")
+	require.Zero(t, d.applyCalls)
+	require.Equal(t, profile, d.cfg.Connections[0].AmneziaWG, "export mutated the live profile")
 }
 
 func TestLocalPresetYAMLBackupAndRedaction(t *testing.T) {
@@ -612,16 +550,13 @@ func TestLocalPresetYAMLBackupAndRedaction(t *testing.T) {
 	h := s.Handler()
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
 	restored := previewYAMLBackup(t, h, backup, s.Token)
-	if len(restored.LocalPresets) != 1 || len(restored.LocalPresets[0].DisabledEntries) != 1 || restored.LocalPresets[0].DisabledEntries[0] != "internal-only.example" {
-		t.Fatalf("backup lost local preset: %+v", restored.LocalPresets)
-	}
+	require.Len(t, restored.LocalPresets, 1, "backup lost local preset: %+v", restored.LocalPresets)
+	require.Equal(t, []string{"internal-only.example"}, restored.LocalPresets[0].DisabledEntries, "backup lost local preset: %+v", restored.LocalPresets)
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "local_presets") || strings.Contains(redacted.Body.String(), "internal-only.example") {
-		t.Fatalf("unexpected redacted export: %d %s", redacted.Code, redacted.Body.String())
-	}
-	if len(d.cfg.LocalPresets) != 1 {
-		t.Fatal("redacted export changed applied configuration")
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "unexpected redacted export: %s", redacted.Body.String())
+	require.NotContains(t, redacted.Body.String(), "local_presets")
+	require.NotContains(t, redacted.Body.String(), "internal-only.example")
+	require.Len(t, d.cfg.LocalPresets, 1, "redacted export changed applied configuration")
 }
 
 func TestGeoSiteCatalogYAMLBackupAndRedaction(t *testing.T) {
@@ -630,16 +565,13 @@ func TestGeoSiteCatalogYAMLBackupAndRedaction(t *testing.T) {
 	d.cfg.GeoSiteURL = catalog
 	h := s.Handler()
 	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
-	if restored := previewYAMLBackup(t, h, backup, s.Token); restored.GeoSiteURL != catalog {
-		t.Fatal("backup lost the GeoSite registration")
-	}
+	restored := previewYAMLBackup(t, h, backup, s.Token)
+	require.Equal(t, catalog, restored.GeoSiteURL, "backup lost the GeoSite registration")
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "geosite_url") || strings.Contains(redacted.Body.String(), "private-catalog-token") {
-		t.Fatalf("unexpected redacted export: %d %s", redacted.Code, redacted.Body.String())
-	}
-	if d.cfg.GeoSiteURL != catalog {
-		t.Fatal("redacted export changed the applied catalog")
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "unexpected redacted export: %s", redacted.Body.String())
+	require.NotContains(t, redacted.Body.String(), "geosite_url")
+	require.NotContains(t, redacted.Body.String(), "private-catalog-token")
+	require.Equal(t, catalog, d.cfg.GeoSiteURL, "redacted export changed the applied catalog")
 }
 
 func TestLargeLocalPresetConfigEndpoints(t *testing.T) {
@@ -668,85 +600,68 @@ func TestLargeLocalPresetConfigEndpoints(t *testing.T) {
 	encode := func(v any) string {
 		t.Helper()
 		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return string(raw)
 	}
 	checkCopies := func(c *model.Config) {
 		t.Helper()
-		if c == nil || len(c.LocalPresets) != 1 || len(c.Groups) == 0 {
-			t.Fatal("missing local preset or copied group")
-		}
+		require.NotNil(t, c, "missing local preset or copied group")
+		require.Len(t, c.LocalPresets, 1, "missing local preset or copied group")
+		require.NotEmpty(t, c.Groups, "missing local preset or copied group")
 		p, g := c.LocalPresets[0], c.Groups[0]
-		if p.ID != preset.ID || p.Name != preset.Name || g.Name != preset.Name || g.Target != model.TargetDirect ||
-			!slices.Equal(p.Entries, entries) || !slices.Equal(g.Entries, entries) ||
-			!slices.Equal(p.DisabledEntries, preset.DisabledEntries) || !slices.Equal(g.DisabledEntries, preset.DisabledEntries) {
-			t.Fatal("local preset or group copy changed")
-		}
+		require.Equal(t, preset.ID, p.ID, "local preset or group copy changed")
+		require.Equal(t, preset.Name, p.Name, "local preset or group copy changed")
+		require.Equal(t, preset.Name, g.Name, "local preset or group copy changed")
+		require.Equal(t, model.TargetDirect, g.Target, "local preset or group copy changed")
+		require.Equal(t, entries, p.Entries, "local preset or group copy changed")
+		require.Equal(t, entries, g.Entries, "local preset or group copy changed")
+		require.Equal(t, preset.DisabledEntries, p.DisabledEntries, "local preset or group copy changed")
+		require.Equal(t, preset.DisabledEntries, g.DisabledEntries, "local preset or group copy changed")
 	}
 
 	body := encode(draft)
-	if len(body) <= 2<<20 || len(body) > daemon.MaxConfigJSONBytes {
-		t.Fatalf("fixture outside large Apply range: %d bytes", len(body))
-	}
+	require.Greater(t, len(body), 2<<20, "fixture outside large Apply range")
+	require.LessOrEqual(t, len(body), daemon.MaxConfigJSONBytes, "fixture outside large Apply range")
 	w := do(t, h, http.MethodPut, "/api/config", body, s.Token, lan)
-	if w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	checkCopies(d.applied)
 	applied := d.applied
 
 	w = do(t, h, http.MethodPost, "/api/presets/preview", encode(map[string]any{
 		"config": draft, "id": "steam", "target": model.TargetDirect,
 	}), s.Token, lan)
-	if w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	var preview struct {
 		Config *model.Config `json:"config"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &preview))
 	checkCopies(preview.Config)
-	if groups := preview.Config.Groups; len(groups) != 2 || groups[1].Preset == nil || groups[1].Preset.ID != "steam" {
-		t.Fatal("bundled preset wasn't previewed")
-	}
+	require.Len(t, preview.Config.Groups, 2, "bundled preset wasn't previewed")
+	require.NotNil(t, preview.Config.Groups[1].Preset, "bundled preset wasn't previewed")
+	require.Equal(t, "steam", preview.Config.Groups[1].Preset.ID, "bundled preset wasn't previewed")
 
 	w = do(t, h, http.MethodPost, "/api/dns/check", body, s.Token, lan)
 	var dns daemon.DNSCheck
-	if err := json.Unmarshal(w.Body.Bytes(), &dns); w.Code != http.StatusOK || err != nil || !dns.Demo {
-		t.Fatalf("DNS check: status %d, response %+v, error %v", w.Code, dns, err)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "DNS check: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dns), "DNS check: %s", w.Body)
+	require.True(t, dns.Demo, "DNS check: %+v", dns)
 
 	backup := do(t, h, http.MethodGet, "/api/config/yaml", "", s.Token, lan)
-	if backup.Code != http.StatusOK {
-		t.Fatal(backup.Code, backup.Body.String())
-	}
-	if backup.Body.Len() <= 2<<20 {
-		t.Fatalf("backup did not exceed the legacy JSON envelope: %d bytes", backup.Body.Len())
-	}
-	if backup.Body.Len() > 3<<20 {
-		t.Fatalf("large supported backup exceeds the panel budget: %d bytes", backup.Body.Len())
-	}
+	require.Equal(t, http.StatusOK, backup.Code, "body: %s", backup.Body.String())
+	require.Greater(t, backup.Body.Len(), 2<<20, "backup did not exceed the legacy JSON envelope")
+	require.LessOrEqual(t, backup.Body.Len(), 3<<20, "large supported backup exceeds the panel budget")
 	restore, untouched := newServer()
 	w = httptest.NewRecorder()
 	restore.Handler().ServeHTTP(w, yamlImportRequest(bytes.NewReader(backup.Body.Bytes()), restore.Token))
-	if w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	var restored model.Config
-	if err := json.Unmarshal(w.Body.Bytes(), &restored); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &restored))
 	checkCopies(&restored)
-	if untouched.applied != nil || len(untouched.cfg.LocalPresets) != 0 || len(untouched.cfg.Groups) != 0 {
-		t.Fatal("backup preview changed live config")
-	}
-	if d.applied != applied || len(d.cfg.Groups) != 1 {
-		t.Fatal("feature preview changed live config")
-	}
+	require.Nil(t, untouched.applied, "backup preview changed live config")
+	require.Empty(t, untouched.cfg.LocalPresets, "backup preview changed live config")
+	require.Empty(t, untouched.cfg.Groups, "backup preview changed live config")
+	require.Same(t, applied, d.applied, "feature preview changed live config")
+	require.Len(t, d.cfg.Groups, 1, "feature preview changed live config")
 }
 
 func TestYAMLRawImportBodyLimit(t *testing.T) {
@@ -771,15 +686,11 @@ func TestYAMLRawImportBodyLimit(t *testing.T) {
 				}
 				w := httptest.NewRecorder()
 				s.Handler().ServeHTTP(w, r)
-				if w.Code != tc.want {
-					t.Errorf("import of %d bytes: status %d, want %d: %s", tc.size, w.Code, tc.want, w.Body)
+				assert.Equal(t, tc.want, w.Code, "import of %d bytes: %s", tc.size, w.Body)
+				if mode == "declared" && tc.want == http.StatusRequestEntityTooLarge {
+					assert.Zero(t, body.reads, "oversized declared body was read")
 				}
-				if mode == "declared" && tc.want == http.StatusRequestEntityTooLarge && body.reads != 0 {
-					t.Error("oversized declared body was read")
-				}
-				if d.applyCalls != 0 {
-					t.Errorf("preview called Apply %d times", d.applyCalls)
-				}
+				assert.Zero(t, d.applyCalls, "preview called Apply")
 			})
 		}
 	}
@@ -796,7 +707,7 @@ func TestYAMLImportSerializesWithResourceExchangeBeforeReading(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("YAML import did not start reading")
+		require.Fail(t, "YAML import did not start reading")
 	}
 	for _, tc := range []struct{ path, media string }{
 		{"/api/config/import", "application/yaml"},
@@ -807,37 +718,30 @@ func TestYAMLImportSerializesWithResourceExchangeBeforeReading(t *testing.T) {
 		r := resourceRequest(tc.path, tc.media, unread, s.Token)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != http.StatusServiceUnavailable || unread.read || w.Header().Get("Connection") != "close" {
-			t.Fatalf("competing %s (%s): %d read=%t %v %s", tc.path, tc.media, w.Code, unread.read, w.Header(), w.Body)
-		}
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "competing %s (%s): %v %s", tc.path, tc.media, w.Header(), w.Body)
+		require.False(t, unread.read, "competing %s (%s): %v %s", tc.path, tc.media, w.Header(), w.Body)
+		require.Equal(t, "close", w.Header().Get("Connection"), "competing %s (%s): %v %s", tc.path, tc.media, w.Header(), w.Body)
 	}
 	unblock()
 	select {
 	case w := <-done:
-		if w.Code != http.StatusOK {
-			t.Fatalf("active YAML import: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "active YAML import: %s", w.Body)
 	case <-time.After(5 * time.Second):
-		t.Fatal("active YAML import did not finish")
+		require.Fail(t, "active YAML import did not finish")
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, yamlImportRequest(strings.NewReader("{}"), s.Token))
-	if w.Code != http.StatusOK {
-		t.Fatalf("YAML import did not release gate: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "YAML import did not release gate: %s", w.Body)
 }
 
 func previewYAMLBackup(t *testing.T, h http.Handler, backup *httptest.ResponseRecorder, token string) *model.Config {
 	t.Helper()
-	if backup.Code != http.StatusOK {
-		t.Fatalf("backup: %d %s", backup.Code, backup.Body)
-	}
+	require.Equal(t, http.StatusOK, backup.Code, "backup: %s", backup.Body)
 	preview := httptest.NewRecorder()
 	h.ServeHTTP(preview, yamlImportRequest(bytes.NewReader(backup.Body.Bytes()), token))
 	var restored model.Config
-	if err := json.Unmarshal(preview.Body.Bytes(), &restored); preview.Code != http.StatusOK || err != nil {
-		t.Fatalf("backup preview: %d %s (%v)", preview.Code, preview.Body, err)
-	}
+	require.Equal(t, http.StatusOK, preview.Code, "backup preview: %s", preview.Body)
+	require.NoError(t, json.Unmarshal(preview.Body.Bytes(), &restored), "backup preview: %s", preview.Body)
 	return &restored
 }
 
@@ -856,18 +760,10 @@ func TestRedactedYAMLAliasesNetworkNames(t *testing.T) {
 	}
 	d.cfg.LAN.AdditionalInterfaces = []string{"br-wan"}
 	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
-	if w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body.String())
-	}
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	body := w.Body.String()
-	if strings.Contains(body, "br-wan") {
-		t.Fatalf("redacted YAML leaked network name: %s", body)
-	}
-	if !strings.Contains(body, "network:") {
-		t.Fatalf("redacted YAML did not alias network name: %s", body)
-	}
+	require.NotContains(t, body, "br-wan", "redacted YAML leaked network name")
+	require.Contains(t, body, "network:", "redacted YAML did not alias network name")
 	backup := do(t, s.Handler(), "GET", "/api/config/yaml", "", "secret", lan)
-	if !strings.Contains(backup.Body.String(), "br-wan") {
-		t.Fatalf("backup lost network name: %s", backup.Body.String())
-	}
+	require.Contains(t, backup.Body.String(), "br-wan", "backup lost network name")
 }

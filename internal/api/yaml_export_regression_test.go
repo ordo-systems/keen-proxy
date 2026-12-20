@@ -5,11 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -129,38 +130,36 @@ func TestYAMLExportRegression(t *testing.T) {
 				if tc.filename == support {
 					var found bool
 					raw, found = strings.CutPrefix(raw, yamlSupport)
-					if !found {
-						t.Fatalf("support warning/marker missing at start: %.120q", raw)
-					}
+					require.True(t, found, "support warning/marker missing at start: %.120q", raw)
 				}
-				if got := readYAMLExportConfig(t, raw); !reflect.DeepEqual(got, *tc.want) {
-					t.Errorf("export differs from expected configuration:\n%s", raw)
-				}
+				assert.Equal(t, *tc.want, readYAMLExportConfig(t, raw), "export differs from expected configuration:\n%s", raw)
 			})
 		}
 	})
 	after := yamlExportTestRequest(h, http.MethodGet, "/api/config", "", true)
-	if before.Code != http.StatusOK || after.Code != http.StatusOK || after.Body.String() != before.Body.String() {
-		t.Fatal("export modified the applied configuration")
-	}
+	require.Equal(t, http.StatusOK, before.Code, "export modified the applied configuration")
+	require.Equal(t, http.StatusOK, after.Code, "export modified the applied configuration")
+	require.Equal(t, before.Body.String(), after.Body.String(), "export modified the applied configuration")
 
 	t.Run("empty", func(t *testing.T) {
 		h := yamlExportTestHandler(&model.Config{SchemaVersion: 1})
 		raw := requireYAMLDownload(t, yamlExportTestRequest(h, http.MethodGet, yamlDownload, "", true), backup)
 		got := readYAMLExportConfig(t, raw)
-		if got.SchemaVersion != 2 || got.Groups == nil || len(got.Groups) != 0 || got.LAN.StrictIngress {
-			t.Fatalf("empty backup: version=%d, groups=%#v, strict=%t", got.SchemaVersion, got.Groups, got.LAN.StrictIngress)
-		}
+		require.Equal(t, 2, got.SchemaVersion, "empty backup")
+		require.NotNil(t, got.Groups, "empty backup")
+		require.Empty(t, got.Groups, "empty backup")
+		require.False(t, got.LAN.StrictIngress, "empty backup")
 		w := yamlExportTestRequest(h, http.MethodPost, "/api/config/import", raw, true)
 		var draft model.Config
-		if err := json.Unmarshal(w.Body.Bytes(), &draft); w.Code != http.StatusOK || err != nil || draft.SchemaVersion != 1 {
-			t.Fatalf("portable restore preview: %d %s (%v)", w.Code, w.Body, err)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "portable restore preview: %s", w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &draft), "portable restore preview: %s", w.Body)
+		require.Equal(t, 1, draft.SchemaVersion, "portable restore preview")
 		raw = requireYAMLDownload(t, yamlExportTestRequest(h, http.MethodGet, yamlDownload+"?redacted=1", "", true), support)
 		got = readYAMLExportConfig(t, strings.TrimPrefix(raw, yamlSupport))
-		if got.NDMSPolicy != "" || got.LAN.Interface != "" || got.LAN.WAN != "" || got.LAN.StrictIngress {
-			t.Fatalf("empty fields acquired support aliases or strict ingress:\n%s", raw)
-		}
+		require.Empty(t, got.NDMSPolicy, "empty fields acquired support aliases:\n%s", raw)
+		require.Empty(t, got.LAN.Interface, "empty fields acquired support aliases:\n%s", raw)
+		require.Empty(t, got.LAN.WAN, "empty fields acquired support aliases:\n%s", raw)
+		require.False(t, got.LAN.StrictIngress, "empty fields acquired strict ingress:\n%s", raw)
 		w = yamlExportTestRequest(h, http.MethodPost, "/api/config/import", raw, true)
 		requireYAMLExportError(t, w, http.StatusBadRequest, "field redacted not found")
 	})
@@ -197,9 +196,8 @@ func TestYAMLExportLimitsRegression(t *testing.T) {
 	} {
 		w := yamlExportTestRequest(h, http.MethodGet, yamlDownload+tc.query, "", true)
 		raw := requireYAMLDownload(t, w, tc.filename)
-		if !strings.Contains(raw, largeName) || !strings.Contains(raw, "name: last-group") {
-			t.Fatalf("large export was truncated: %d bytes", len(raw))
-		}
+		require.Contains(t, raw, largeName, "large export was truncated: %d bytes", len(raw))
+		require.Contains(t, raw, "name: last-group", "large export was truncated: %d bytes", len(raw))
 		w = yamlExportTestRequest(h, http.MethodPost, "/api/config/import", raw, true)
 		requireYAMLExportError(t, w, http.StatusRequestEntityTooLarge, "YAML configuration exceeds 3 MiB")
 	}
@@ -226,10 +224,10 @@ func yamlExportTestRequest(h http.Handler, method, path, body string, authorized
 func requireYAMLDownload(t *testing.T, w *httptest.ResponseRecorder, filename string) string {
 	t.Helper()
 	header := w.Result().Header
-	if w.Code != http.StatusOK || header.Get("Content-Type") != "application/yaml; charset=utf-8" ||
-		header.Get("Cache-Control") != "no-store" || header.Get("Content-Disposition") != `attachment; filename="`+filename+`"` {
-		t.Fatalf("download %q: status=%d headers=%v", filename, w.Code, header)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "download %q: headers=%v", filename, header)
+	require.Equal(t, "application/yaml; charset=utf-8", header.Get("Content-Type"), "download %q: headers=%v", filename, header)
+	require.Equal(t, "no-store", header.Get("Cache-Control"), "download %q: headers=%v", filename, header)
+	require.Equal(t, `attachment; filename="`+filename+`"`, header.Get("Content-Disposition"), "download %q: headers=%v", filename, header)
 	return w.Body.String()
 }
 
@@ -237,10 +235,12 @@ func requireYAMLExportError(t *testing.T, w *httptest.ResponseRecorder, code int
 	t.Helper()
 	header := w.Result().Header
 	var body struct{ Error string }
-	if err := json.Unmarshal(w.Body.Bytes(), &body); w.Code != code || err != nil || !strings.Contains(body.Error, message) ||
-		header.Get("Content-Type") != "application/json; charset=utf-8" || header.Get("Content-Disposition") != "" {
-		t.Errorf("want error %d containing %q, got %d %v %.140s", code, message, w.Code, header, w.Body)
+	assert.Equal(t, code, w.Code, "want error %d containing %q, got %d %v %.140s", code, message, w.Code, header, w.Body)
+	if assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), "want error %d containing %q, got %d %v %.140s", code, message, w.Code, header, w.Body) {
+		assert.Contains(t, body.Error, message)
 	}
+	assert.Equal(t, "application/json; charset=utf-8", header.Get("Content-Type"))
+	assert.Empty(t, header.Get("Content-Disposition"))
 }
 
 func readYAMLExportConfig(t *testing.T, raw string) model.Config {
@@ -248,12 +248,8 @@ func readYAMLExportConfig(t *testing.T, raw string) model.Config {
 	var c model.Config
 	d := yaml.NewDecoder(strings.NewReader(raw))
 	d.KnownFields(true)
-	if err := d.Decode(&c); err != nil {
-		t.Fatalf("expected a configuration document: %v", err)
-	}
+	require.NoError(t, d.Decode(&c), "expected a configuration document")
 	var extra yaml.Node
-	if err := d.Decode(&extra); err != io.EOF {
-		t.Fatalf("expected exactly one configuration document; extra decode returned %v", err)
-	}
+	require.ErrorIs(t, d.Decode(&extra), io.EOF, "expected exactly one configuration document")
 	return c
 }

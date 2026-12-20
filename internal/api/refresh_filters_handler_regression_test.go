@@ -6,12 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/filterlist"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Reuse the optional-feature fake; no filter manager is attached.
@@ -40,10 +41,10 @@ func TestRefreshFiltersHandlerContract(t *testing.T) {
 			Demo    bool   `json:"demo"`
 			Message string `json:"message"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-			w.Code != http.StatusOK || !got.Demo || got.Message != "Demo: list downloads are disabled" {
-			t.Fatalf("demo refresh = %d %s, want 200 with the demo message", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "demo refresh body: %s", w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "demo refresh body: %s", w.Body)
+		require.True(t, got.Demo, "demo refresh body: %s", w.Body)
+		require.Equal(t, "Demo: list downloads are disabled", got.Message, "demo refresh body: %s", w.Body)
 	})
 
 	const failure = "synthetic refresh failure"
@@ -62,12 +63,12 @@ func TestRefreshFiltersHandlerContract(t *testing.T) {
 			d.refresh = func(ctx context.Context) error {
 				calls++
 				refreshContext = ctx
-				if ctx == nil {
-					t.Fatal("backend received a nil refresh context")
-				}
-				if deadline, ok := ctx.Deadline(); !ok ||
-					deadline.Before(start.Add(2*time.Minute)) || deadline.After(time.Now().Add(2*time.Minute)) {
-					t.Errorf("refresh deadline = %v, present = %t; want two minutes after request start", deadline, ok)
+				require.NotNil(t, ctx, "backend received a nil refresh context")
+				deadline, ok := ctx.Deadline()
+				assert.True(t, ok, "refresh deadline present; want two minutes after request start")
+				if ok {
+					assert.False(t, deadline.Before(start.Add(2*time.Minute)), "refresh deadline = %v; want two minutes after request start", deadline)
+					assert.False(t, deadline.After(time.Now().Add(2*time.Minute)), "refresh deadline = %v; want two minutes after request start", deadline)
 				}
 				if tt.err != nil {
 					return tt.err
@@ -77,30 +78,23 @@ func TestRefreshFiltersHandlerContract(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			(&Server{D: d}).refreshFilters(w, httptest.NewRequest(http.MethodPost, path, nil))
-			if calls != 1 {
-				t.Errorf("backend refresh calls = %d, want 1", calls)
-			}
-			if refreshContext == nil {
-				t.Fatal("expected a non-nil backend refresh context")
-			}
-			if err := refreshContext.Err(); err != context.Canceled {
-				t.Errorf("backend refresh context after handler return = %v, want context.Canceled", err)
-			}
+			assert.Equal(t, 1, calls, "backend refresh calls")
+			require.NotNil(t, refreshContext, "expected a non-nil backend refresh context")
+			assert.ErrorIs(t, refreshContext.Err(), context.Canceled, "backend refresh context after handler return")
 			if tt.err != nil {
 				var got map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-					w.Code != http.StatusBadGateway || got["error"] != failure || d.reads != 0 {
-					t.Fatalf("failed refresh = %d %s, status reads = %d; want 502 with backend error and no status read", w.Code, w.Body, d.reads)
-				}
+				require.Equal(t, http.StatusBadGateway, w.Code, "failed refresh body: %s", w.Body)
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "failed refresh body: %s", w.Body)
+				require.Equal(t, failure, got["error"], "failed refresh body: %s", w.Body)
+				require.Zero(t, d.reads, "status reads on failed refresh")
 				return
 			}
 
 			var got []filterlist.State
 			want := []filterlist.State{{ID: "synthetic", Rules: 3, Version: "new", Enabled: true}}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-				w.Code != http.StatusOK || !slices.Equal(got, want) {
-				t.Fatalf("successful refresh = %d %s, want 200 with updated states %+v", w.Code, w.Body, want)
-			}
+			require.Equal(t, http.StatusOK, w.Code, "successful refresh body: %s", w.Body)
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "successful refresh body: %s", w.Body)
+			require.Equal(t, want, got, "successful refresh updated states")
 		})
 	}
 }

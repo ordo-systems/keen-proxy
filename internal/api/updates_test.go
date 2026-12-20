@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUpdatePermissions(t *testing.T) {
@@ -47,9 +48,7 @@ func TestUpdatePermissions(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != tc.want {
-				t.Fatalf("status %d, want %d: %s", w.Code, tc.want, w.Body)
-			}
+			require.Equal(t, tc.want, w.Code, "body: %s", w.Body)
 		})
 	}
 }
@@ -58,12 +57,9 @@ func TestUpdateErrorsDoNotExposeInstallerDetails(t *testing.T) {
 	s, _ := newServer()
 	w := httptest.NewRecorder()
 	s.updateError(w, errors.New("private installer error"))
-	if w.Code != 500 || strings.Contains(w.Body.String(), "private installer error") {
-		t.Fatalf("internal error was not safely reported: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, 500, w.Code, "internal error was not safely reported: %s", w.Body)
+	require.NotContains(t, w.Body.String(), "private installer error", "internal error was not safely reported")
 	w = httptest.NewRecorder()
 	s.updateError(w, update.ErrPreferences)
-	if w.Code != 400 {
-		t.Fatalf("invalid preferences returned %d", w.Code)
-	}
+	require.Equal(t, 400, w.Code, "invalid preferences")
 }

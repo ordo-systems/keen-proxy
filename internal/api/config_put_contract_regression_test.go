@@ -14,6 +14,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // configPutDaemon implements only the in-memory operations used by these requests.
@@ -48,10 +50,9 @@ func TestConfigPutContractRegression(t *testing.T) {
 	}
 	checkResponse := func(t *testing.T, w *httptest.ResponseRecorder, status int) {
 		t.Helper()
-		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" ||
-			w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
-			t.Fatalf("config response = %d %v %s; want status %d, no-store JSON", w.Code, w.Header(), w.Body, status)
-		}
+		require.Equal(t, status, w.Code, "config response: %s", w.Body)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "config response headers: %v", w.Header())
+		require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"), "config response headers: %v", w.Header())
 	}
 
 	t.Run("invalid_json_precedes_apply", func(t *testing.T) {
@@ -69,10 +70,9 @@ func TestConfigPutContractRegression(t *testing.T) {
 				w := request(t.Context(), (&Server{D: d, Token: token}).Handler(), http.MethodPut, tc.body, token)
 				checkResponse(t, w, http.StatusBadRequest)
 				var got map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-					!strings.Contains(got["error"], tc.message) || calls != 0 {
-					t.Fatalf("invalid draft reached Apply or lost its diagnosis: calls=%d, response=%s", calls, w.Body)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "response=%s", w.Body)
+				require.Contains(t, got["error"], tc.message, "response=%s", w.Body)
+				require.Zero(t, calls, "invalid draft reached Apply: response=%s", w.Body)
 			})
 		}
 	})
@@ -108,10 +108,10 @@ func TestConfigPutContractRegression(t *testing.T) {
 				w := request(t.Context(), (&Server{D: d, Token: token}).Handler(), http.MethodPut, draft, tc.bearer)
 				checkResponse(t, w, tc.status)
 				var got struct{ Error, Code string }
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-					got.Error != tc.message || got.Code != tc.code || calls != 1 {
-					t.Fatalf("Apply response = %s (calls=%d); want error=%q code=%q and one Apply", w.Body, calls, tc.message, tc.code)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "Apply response = %s", w.Body)
+				require.Equal(t, tc.message, got.Error, "Apply response = %s", w.Body)
+				require.Equal(t, tc.code, got.Code, "Apply response = %s", w.Body)
+				require.Equal(t, 1, calls, "Apply response = %s; want one Apply", w.Body)
 			})
 		}
 	})
@@ -137,9 +137,8 @@ func TestConfigPutContractRegression(t *testing.T) {
 				before := time.Now()
 				d.apply = func(ctx context.Context, cfg *model.Config) error {
 					applyCtx = ctx
-					if cfg.Revision != "epoch:7" || cfg.SchemaVersion != 1 {
-						t.Errorf("Apply input: revision=%q schema_version=%d", cfg.Revision, cfg.SchemaVersion)
-					}
+					assert.Equal(t, "epoch:7", cfg.Revision)
+					assert.Equal(t, 1, cfg.SchemaVersion)
 					cfg.Revision, cfg.LAN.StrictIngress = "epoch:8", true
 					// Publish a later owner's snapshot before the response is written.
 					d.current = &model.Config{Revision: "epoch:9"}
@@ -150,25 +149,22 @@ func TestConfigPutContractRegression(t *testing.T) {
 				after := time.Now()
 				checkResponse(t, w, http.StatusOK)
 				var got snapshot
-				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil ||
-					got.Revision != "epoch:8" || got.SchemaVersion != 1 || !got.LAN.StrictIngress {
-					t.Fatalf("PUT did not return its own canonical snapshot: %s", w.Body)
-				}
-				if applyCtx == nil {
-					t.Fatal("request did not reach Apply")
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "PUT did not return its own canonical snapshot: %s", w.Body)
+				require.Equal(t, "epoch:8", got.Revision, "PUT did not return its own canonical snapshot: %s", w.Body)
+				require.Equal(t, 1, got.SchemaVersion, "PUT did not return its own canonical snapshot: %s", w.Body)
+				require.True(t, got.LAN.StrictIngress, "PUT did not return its own canonical snapshot: %s", w.Body)
+				require.NotNil(t, applyCtx, "request did not reach Apply")
 				deadline, ok := applyCtx.Deadline()
-				if !ok || deadline.Before(before.Add(time.Minute)) || deadline.After(after.Add(time.Minute)) ||
-					!errors.Is(applyCtx.Err(), context.Canceled) {
-					t.Errorf("Apply deadline = %v, request completion = %v; want a one-minute bound canceled after PUT", deadline, applyCtx.Err())
-				}
+				assert.True(t, ok, "Apply deadline missing")
+				assert.False(t, deadline.Before(before.Add(time.Minute)), "Apply deadline = %v; want a one-minute bound", deadline)
+				assert.False(t, deadline.After(after.Add(time.Minute)), "Apply deadline = %v; want a one-minute bound", deadline)
+				assert.ErrorIs(t, applyCtx.Err(), context.Canceled, "want request completion canceled after PUT")
 				w = request(t.Context(), h, http.MethodGet, "", token)
 				checkResponse(t, w, http.StatusOK)
 				var later snapshot
-				if err := json.Unmarshal(w.Body.Bytes(), &later); err != nil ||
-					later.Revision != "epoch:9" || later.LAN.StrictIngress {
-					t.Fatalf("GET did not return the later owner's snapshot: %s", w.Body)
-				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &later), "GET did not return the later owner's snapshot: %s", w.Body)
+				require.Equal(t, "epoch:9", later.Revision, "GET did not return the later owner's snapshot: %s", w.Body)
+				require.False(t, later.LAN.StrictIngress, "GET did not return the later owner's snapshot: %s", w.Body)
 			})
 		}
 	})

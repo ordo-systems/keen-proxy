@@ -11,6 +11,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 const tproxyPath = "/api/diagnostics/tproxy"
@@ -45,31 +46,28 @@ func TestTProxyDiagnosticAuthenticatedAndFresh(t *testing.T) {
 	}}
 	s.D = probe
 	h := s.Handler()
-	if w := do(t, h, "GET", tproxyPath, "", "", lan); w.Code != http.StatusUnauthorized || probe.calls != 0 {
-		t.Fatalf("unauthenticated diagnostic status=%d, probe calls=%d", w.Code, probe.calls)
-	}
-	w := do(t, h, "GET", tproxyPath, "", "secret", lan)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(w.Body.String()) != `{"state":"unavailable","reason":"module_not_loaded","startup_blocked":true}` {
-		t.Fatalf("unavailable diagnostic status=%d, headers=%v, body=%s", w.Code, w.Header(), w.Body)
-	}
+	w := do(t, h, "GET", tproxyPath, "", "", lan)
+	require.Equal(t, http.StatusUnauthorized, w.Code, "unauthenticated diagnostic")
+	require.Zero(t, probe.calls, "unauthenticated diagnostic probe calls")
+	w = do(t, h, "GET", tproxyPath, "", "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "unavailable diagnostic: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "unavailable diagnostic headers=%v", w.Header())
+	require.Equal(t, `{"state":"unavailable","reason":"module_not_loaded","startup_blocked":true}`, strings.TrimSpace(w.Body.String()))
 	probe.result.TProxyReadiness = kmods.TProxyReadiness{State: kmods.TProxyReady}
 	w = do(t, h, "GET", tproxyPath, "", "secret", lan)
-	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"state":"ready","startup_blocked":true}` || probe.calls != 2 {
-		t.Fatalf("retried diagnostic status=%d, calls=%d, body=%s", w.Code, probe.calls, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "retried diagnostic: %s", w.Body)
+	require.Equal(t, `{"state":"ready","startup_blocked":true}`, strings.TrimSpace(w.Body.String()))
+	require.Equal(t, 2, probe.calls)
 	probe.result.StartupBlocked = false
 	w = do(t, h, "GET", tproxyPath, "", "secret", lan)
-	if strings.TrimSpace(w.Body.String()) != `{"state":"ready"}` {
-		t.Fatalf("active diagnostic body=%s", w.Body)
-	}
+	require.Equal(t, `{"state":"ready"}`, strings.TrimSpace(w.Body.String()))
 }
 
 func TestTProxyDiagnosticWithoutProbeIsInconclusive(t *testing.T) {
 	s, _ := newServer()
 	w := do(t, s.Handler(), "GET", tproxyPath, "", "secret", lan)
-	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"state":"unknown","reason":"probe_failed"}` {
-		t.Fatalf("diagnostic status=%d, body=%s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "diagnostic: %s", w.Body)
+	require.Equal(t, `{"state":"unknown","reason":"probe_failed"}`, strings.TrimSpace(w.Body.String()))
 }
 
 func TestTProxyRetryUsesAuthenticatedSavedActivation(t *testing.T) {
@@ -81,26 +79,24 @@ func TestTProxyRetryUsesAuthenticatedSavedActivation(t *testing.T) {
 	}}
 	s.D = recovery
 	h := s.Handler()
-	if w := do(t, h, "POST", path, "", "", lan); w.Code != http.StatusUnauthorized || recovery.retries != 0 {
-		t.Fatalf("unauthenticated retry status=%d, attempts=%d", w.Code, recovery.retries)
-	}
+	w := do(t, h, "POST", path, "", "", lan)
+	require.Equal(t, http.StatusUnauthorized, w.Code, "unauthenticated retry")
+	require.Zero(t, recovery.retries, "unauthenticated retry attempts")
 	recovery.retryErr = errors.New("activation failed")
-	w := do(t, h, "POST", path, "", "secret", lan)
-	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), recovery.retryErr.Error()) || recovery.calls != 0 {
-		t.Fatalf("failed retry status=%d, probes=%d, body=%s", w.Code, recovery.calls, w.Body)
-	}
+	w = do(t, h, "POST", path, "", "secret", lan)
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, "failed retry: %s", w.Body)
+	require.Contains(t, w.Body.String(), recovery.retryErr.Error())
+	require.Zero(t, recovery.calls, "failed retry probes")
 	recovery.retryErr = nil
 	w = do(t, h, "POST", path, `{"intercept":{"mode":"redirect"}}`, "secret", lan)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(w.Body.String()) != `{"state":"ready"}` {
-		t.Fatalf("successful retry status=%d, headers=%v, body=%s", w.Code, w.Header(), w.Body)
-	}
-	if recovery.retries != 2 || fake.applied != nil {
-		t.Fatalf("request bypassed the saved activation path: retries=%d, applied=%+v", recovery.retries, fake.applied)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "successful retry: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "successful retry headers=%v", w.Header())
+	require.Equal(t, `{"state":"ready"}`, strings.TrimSpace(w.Body.String()))
+	require.Equal(t, 2, recovery.retries, "request bypassed the saved activation path")
+	require.Nil(t, fake.applied, "request bypassed the saved activation path")
 	recovery.retryErr = daemon.ErrStartupNotBlocked
-	if w := do(t, h, "POST", path, "", "secret", lan); w.Code != http.StatusConflict {
-		t.Fatalf("retry after activation status=%d, body=%s", w.Code, w.Body)
-	}
+	w = do(t, h, "POST", path, "", "secret", lan)
+	require.Equal(t, http.StatusConflict, w.Code, "retry after activation: %s", w.Body)
 }
 
 func TestTProxyRetryRejectsCrossOriginFromTrustedNetwork(t *testing.T) {
@@ -116,9 +112,8 @@ func TestTProxyRetryRejectsCrossOriginFromTrustedNetwork(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		want := []int{http.StatusForbidden, http.StatusOK}[i]
-		if w.Code != want || recovery.retries != i {
-			t.Fatalf("origin %q: status=%d (want %d), retry attempts=%d (want %d)", origin, w.Code, want, recovery.retries, i)
-		}
+		require.Equal(t, want, w.Code, "origin %q", origin)
+		require.Equal(t, i, recovery.retries, "origin %q retry attempts", origin)
 	}
 }
 
@@ -147,21 +142,18 @@ func TestTProxyRetryOmitsRawEngineErrorsWithoutToken(t *testing.T) {
 	}
 
 	w := send("")
-	if w.Code != http.StatusUnprocessableEntity || strings.Contains(w.Body.String(), marker) ||
-		!strings.Contains(w.Body.String(), "configuration could not be applied") {
-		t.Fatalf("tokenless retry leaked or returned wrong error: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, "tokenless retry: %s", w.Body)
+	require.NotContains(t, w.Body.String(), marker, "tokenless retry leaked marker")
+	require.Contains(t, w.Body.String(), "configuration could not be applied")
 
 	w = send("secret")
-	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), marker) {
-		t.Fatalf("authenticated retry status=%d body=%s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusUnprocessableEntity, w.Code, "authenticated retry: %s", w.Body)
+	require.Contains(t, w.Body.String(), marker)
 
 	recovery.retryErr = daemon.ErrStartupNotBlocked
 	w = send("")
-	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), daemon.ErrStartupNotBlocked.Error()) {
-		t.Fatalf("tokenless retry conflict status=%d body=%s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusConflict, w.Code, "tokenless retry conflict: %s", w.Body)
+	require.Contains(t, w.Body.String(), daemon.ErrStartupNotBlocked.Error())
 
 	// Fixed recovery reasons tell a tokenless user what to do next.
 	for _, reason := range []string{
@@ -171,8 +163,7 @@ func TestTProxyRetryOmitsRawEngineErrorsWithoutToken(t *testing.T) {
 	} {
 		recovery.retryErr = errors.New(reason)
 		w = send("")
-		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), reason) {
-			t.Fatalf("tokenless retry hid %q: %d %s", reason, w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusUnprocessableEntity, w.Code, "tokenless retry hid %q: %s", reason, w.Body)
+		require.Contains(t, w.Body.String(), reason)
 	}
 }

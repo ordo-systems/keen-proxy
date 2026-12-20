@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAmneziaImportPreview(t *testing.T) {
@@ -19,48 +20,33 @@ func TestAmneziaImportPreview(t *testing.T) {
 	envelope, _ := json.Marshal(map[string]any{"format_version": 1, "hostName": "never-resolve.invalid", "userName": "ssh-user-secret", "password": "ssh-pass-secret", "containers": []any{map[string]any{"container": "amnezia-awg2", "awg": map[string]any{"last_config": string(last)}}}})
 	body, _ := json.Marshal(map[string]string{"uri": "vpn://" + base64.RawURLEncoding.EncodeToString(envelope)})
 	h := s.Handler()
-	if w := do(t, h, "POST", "/api/amnezia/import", string(body), "", lan); w.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated: %d", w.Code)
-	}
-	w := do(t, h, "POST", "/api/amnezia/import", string(body), "secret", lan)
-	if w.Code != http.StatusOK {
-		t.Fatalf("code=%d response=%s", w.Code, w.Body.String())
-	}
+	w := do(t, h, "POST", "/api/amnezia/import", string(body), "", lan)
+	require.Equal(t, http.StatusUnauthorized, w.Code, "unauthenticated")
+	w = do(t, h, "POST", "/api/amnezia/import", string(body), "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, "response=%s", w.Body.String())
 	var result struct {
 		Profiles []model.Connection `json:"profiles"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Profiles) != 1 || result.Profiles[0].AmneziaWG != conf || result.Profiles[0].ID != "" {
-		t.Fatal("incorrect preview candidate")
-	}
-	if strings.Contains(w.Body.String(), "ssh-") || strings.Contains(w.Body.String(), "vpn://") {
-		t.Fatal("envelope leaked")
-	}
-	if w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("secret response must not be cached")
-	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	require.Len(t, result.Profiles, 1, "incorrect preview candidate")
+	require.Equal(t, conf, result.Profiles[0].AmneziaWG, "incorrect preview candidate")
+	require.Empty(t, result.Profiles[0].ID, "incorrect preview candidate")
+	require.NotContains(t, w.Body.String(), "ssh-", "envelope leaked")
+	require.NotContains(t, w.Body.String(), "vpn://", "envelope leaked")
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "secret response must not be cached")
 	after, _ := json.Marshal(d.cfg)
-	if d.applied != nil || string(before) != string(after) {
-		t.Fatal("preview modified daemon config")
-	}
+	require.Nil(t, d.applied, "preview modified daemon config")
+	require.Equal(t, string(before), string(after), "preview modified daemon config")
 }
 
 func TestAmneziaImportErrors(t *testing.T) {
 	s, _ := newServer()
 	for _, body := range []string{`{}`, `null`, `{"uri":7}`, `{"uri":"vpn://!!!"}`, `{"uri":"vpn://e30","extra":true}`, `{"uri":"vpn://e30"} {}`, `{"uri":"` + strings.Repeat("A", (2<<20)+1) + `"}`} {
 		w := do(t, s.Handler(), "POST", "/api/amnezia/import", body, "secret", lan)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("code=%d", w.Code)
-		}
+		require.Equal(t, http.StatusBadRequest, w.Code)
 		var response map[string]string
-		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-			t.Fatal(err)
-		}
-		if response["error"] != "amnezia_invalid_profile" {
-			t.Fatalf("error=%s", response["error"])
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+		require.Equal(t, "amnezia_invalid_profile", response["error"])
 	}
 }
 
@@ -74,8 +60,7 @@ func TestAmneziaImportStableClassificationErrors(t *testing.T) {
 		s, _ := newServer()
 		body, _ := json.Marshal(map[string]string{"uri": "vpn://" + base64.RawURLEncoding.EncodeToString([]byte(tc.payload))})
 		w := do(t, s.Handler(), "POST", "/api/amnezia/import", string(body), "secret", lan)
-		if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != `{"error":"`+tc.code+`"}` {
-			t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
-		}
+		require.Equal(t, http.StatusBadRequest, w.Code, "unexpected response: %s", w.Body.String())
+		require.Equal(t, `{"error":"`+tc.code+`"}`, strings.TrimSpace(w.Body.String()), "unexpected response: %d %s", w.Code, w.Body.String())
 	}
 }

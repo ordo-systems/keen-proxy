@@ -11,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 type moduleDiagnosticStub struct {
@@ -64,12 +65,12 @@ func TestFirmwareModuleAutoloadAction(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-			t.Fatalf("%s %s: got %d %s, want %d", feature, body, w.Code, w.Body, want)
-		}
+		require.Equal(t, want, w.Code, "%s %s: body %s", feature, body, w.Body)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "%s %s: body %s", feature, body, w.Body)
+		require.Empty(t, w.Header().Get("Set-Cookie"), "%s %s: body %s", feature, body, w.Body)
 		var got kernelModuleResponse
-		if want == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &got) != nil {
-			t.Fatalf("invalid diagnostics: %s", w.Body)
+		if want == http.StatusOK {
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "invalid diagnostics: %s", w.Body)
 		}
 		return got
 	}
@@ -80,19 +81,17 @@ func TestFirmwareModuleAutoloadAction(t *testing.T) {
 	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`, `{"enabled":true} false`} {
 		request("guard", origin, "secret", body, http.StatusBadRequest)
 	}
-	if stub.autoloadCalls != 0 {
-		t.Fatal("unauthorized or malformed request reached daemon")
-	}
+	require.Zero(t, stub.autoloadCalls, "unauthorized or malformed request reached daemon")
 	request("guard", origin, "secret", `{"enabled":true}`, http.StatusConflict)
 	stub.loaded = "guard"
 	got := request("guard", origin, "secret", `{"enabled":true}`, http.StatusOK)
-	if !got.Guard.Autoload || !got.TokenRequired || fake.applied != nil {
-		t.Fatalf("enable changed panel session or routing: %+v", got)
-	}
+	require.True(t, got.Guard.Autoload, "enable changed panel session or routing: %+v", got)
+	require.True(t, got.TokenRequired, "enable changed panel session or routing: %+v", got)
+	require.Nil(t, fake.applied, "enable changed panel session or routing: %+v", got)
 	got = request("guard", origin, "secret", `{"enabled":false}`, http.StatusOK)
-	if got.Guard.Autoload || got.Guard.State != "registered" || !got.Guard.CanAutoload {
-		t.Fatalf("disable changed module registration: %+v", got)
-	}
+	require.False(t, got.Guard.Autoload, "disable changed module registration: %+v", got)
+	require.Equal(t, "registered", got.Guard.State, "disable changed module registration: %+v", got)
+	require.True(t, got.Guard.CanAutoload, "disable changed module registration: %+v", got)
 }
 
 func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
@@ -104,10 +103,13 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 	h := s.Handler()
 	w := do(t, h, "GET", base, "", "", lan)
 	var got kernelModuleResponse
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
-		!got.Guard.CanLoad || !got.TokenRequired || got.Guard.IPv4 != "unregistered" || got.Guard.IPv6 != "not_required" {
-		t.Fatalf("read-only diagnostics: %d %s", w.Code, w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "read-only diagnostics: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "read-only diagnostics: %s", w.Body)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "read-only diagnostics: %s", w.Body)
+	require.True(t, got.Guard.CanLoad, "read-only diagnostics: %s", w.Body)
+	require.True(t, got.TokenRequired, "read-only diagnostics: %s", w.Body)
+	require.Equal(t, "unregistered", got.Guard.IPv4, "read-only diagnostics: %s", w.Body)
+	require.Equal(t, "not_required", got.Guard.IPv6, "read-only diagnostics: %s", w.Body)
 	cookie := loginPanelSession(t, h, routerOrigin)
 	for _, tc := range []struct {
 		path, origin string
@@ -126,9 +128,8 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 		}
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != tc.want || stub.loaded != "" {
-			t.Fatalf("%+v: status %d, loaded %q", tc, w.Code, stub.loaded)
-		}
+		require.Equal(t, tc.want, w.Code, "%+v: loaded %q", tc, stub.loaded)
+		require.Empty(t, stub.loaded, "%+v: status %d", tc, w.Code)
 	}
 	r := httptest.NewRequest("POST", routerOrigin+base+"/guard/load", nil)
 	r.RemoteAddr = lan
@@ -137,9 +138,13 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	got = kernelModuleResponse{}
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Guard.State != "registered" || got.Guard.CanLoad || got.TokenRequired || stub.loaded != "guard" || fake.applied != nil {
-		t.Fatalf("verified load: %d %s, loaded=%q", w.Code, w.Body, stub.loaded)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "verified load: %s, loaded=%q", w.Body, stub.loaded)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "verified load: %s, loaded=%q", w.Body, stub.loaded)
+	require.Equal(t, "registered", got.Guard.State, "verified load: %s", w.Body)
+	require.False(t, got.Guard.CanLoad, "verified load: %s", w.Body)
+	require.False(t, got.TokenRequired, "verified load: %s", w.Body)
+	require.Equal(t, "guard", stub.loaded)
+	require.Nil(t, fake.applied)
 }
 
 func TestFirmwareModuleBearerDoesNotCreatePanelSession(t *testing.T) {
@@ -157,20 +162,19 @@ func TestFirmwareModuleBearerDoesNotCreatePanelSession(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if token == "wrong" {
-			if w.Code != http.StatusForbidden || stub.loaded != "" {
-				t.Fatalf("invalid token authorized load: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusForbidden, w.Code, "invalid token authorized load: %s", w.Body)
+			require.Empty(t, stub.loaded, "invalid token authorized load: %s", w.Body)
 			continue
 		}
 		var got kernelModuleResponse
-		if w.Code != http.StatusOK || w.Header().Get("Set-Cookie") != "" ||
-			json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.TokenRequired || got.Guard.State != "registered" {
-			t.Fatalf("one-shot authorization leaked into the session: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "one-shot authorization leaked into the session: %s", w.Body)
+		require.Empty(t, w.Header().Get("Set-Cookie"), "one-shot authorization leaked into the session: %s", w.Body)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "one-shot authorization leaked into the session: %s", w.Body)
+		require.True(t, got.TokenRequired, "one-shot authorization leaked into the session: %s", w.Body)
+		require.Equal(t, "registered", got.Guard.State, "one-shot authorization leaked into the session: %s", w.Body)
 	}
-	if w := do(t, h, "POST", "/api/updates/install", "", "", lan); w.Code != http.StatusForbidden {
-		t.Fatalf("trusted network alone authorized update install: %d %s", w.Code, w.Body)
-	}
+	w := do(t, h, "POST", "/api/updates/install", "", "", lan)
+	require.Equal(t, http.StatusForbidden, w.Code, "trusted network alone authorized update install: %s", w.Body)
 }
 
 func TestSupportBundleKeepsOnlyKnownFirmwareModuleMetadata(t *testing.T) {
@@ -183,17 +187,14 @@ func TestSupportBundleKeepsOnlyKnownFirmwareModuleMetadata(t *testing.T) {
 			if target == "private-config" {
 				want = ""
 			}
-			if safe.Action != action || safe.Target != want || safe.Result != "error" || safe.Details != "permission denied" {
-				t.Fatalf("incorrect sanitized event: %+v", safe)
-			}
+			require.Equal(t, action, safe.Action, "incorrect sanitized event: %+v", safe)
+			require.Equal(t, want, safe.Target, "incorrect sanitized event: %+v", safe)
+			require.Equal(t, "error", safe.Result, "incorrect sanitized event: %+v", safe)
+			require.Equal(t, "permission denied", safe.Details, "incorrect sanitized event: %+v", safe)
 		}
 	}
 	entry := journal.Entry{Action: daemon.FirmwareModuleAutoloadAction, Target: "tproxy", Result: "ok", Details: "enabled=false (from 192.0.2.2)"}
-	if got := supportEntry(journal.Audit, entry, alias).Details; got != "enabled=false" {
-		t.Fatalf("incorrect sanitized setting: %q", got)
-	}
+	require.Equal(t, "enabled=false", supportEntry(journal.Audit, entry, alias).Details, "incorrect sanitized setting")
 	entry = journal.Entry{Message: "firmware module autoload failed feature=tproxy err=permission denied at private path"}
-	if got := supportEntry(journal.System, entry, alias).Message; got != "firmware module autoload failed: permission denied" {
-		t.Fatalf("incorrect sanitized system event: %q", got)
-	}
+	require.Equal(t, "firmware module autoload failed: permission denied", supportEntry(journal.System, entry, alias).Message, "incorrect sanitized system event")
 }

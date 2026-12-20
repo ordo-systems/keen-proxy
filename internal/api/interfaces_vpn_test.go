@@ -5,12 +5,12 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 const ndmWireGuardInterfacesFixture = `Interface, name = Wireguard6
@@ -96,11 +96,12 @@ func TestRouterInterfaceVPNServerEvidence(t *testing.T) {
 			if tc.pointToPoint {
 				wantPrefixes = nil
 			}
-			if got[0].Name != name || got[0].Role != tc.want || !reflect.DeepEqual(got[0].IPv4Subnets, wantPrefixes) {
-				t.Fatalf("inventory = %+v, want %q with role %q and only the kernel prefixes %v", got, name, tc.want, wantPrefixes)
-			}
-			if len(got) > 1 && got[1].Role == "vpn-server" {
-				t.Fatalf("unexpected server on second link: %+v", got)
+			require.NotEmpty(t, got)
+			require.Equal(t, name, got[0].Name, "inventory = %+v", got)
+			require.Equal(t, tc.want, got[0].Role, "inventory = %+v", got)
+			require.Equal(t, wantPrefixes, got[0].IPv4Subnets, "inventory = %+v, want only the kernel prefixes", got)
+			if len(got) > 1 {
+				require.NotEqual(t, "vpn-server", got[1].Role, "unexpected server on second link: %+v", got)
 			}
 		})
 	}
@@ -118,26 +119,24 @@ func TestNDMInterfacesCLIStatus(t *testing.T) {
 			var commands []string
 			var sharedDeadline time.Time
 			ndm, _ := ndmInterfacesFromCLI(ctx, nil, func(ctx context.Context, program string, args ...string) *exec.Cmd {
-				if program != "/bin/ndmc" || len(args) != 2 || args[0] != "-c" {
-					t.Fatalf("unexpected command: %q %v", program, args)
-				}
+				require.Equal(t, "/bin/ndmc", program, "unexpected command: %q %v", program, args)
+				require.Len(t, args, 2, "unexpected command: %q %v", program, args)
+				require.Equal(t, "-c", args[0], "unexpected command: %q %v", program, args)
 				deadline, ok := ctx.Deadline()
-				if !ok || (!sharedDeadline.IsZero() && !sharedDeadline.Equal(deadline)) {
-					t.Fatal("NDM commands do not share one deadline")
+				require.True(t, ok, "NDM commands do not share one deadline")
+				if !sharedDeadline.IsZero() {
+					require.True(t, sharedDeadline.Equal(deadline), "NDM commands do not share one deadline")
 				}
 				sharedDeadline = deadline
 				commands = append(commands, args[1])
 				return ndmFixtureCommand(ctx, args[1], mode)
 			})
-			if !reflect.DeepEqual(commands, []string{ndmShowInterfaces, ndmShowWireGuardServer}) {
-				t.Fatalf("commands = %v", commands)
-			}
+			require.Equal(t, []string{ndmShowInterfaces, ndmShowWireGuardServer}, commands, "commands")
 			found := ndm[netip.MustParseAddr("172.16.6.1")]
-			if found.label != "Home tunnel" || found.vpnServer != (mode == "ok") {
-				t.Fatalf("metadata after %s server command = %+v", mode, found)
-			}
-			if mode == "deadline" && ctx.Err() != context.DeadlineExceeded {
-				t.Fatalf("server command did not use the request deadline: %v", ctx.Err())
+			require.Equal(t, "Home tunnel", found.label, "metadata after %s server command = %+v", mode, found)
+			require.Equal(t, mode == "ok", found.vpnServer, "metadata after %s server command = %+v", mode, found)
+			if mode == "deadline" {
+				require.Equal(t, context.DeadlineExceeded, ctx.Err(), "server command did not use the request deadline")
 			}
 		})
 	}

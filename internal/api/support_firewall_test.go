@@ -6,19 +6,17 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSupportBundleFirewallDiagnostics(t *testing.T) {
 	s, d := newServer()
 	raw := `{"actor":"watchdog","action":"Interception rules not restored","target":"firewall","result":"error","details":"private-detail","firewall":{"trigger":"netfilter_hook","duration_ms":56,"outcome":"verify_failed","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","exit_code":1,"reason":"check_failed","error":"private-host: missing rule"},"after":{"table":"mangle","chain":"PREROUTING","target":"KEENPROXY_UDP","exit_code":4,"reason":"command_failed","error":"permission denied private-path"},"apply_error":"private-password","unknown":"private-value"}}`
 	var entry journal.Entry
-	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &entry))
 	path := t.TempDir() + "/audit.jsonl"
 	d.journals[journal.Audit] = journal.New(journal.Options{File: path})
 	d.journals[journal.Audit].Add(entry)
@@ -26,29 +24,19 @@ func TestSupportBundleFirewallDiagnostics(t *testing.T) {
 	d.journals[journal.Audit] = journal.New(journal.Options{File: path})
 	defer d.journals[journal.Audit].Close()
 	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
-	if w.Code != 200 {
-		t.Fatalf("bundle status = %d", w.Code)
-	}
+	require.Equal(t, 200, w.Code, "bundle status")
 	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, f := range z.File {
 		if f.Name != "journals/audit.jsonl" {
 			continue
 		}
 		r, err := f.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		data, err := io.ReadAll(r)
 		r.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(data), "private") {
-			t.Fatalf("private diagnostic data leaked: %s", data)
-		}
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "private", "private diagnostic data leaked: %s", data)
 		var got struct {
 			Firewall *struct {
 				Outcome    string
@@ -64,19 +52,24 @@ func TestSupportBundleFirewallDiagnostics(t *testing.T) {
 				}
 			}
 		}
-		if err := json.Unmarshal(bytes.TrimSpace(data), &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.Firewall == nil {
-			t.Fatalf("diagnostics omitted from ZIP: %s", data)
-		}
+		require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &got))
+		require.NotNil(t, got.Firewall, "diagnostics omitted from ZIP: %s", data)
 		fw := got.Firewall
-		if fw.Trigger != "netfilter_hook" || fw.DurationMS == nil || *fw.DurationMS != 56 || fw.Outcome != "verify_failed" || fw.Before.Table != "nat" || fw.Before.Chain != "PREROUTING" || fw.Before.Target != "KEENPROXY_TCP" || fw.Before.ExitCode != 1 || fw.Before.Reason != "check_failed" || fw.After.Target != "KEENPROXY_UDP" || fw.After.ExitCode != 4 || fw.After.Error != "permission denied" {
-			t.Fatalf("diagnostics changed during export: %s", data)
-		}
+		require.Equal(t, "netfilter_hook", fw.Trigger, "diagnostics: %s", data)
+		require.NotNil(t, fw.DurationMS, "diagnostics: %s", data)
+		require.Equal(t, int64(56), *fw.DurationMS, "diagnostics: %s", data)
+		require.Equal(t, "verify_failed", fw.Outcome, "diagnostics: %s", data)
+		require.Equal(t, "nat", fw.Before.Table, "diagnostics: %s", data)
+		require.Equal(t, "PREROUTING", fw.Before.Chain, "diagnostics: %s", data)
+		require.Equal(t, "KEENPROXY_TCP", fw.Before.Target, "diagnostics: %s", data)
+		require.Equal(t, 1, fw.Before.ExitCode, "diagnostics: %s", data)
+		require.Equal(t, "check_failed", fw.Before.Reason, "diagnostics: %s", data)
+		require.Equal(t, "KEENPROXY_UDP", fw.After.Target, "diagnostics: %s", data)
+		require.Equal(t, 4, fw.After.ExitCode, "diagnostics: %s", data)
+		require.Equal(t, "permission denied", fw.After.Error, "diagnostics: %s", data)
 		return
 	}
-	t.Fatal("audit journal missing")
+	require.Fail(t, "audit journal missing")
 }
 
 func TestSupportBundleRetainsJumpInsertionFailureWithoutRawEvidence(t *testing.T) {
@@ -97,28 +90,20 @@ func TestSupportBundleRetainsJumpInsertionFailureWithoutRawEvidence(t *testing.T
 		},
 	})
 	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
-	if w.Code != 200 {
-		t.Fatalf("bundle status = %d", w.Code)
-	}
+	require.Equal(t, 200, w.Code, "bundle status")
 	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	data, err := fs.ReadFile(z, "journals/audit.jsonl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte("private")) {
-		t.Fatalf("private insertion evidence leaked: %s", data)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "private", "private insertion evidence leaked: %s", data)
 	var got journal.Entry
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(data, &got))
 	f := got.Firewall
-	if f == nil || f.Insert == nil || *f.Insert != want || f.Before == nil || f.Before.ExitCode != 1 {
-		t.Fatalf("insertion evidence missing or confused with probe: %s", data)
-	}
+	require.NotNil(t, f, "insertion evidence missing: %s", data)
+	require.NotNil(t, f.Insert, "insertion evidence missing: %s", data)
+	require.Equal(t, want, *f.Insert, "insertion evidence: %s", data)
+	require.NotNil(t, f.Before, "probe missing: %s", data)
+	require.Equal(t, 1, f.Before.ExitCode, "probe exit code: %s", data)
 }
 
 func TestSupportBundleRetainsRestoreFailureWithoutRawEvidence(t *testing.T) {
@@ -139,28 +124,20 @@ func TestSupportBundleRetainsRestoreFailureWithoutRawEvidence(t *testing.T) {
 		},
 	})
 	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
-	if w.Code != 200 {
-		t.Fatalf("bundle status = %d", w.Code)
-	}
+	require.Equal(t, 200, w.Code, "bundle status")
 	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	data, err := fs.ReadFile(z, "journals/audit.jsonl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte("private")) {
-		t.Fatalf("private restore evidence leaked: %s", data)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "private", "private restore evidence leaked: %s", data)
 	var got journal.Entry
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(data, &got))
 	f := got.FirewallApply
 	want := journal.RestoreDiagnostic{ExitCode: 1, Line: 33, Table: "mangle", Operation: "append_rule", Chain: "KEENPROXY_UDP", Target: "TPROXY"}
 	wantRollback := journal.RestoreDiagnostic{Wait: true, ExitCode: -1, Line: 12}
-	if f == nil || f.Restore == nil || *f.Restore != want || f.RollbackRestore == nil || *f.RollbackRestore != wantRollback {
-		t.Fatalf("restore diagnostics missing or changed: %s", data)
-	}
+	require.NotNil(t, f, "restore diagnostics missing: %s", data)
+	require.NotNil(t, f.Restore, "restore diagnostics missing: %s", data)
+	require.Equal(t, want, *f.Restore, "restore diagnostics: %s", data)
+	require.NotNil(t, f.RollbackRestore, "rollback restore diagnostics missing: %s", data)
+	require.Equal(t, wantRollback, *f.RollbackRestore, "rollback restore diagnostics: %s", data)
 }

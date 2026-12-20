@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // kernelModuleResponseFake supplies only in-memory mutation results and diagnostics.
@@ -94,23 +94,19 @@ func TestKernelModuleMutationResponses(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, r)
-			if w.Code != tc.code || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Set-Cookie") != "" {
-				t.Errorf("response = %d, headers %v, body %s; want status %d, no-store, and no cookie", w.Code, w.Header(), w.Body, tc.code)
-			}
+			assert.Equal(t, tc.code, w.Code, "response headers %v, body %s", w.Header(), w.Body)
+			assert.Equal(t, "no-store", w.Header().Get("Cache-Control"), "response headers %v, body %s", w.Header(), w.Body)
+			assert.Empty(t, w.Header().Get("Set-Cookie"), "response headers %v, body %s", w.Header(), w.Body)
 			wantBody := ready
 			if tc.message != "" {
 				wantBody = fmt.Sprintf(`{"error":%q}`, tc.message)
 			}
 			var got, want any
-			if err := json.Unmarshal([]byte(wantBody), &want); err != nil {
-				t.Fatalf("invalid response fixture: %v", err)
+			require.NoError(t, json.Unmarshal([]byte(wantBody), &want), "invalid response fixture")
+			if assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), "body = %s", w.Body) {
+				assert.Equal(t, want, got, "body = %s, want %s", w.Body, wantBody)
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, want) {
-				t.Errorf("body = %s (decode error %v), want %s", w.Body, err, wantBody)
-			}
-			if !slices.Equal(d.events, tc.events) {
-				t.Errorf("backend events = %v, want %v", d.events, tc.events)
-			}
+			assert.Equal(t, tc.events, d.events, "backend events")
 		})
 	}
 }

@@ -3,11 +3,10 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
@@ -20,29 +19,21 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 	d.cfg.GeoSiteURL = catalogURL
 
 	digestA, err := d.StageNativeSRS(t.Context(), []byte("srs-a"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	digestB, err := d.StageNativeSRS(t.Context(), []byte("srs-b"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	digestRefreshed, err := d.StageNativeSRS(t.Context(), []byte("srs-a-refreshed"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	feedA := model.NativeRuleSet{ID: "feed-a", Name: "Feed A", Digest: digestA, URL: feedURL}
 	geoA := model.NativeRuleSet{ID: "geo-a", Name: "Geo A", Digest: digestA, URL: catalogURL, GeoSiteTags: "github"}
 	d.cfg.NativeRuleSets = []model.NativeRuleSet{feedA, geoA}
 
 	h := s.Handler()
-	put := func(cfg *model.Config, token string) *http.Response {
+	put := func(t *testing.T, cfg *model.Config, token string) *http.Response {
 		t.Helper()
 		raw, err := json.Marshal(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		w := do(t, h, http.MethodPut, "/api/config", string(raw), token, lan)
 		return w.Result()
 	}
@@ -55,22 +46,16 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 			draft := d.cfg.Clone()
 			mutate(draft)
 			raw, err := json.Marshal(draft)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			w := do(t, h, http.MethodPut, "/api/config", string(raw), "", lan)
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("PUT = %d %s, want 403", w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusForbidden, w.Code, "PUT body %s", w.Body)
 			var refusal struct{ Error, Code string }
-			if json.Unmarshal(w.Body.Bytes(), &refusal) != nil ||
-				refusal.Code != "panel_token_required" || !strings.Contains(refusal.Error, "panel token required") {
-				t.Fatalf("unexpected refusal body: %s", w.Body)
-			}
-			if d.applied != nil || d.cfg.GeoSiteURL != before.GeoSiteURL || !slices.Equal(d.cfg.NativeRuleSets, before.NativeRuleSets) {
-				t.Fatalf("refused PUT altered committed state: applied=%v geosite=%q sources=%+v",
-					d.applied != nil, d.cfg.GeoSiteURL, d.cfg.NativeRuleSets)
-			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &refusal), "unexpected refusal body: %s", w.Body)
+			require.Equal(t, "panel_token_required", refusal.Code, "unexpected refusal body: %s", w.Body)
+			require.Contains(t, refusal.Error, "panel token required", "unexpected refusal body: %s", w.Body)
+			require.Nil(t, d.applied, "refused PUT altered committed state")
+			require.Equal(t, before.GeoSiteURL, d.cfg.GeoSiteURL, "refused PUT altered committed state")
+			require.Equal(t, before.NativeRuleSets, d.cfg.NativeRuleSets, "refused PUT altered committed state")
 		})
 	}
 
@@ -93,10 +78,8 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 	t.Run("reorder unchanged sources without token", func(t *testing.T) {
 		draft := d.cfg.Clone()
 		draft.NativeRuleSets = []model.NativeRuleSet{geoA, feedA}
-		resp := put(draft, "")
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("PUT reorder without token = %d, want 200", resp.StatusCode)
-		}
+		resp := put(t, draft, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT reorder without token")
 	})
 
 	t.Run("digest change and normal routing edit without token", func(t *testing.T) {
@@ -110,13 +93,10 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 		draft.Groups = append(draft.Groups, model.Group{
 			Name: "Routed", Target: model.TargetDirect, NativeRuleSets: []string{"feed-a"},
 		})
-		resp := put(draft, "")
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("PUT routing edit without token = %d, want 200", resp.StatusCode)
-		}
-		if len(d.cfg.Groups) != 1 || d.cfg.Groups[0].Name != "Routed" {
-			t.Fatalf("routing edit not committed: %+v", d.cfg.Groups)
-		}
+		resp := put(t, draft, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT routing edit without token")
+		require.Len(t, d.cfg.Groups, 1, "routing edit not committed: %+v", d.cfg.Groups)
+		require.Equal(t, "Routed", d.cfg.Groups[0].Name, "routing edit not committed: %+v", d.cfg.Groups)
 	})
 
 	t.Run("add new native SRS source with token", func(t *testing.T) {
@@ -124,12 +104,8 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 		draft.NativeRuleSets = append(draft.NativeRuleSets, model.NativeRuleSet{
 			ID: "feed-b", Name: "Feed B", Digest: digestB, URL: "https://lists.example/feed-b.srs",
 		})
-		resp := put(draft, s.Token)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("PUT add source with token = %d, want 200", resp.StatusCode)
-		}
-		if len(d.cfg.NativeRuleSets) != 3 {
-			t.Fatalf("new source not committed: %+v", d.cfg.NativeRuleSets)
-		}
+		resp := put(t, draft, s.Token)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT add source with token")
+		require.Len(t, d.cfg.NativeRuleSets, 3, "new source not committed: %+v", d.cfg.NativeRuleSets)
 	})
 }

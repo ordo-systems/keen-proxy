@@ -11,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 // dnsAccessProbe counts the requests that would be allowed to issue a DNS probe.
@@ -192,9 +193,7 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 					draft := d.cfg.Clone()
 					tc.edit(draft)
 					body, err := json.Marshal(draft)
-					if err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, err)
 					probe := &dnsAccessProbe{fakeDaemon: d}
 					s.D = probe
 					h := s.Handler()
@@ -213,17 +212,15 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 					if wantProbe == http.StatusOK {
 						wantCalls = 1
 					}
-					if probe.calls != wantCalls || d.applied != nil || w.Header().Get("Set-Cookie") != "" {
-						t.Fatalf("DNS check side effects: probes=%d, applied=%t, cookie=%t", probe.calls, d.applied != nil, w.Header().Get("Set-Cookie") != "")
-					}
-					if wantProbe == http.StatusBadRequest && !strings.Contains(w.Body.String(), "Apply connection changes first") {
-						t.Fatalf("DNS check should report the pending profile change: %s", w.Body)
+					require.Equal(t, wantCalls, probe.calls, "DNS check side effects")
+					require.Nil(t, d.applied, "DNS check side effects")
+					require.Empty(t, w.Header().Get("Set-Cookie"), "DNS check side effects")
+					if wantProbe == http.StatusBadRequest {
+						require.Contains(t, w.Body.String(), "Apply connection changes first", "DNS check should report the pending profile change")
 					}
 					w = do(t, h, http.MethodPut, "/api/config", string(body), credential.token, lan)
 					assertDNSAccessStatus(t, w, wantApply)
-					if (d.applied != nil) != (wantApply == http.StatusOK) {
-						t.Fatalf("configuration committed: %t", d.applied != nil)
-					}
+					require.Equal(t, wantApply == http.StatusOK, d.applied != nil, "configuration committed: %t", d.applied != nil)
 				})
 			}
 		})
@@ -255,18 +252,18 @@ dns:
 
 	assertEndpoint := func(w *httptest.ResponseRecorder, want string) {
 		t.Helper()
-		if w.Code != http.StatusOK {
-			t.Fatalf("configuration response: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusOK, w.Code, "configuration response: %s", w.Body)
 		var wire struct {
 			DNS map[string]json.RawMessage `json:"dns"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &wire); err != nil || len(wire.DNS) == 0 {
-			t.Fatalf("missing DNS config: %s (%v)", w.Body, err)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &wire), "missing DNS config: %s", w.Body)
+		require.NotEmpty(t, wire.DNS, "missing DNS config: %s", w.Body)
 		raw, present := wire.DNS["udp_fallback"]
-		if want == "" && present || want != "" && string(raw) != `"`+want+`"` {
-			t.Fatalf("udp_fallback = %s (present=%t), want %q (empty is omitted)", raw, present, want)
+		if want == "" {
+			require.False(t, present, "udp_fallback = %s, want empty omitted", raw)
+		} else {
+			require.True(t, present, "udp_fallback missing, want %q", want)
+			require.Equal(t, `"`+want+`"`, string(raw))
 		}
 	}
 	get := func(path string) *httptest.ResponseRecorder {
@@ -289,9 +286,8 @@ dns:
 		strings.Replace(backup, endpoint, "resolver.example:53", 1),
 	} {
 		w := preview(invalid)
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "dns.udp_fallback") {
-			t.Fatalf("invalid UDP fallback import: %d %s", w.Code, w.Body)
-		}
+		require.Equal(t, http.StatusBadRequest, w.Code, "invalid UDP fallback import: %s", w.Body)
+		require.Contains(t, w.Body.String(), "dns.udp_fallback", "invalid UDP fallback import")
 	}
 	for _, request := range [][2]string{{http.MethodPost, "/api/dns/check"}, {http.MethodPut, "/api/config"}} {
 		w := do(t, h, request[0], request[1], draft.Body.String(), "", lan)
@@ -303,14 +299,12 @@ dns:
 	assertEndpoint(applied, endpoint)
 	assertEndpoint(get("/api/config"), endpoint)
 	full := get("/api/config/yaml")
-	if full.Code != http.StatusOK {
-		t.Fatalf("full backup: %d %s", full.Code, full.Body)
-	}
+	require.Equal(t, http.StatusOK, full.Code, "full backup: %s", full.Body)
 	assertEndpoint(preview(full.Body.String()), endpoint)
 	redacted := get("/api/config/yaml?redacted=1")
-	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "udp_fallback") || strings.Contains(redacted.Body.String(), endpoint) {
-		t.Fatalf("support backup exposed UDP fallback: %d %s", redacted.Code, redacted.Body)
-	}
+	require.Equal(t, http.StatusOK, redacted.Code, "support backup: %s", redacted.Body)
+	require.NotContains(t, redacted.Body.String(), "udp_fallback", "support backup exposed UDP fallback")
+	require.NotContains(t, redacted.Body.String(), endpoint, "support backup exposed UDP fallback")
 	assertEndpoint(get("/api/config"), endpoint)
 
 	off := preview(strings.Replace(backup, `udp_fallback: "`+endpoint+`"`, "", 1))
@@ -321,14 +315,11 @@ dns:
 
 func assertDNSAccessStatus(t *testing.T, w *httptest.ResponseRecorder, want int) {
 	t.Helper()
-	if w.Code != want {
-		t.Fatalf("status %d, want %d: %s", w.Code, want, w.Body)
-	}
+	require.Equal(t, want, w.Code, "response: %s", w.Body)
 	if want == http.StatusForbidden {
 		var reply struct{ Code string }
-		if json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Code != "panel_token_required" {
-			t.Fatalf("missing token requirement code: %s", w.Body)
-		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply), "missing token requirement code: %s", w.Body)
+		require.Equal(t, "panel_token_required", reply.Code, "missing token requirement code: %s", w.Body)
 	}
 }
 
@@ -338,13 +329,9 @@ func TestDNSAccessAcceptsPanelSession(t *testing.T) {
 	s.D = probe
 	h := s.Handler()
 	login := do(t, h, http.MethodPost, "/api/login", `{"token":"secret"}`, "", lan)
-	if login.Code != http.StatusOK {
-		t.Fatalf("login: %d %s", login.Code, login.Body)
-	}
+	require.Equal(t, http.StatusOK, login.Code, "login: %s", login.Body)
 	cookies := login.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatal("login did not issue a session cookie")
-	}
+	require.Len(t, cookies, 1, "login did not issue a session cookie")
 	r := httptest.NewRequest(http.MethodPost, "/api/dns/check", strings.NewReader(`{"dns":{"route":"direct","upstreams":["10.20.0.53"]}}`))
 	r.Host, r.RemoteAddr = routerHost, lan
 	r.Header.Set("Content-Type", "application/json")
@@ -353,9 +340,8 @@ func TestDNSAccessAcceptsPanelSession(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	assertDNSAccessStatus(t, w, http.StatusOK)
-	if probe.calls != 1 || d.applied != nil {
-		t.Fatal("authenticated request did not perform only the draft probe")
-	}
+	require.Equal(t, 1, probe.calls, "authenticated request did not perform only the draft probe")
+	require.Nil(t, d.applied, "authenticated request did not perform only the draft probe")
 
 	const apply = `{"dns":{"route":"direct","upstreams":["https://127.0.0.1"],"client_ip_upstream":"https://127.0.0.1"}}`
 	r = httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(apply))
@@ -366,7 +352,6 @@ func TestDNSAccessAcceptsPanelSession(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	assertDNSAccessStatus(t, w, http.StatusOK)
-	if d.applied == nil || d.applied.DNS.ClientIPUpstream != "https://127.0.0.1" {
-		t.Fatal("authenticated session did not apply client IP forwarding")
-	}
+	require.NotNil(t, d.applied, "authenticated session did not apply client IP forwarding")
+	require.Equal(t, "https://127.0.0.1", d.applied.DNS.ClientIPUpstream, "authenticated session did not apply client IP forwarding")
 }

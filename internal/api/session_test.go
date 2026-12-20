@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -28,18 +29,20 @@ func servePanelRequest(h http.Handler, r *http.Request) *httptest.ResponseRecord
 func checkPanelCookie(t *testing.T, w *httptest.ResponseRecorder, secure bool) *http.Cookie {
 	t.Helper()
 	cookies := w.Result().Cookies()
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || len(cookies) == 0 {
-		t.Fatalf("session response: %d, %d cookies, %s", w.Code, len(cookies), w.Body)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "session response: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"), "session response: %s", w.Body)
+	require.NotEmpty(t, cookies, "session response: %d %s", w.Code, w.Body)
 	c := cookies[0]
 	name := "keenproxy_token"
 	if secure {
 		name = "__Host-keenproxy_session"
 	}
-	if c.Name != name || c.Path != "/" || c.Domain != "" || c.Secure != secure ||
-		!c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
-		t.Fatal("incorrect session cookie scope or security attributes")
-	}
+	require.Equal(t, name, c.Name, "incorrect session cookie scope or security attributes")
+	require.Equal(t, "/", c.Path, "incorrect session cookie scope or security attributes")
+	require.Empty(t, c.Domain, "incorrect session cookie scope or security attributes")
+	require.Equal(t, secure, c.Secure, "incorrect session cookie scope or security attributes")
+	require.True(t, c.HttpOnly, "incorrect session cookie scope or security attributes")
+	require.Equal(t, http.SameSiteStrictMode, c.SameSite, "incorrect session cookie scope or security attributes")
 	return c
 }
 
@@ -60,19 +63,21 @@ func loginPanelSession(t *testing.T, h http.Handler, origin string, previous ...
 			want = 2
 		}
 	}
-	if len(cookies) != want {
-		t.Fatalf("got %d cookies, want %d", len(cookies), want)
-	}
+	require.Len(t, cookies, want)
 	if want == 2 {
 		legacy := cookies[1]
-		if legacy.Name != "keenproxy_token" || legacy.Path != "/" || legacy.Domain != "" ||
-			!legacy.Secure || legacy.Value != "" || legacy.MaxAge >= 0 || !legacy.Expires.Before(time.Now()) {
-			t.Fatal("HTTPS sign-in did not expire the legacy cookie")
-		}
+		require.Equal(t, "keenproxy_token", legacy.Name, "HTTPS sign-in did not expire the legacy cookie")
+		require.Equal(t, "/", legacy.Path, "HTTPS sign-in did not expire the legacy cookie")
+		require.Empty(t, legacy.Domain, "HTTPS sign-in did not expire the legacy cookie")
+		require.True(t, legacy.Secure, "HTTPS sign-in did not expire the legacy cookie")
+		require.Empty(t, legacy.Value, "HTTPS sign-in did not expire the legacy cookie")
+		require.Negative(t, legacy.MaxAge, "HTTPS sign-in did not expire the legacy cookie")
+		require.True(t, legacy.Expires.Before(time.Now()), "HTTPS sign-in did not expire the legacy cookie")
 	}
-	if c.Value == "" || c.Value == "secret" || c.MaxAge != int(panelSessionTTL/time.Second) || !c.Expires.After(time.Now()) {
-		t.Fatal("sign-in did not issue an opaque expiring session")
-	}
+	require.NotEmpty(t, c.Value, "sign-in did not issue an opaque expiring session")
+	require.NotEqual(t, "secret", c.Value, "sign-in did not issue an opaque expiring session")
+	require.Equal(t, int(panelSessionTTL/time.Second), c.MaxAge, "sign-in did not issue an opaque expiring session")
+	require.True(t, c.Expires.After(time.Now()), "sign-in did not issue an opaque expiring session")
 	return c
 }
 
@@ -88,9 +93,8 @@ func checkPanelSession(t *testing.T, h http.Handler, origin string, cookie *http
 	t.Helper()
 	r := httptest.NewRequest(http.MethodGet, origin+"/api/status", nil)
 	r.AddCookie(cookie)
-	if w := servePanelRequest(h, r); w.Code != want {
-		t.Fatalf("%s: session returned %d, want %d", origin, w.Code, want)
-	}
+	w := servePanelRequest(h, r)
+	require.Equal(t, want, w.Code, "%s: session status", origin)
 }
 
 func TestPanelSessionLifecycle(t *testing.T) {
@@ -102,9 +106,7 @@ func TestPanelSessionLifecycle(t *testing.T) {
 			checkPanelSession(t, h, origin, legacy, http.StatusUnauthorized)
 			first := loginPanelSession(t, h, origin, legacy)
 			other := loginPanelSession(t, h, origin)
-			if first.Value == other.Value {
-				t.Fatal("two logins got the same session")
-			}
+			require.NotEqual(t, first.Value, other.Value, "two logins got the same session")
 			checkPanelSession(t, h, origin, first, http.StatusOK)
 			replacement := loginPanelSession(t, h, origin, first)
 			checkPanelSession(t, h, origin, first, http.StatusUnauthorized)
@@ -113,14 +115,15 @@ func TestPanelSessionLifecycle(t *testing.T) {
 			r.AddCookie(replacement)
 			w := servePanelRequest(h, r)
 			var state struct{ Authed bool }
-			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || !state.Authed {
-				t.Fatalf("panel did not recognize the new login: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, http.StatusOK, w.Code, "panel did not recognize the new login: %s", w.Body)
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &state), "panel did not recognize the new login: %s", w.Body)
+			require.True(t, state.Authed, "panel did not recognize the new login: %s", w.Body)
 
 			deleted := logoutPanelSession(t, h, origin, replacement)
-			if deleted.Value != "" || deleted.MaxAge >= 0 || deleted.Expires.IsZero() || !deleted.Expires.Before(time.Now()) {
-				t.Fatal("logout did not expire the session cookie")
-			}
+			require.Empty(t, deleted.Value, "logout did not expire the session cookie")
+			require.Negative(t, deleted.MaxAge, "logout did not expire the session cookie")
+			require.False(t, deleted.Expires.IsZero(), "logout did not expire the session cookie")
+			require.True(t, deleted.Expires.Before(time.Now()), "logout did not expire the session cookie")
 			checkPanelSession(t, h, origin, replacement, http.StatusUnauthorized)
 			checkPanelSession(t, h, origin, other, http.StatusOK)
 			checkPanelSession(t, (&Server{D: s.D, Token: s.Token}).Handler(), origin, other, http.StatusUnauthorized)
@@ -137,9 +140,7 @@ func TestPanelSessionTransport(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, routerOrigin+"/api/status", nil)
 	r.Header.Set("X-Forwarded-Proto", "https")
 	r.AddCookie(secureCookie)
-	if w := servePanelRequest(h, r); w.Code != http.StatusUnauthorized {
-		t.Fatalf("HTTPS session was accepted over HTTP: %d", w.Code)
-	}
+	require.Equal(t, http.StatusUnauthorized, servePanelRequest(h, r).Code, "HTTPS session was accepted over HTTP")
 
 	r = httptest.NewRequest(http.MethodPost, routerOrigin+"/api/login", strings.NewReader(panelLoginJSON))
 	r.Header.Set("Origin", routerOrigin)
@@ -147,9 +148,7 @@ func TestPanelSessionTransport(t *testing.T) {
 	r.Header.Set("X-Forwarded-Proto", "https")
 	r.Header.Set("Content-Type", "application/json")
 	plainCookie := checkPanelCookie(t, servePanelRequest(h, r), false)
-	if plainCookie.Name == secureCookie.Name {
-		t.Fatal("a browser can reject HTTP sign-in when the Secure cookie has the same name")
-	}
+	require.NotEqual(t, secureCookie.Name, plainCookie.Name, "a browser can reject HTTP sign-in when the Secure cookie has the same name")
 	checkPanelSession(t, h, routerOrigin, plainCookie, http.StatusOK)
 	checkPanelSession(t, h, routerTLSOrigin, plainCookie, http.StatusUnauthorized)
 }
@@ -205,9 +204,8 @@ func TestPanelSessionRequestGuards(t *testing.T) {
 			r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
 			r.Header.Set("Content-Type", tc.media)
 			w := servePanelRequest(h, r)
-			if w.Code != tc.want || w.Header().Get("Set-Cookie") != "" {
-				t.Fatalf("invalid request not rejected: %d %s", w.Code, w.Body)
-			}
+			require.Equal(t, tc.want, w.Code, "invalid request not rejected: %s", w.Body)
+			require.Empty(t, w.Header().Get("Set-Cookie"), "invalid request not rejected: %s", w.Body)
 		})
 	}
 	checkPanelSession(t, h, routerOrigin, cookie, http.StatusOK)
@@ -221,9 +219,10 @@ func TestPanelSessionAuthorizesPanelAccessChange(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, routerOrigin+"/api/config", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.AddCookie(loginPanelSession(t, h, routerOrigin))
-	if w := servePanelRequest(h, r); w.Code != http.StatusOK || d.applied == nil || d.applied.API.TokenFile != "/opt/etc/keenproxy/new-token" {
-		t.Fatalf("session did not authorize management change: %d %s", w.Code, w.Body)
-	}
+	w := servePanelRequest(h, r)
+	require.Equal(t, http.StatusOK, w.Code, "session did not authorize management change: %s", w.Body)
+	require.NotNil(t, d.applied, "session did not authorize management change: %s", w.Body)
+	require.Equal(t, "/opt/etc/keenproxy/new-token", d.applied.API.TokenFile, "session did not authorize management change: %s", w.Body)
 }
 
 func TestPanelSessionJournalStream(t *testing.T) {
@@ -266,11 +265,9 @@ func TestPanelSessionJournalStream(t *testing.T) {
 				synctest.Wait()
 				select {
 				case ok := <-opened:
-					if !ok {
-						t.Fatal("invalid journal stream response")
-					}
+					require.True(t, ok, "invalid journal stream response")
 				default:
-					t.Fatal("journal stream did not open")
+					require.Fail(t, "journal stream did not open")
 				}
 
 				if tc.expire {
@@ -286,19 +283,13 @@ func TestPanelSessionJournalStream(t *testing.T) {
 				synctest.Wait()
 				select {
 				case <-closed:
-					if tc.trust {
-						t.Fatal("logout closed the independently authorized stream")
-					}
+					require.False(t, tc.trust, "logout closed the independently authorized stream")
 				default:
-					if !tc.trust {
-						t.Fatal("invalid session kept the stream open")
-					}
+					require.True(t, tc.trust, "invalid session kept the stream open")
 				}
 				cancel()
 				<-closed
-				if delivered := strings.Contains(w.Body.String(), "new journal entry"); delivered != tc.trust {
-					t.Fatalf("journal delivery under the current authorization: %v", delivered)
-				}
+				require.Equal(t, tc.trust, strings.Contains(w.Body.String(), "new journal entry"), "journal delivery under the current authorization")
 			})
 		})
 	}

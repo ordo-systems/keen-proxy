@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/stretchr/testify/require"
 )
 
 // journalStreamProbe records the transport callbacks, without a net.Conn.
@@ -115,13 +115,9 @@ func assertJournalStreamDone(t *testing.T, done <-chan struct{}, want bool) {
 	t.Helper()
 	select {
 	case <-done:
-		if !want {
-			t.Fatal("journal stream closed unexpectedly")
-		}
+		require.True(t, want, "journal stream closed unexpectedly")
 	default:
-		if want {
-			t.Fatal("journal stream did not return")
-		}
+		require.False(t, want, "journal stream did not return")
 	}
 }
 
@@ -131,9 +127,11 @@ func assertJournalStreamCalls(t *testing.T, w *journalStreamProbe, want ...strin
 	got := w.calls
 	w.calls = nil
 	w.mu.Unlock()
-	if !slices.Equal(got, want) {
-		t.Fatalf("transport callbacks = %q, want %q", got, want)
+	if len(want) == 0 {
+		require.Empty(t, got, "transport callbacks")
+		return
 	}
+	require.Equal(t, want, got, "transport callbacks")
 }
 
 func TestJournalStreamRegressionFormat(t *testing.T) {
@@ -163,18 +161,16 @@ func TestJournalStreamRegressionFormat(t *testing.T) {
 			"deadline 5s", "authorize", "write", "write", "flush", "clear",
 			"deadline 5s", "authorize", "write", "flush", "clear",
 		)
-		if w.Code != http.StatusOK ||
-			w.Header().Get("Content-Type") != "text/event-stream" ||
-			w.Header().Get("Cache-Control") != "no-cache, no-store" ||
-			w.Header().Get("X-Accel-Buffering") != "no" {
-			t.Fatalf("SSE response = %d, %v", w.Code, w.Header())
-		}
+		require.Equal(t, http.StatusOK, w.Code, "SSE response headers: %v", w.Header())
+		require.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+		require.Equal(t, "no-cache, no-store", w.Header().Get("Cache-Control"))
+		require.Equal(t, "no", w.Header().Get("X-Accel-Buffering"))
 		body := w.body()
 		gen := j.Generation()
 		frames := strings.Split(body, "\n\n")
-		if len(frames) != 5 || frames[0] != ": ok" || frames[4] != "" {
-			t.Fatalf("SSE framing = %q", body)
-		}
+		require.Len(t, frames, 5, "SSE framing = %q", body)
+		require.Equal(t, ": ok", frames[0], "SSE framing = %q", body)
+		require.Empty(t, frames[4], "SSE framing = %q", body)
 		want := []map[string]any{
 			{"generation": gen, "id": float64(2), "time": "2026-01-02T03:04:05Z", "rule": "one\nline", "client_name": "fixture client"},
 			{"generation": gen, "id": float64(3), "time": "2026-01-02T03:04:05Z", "rule": "two"},
@@ -182,14 +178,13 @@ func TestJournalStreamRegressionFormat(t *testing.T) {
 		}
 		for i, frame := range frames[1:4] {
 			lines := strings.Split(frame, "\n")
-			if len(lines) != 2 || lines[0] != "id: "+gen {
-				t.Fatalf("event %d must be one data line with the current SSE ID: %q", i, frame)
-			}
+			require.Len(t, lines, 2, "event %d must be one data line with the current SSE ID: %q", i, frame)
+			require.Equal(t, "id: "+gen, lines[0], "event %d must be one data line with the current SSE ID: %q", i, frame)
 			data, ok := strings.CutPrefix(lines[1], "data: ")
+			require.True(t, ok, "event %d missing data prefix: %q", i, frame)
 			var fields map[string]any
-			if err := json.Unmarshal([]byte(data), &fields); !ok || err != nil || !reflect.DeepEqual(fields, want[i]) {
-				t.Fatalf("event %d = %q (%v), want %v", i, data, err, want[i])
-			}
+			require.NoError(t, json.Unmarshal([]byte(data), &fields), "event %d = %q", i, data)
+			require.Equal(t, want[i], fields, "event %d = %q", i, data)
 		}
 
 		time.Sleep(19 * time.Second)
@@ -198,9 +193,7 @@ func TestJournalStreamRegressionFormat(t *testing.T) {
 		time.Sleep(time.Second)
 		synctest.Wait()
 		assertJournalStreamCalls(t, w, "deadline 5s", "authorize", "write", "flush", "clear")
-		if got := w.body(); got != body+": ping\n\n" {
-			t.Fatalf("heartbeat framing = %q", got)
-		}
+		require.Equal(t, body+": ping\n\n", w.body(), "heartbeat framing")
 
 		cancel()
 		synctest.Wait()
@@ -210,9 +203,7 @@ func TestJournalStreamRegressionFormat(t *testing.T) {
 		time.Sleep(20 * time.Second)
 		synctest.Wait()
 		assertJournalStreamCalls(t, w)
-		if got := w.body(); got != body+": ping\n\n" {
-			t.Fatalf("response changed after cancellation: %q", got)
-		}
+		require.Equal(t, body+": ping\n\n", w.body(), "response changed after cancellation")
 	})
 }
 
@@ -237,9 +228,7 @@ func TestJournalStreamRegressionAuthorization(t *testing.T) {
 				synctest.Wait()
 				assertJournalStreamDone(t, done, true)
 				assertJournalStreamCalls(t, w, "deadline 5s", "authorize")
-				if got := w.body(); got != ": ok\n\n" {
-					t.Fatalf("authorization loss sent unexpected data: %q", got)
-				}
+				require.Equal(t, ": ok\n\n", w.body(), "authorization loss sent unexpected data")
 			})
 		})
 	}
@@ -311,28 +300,26 @@ func TestJournalStreamRegressionFailure(t *testing.T) {
 				synctest.Wait()
 				assertJournalStreamDone(t, done, true)
 				assertJournalStreamCalls(t, w, tc.wantCalls...)
-				if tc.failAt == 1 && (w.Code != http.StatusInternalServerError ||
-					w.body() != "{\"error\":\"streaming not supported\"}\n") {
-					t.Fatalf("unsupported deadline response = %d %q", w.Code, w.body())
+				if tc.failAt == 1 {
+					require.Equal(t, http.StatusInternalServerError, w.Code, "unsupported deadline response = %q", w.body())
+					require.Equal(t, "{\"error\":\"streaming not supported\"}\n", w.body(), "unsupported deadline response")
 				}
-				if tc.wake == "batch" && (!strings.Contains(w.body(), "first fixture") ||
-					strings.Contains(w.body(), "queued fixture")) {
-					t.Fatalf("failed batch exposed unexpected data: %q", w.body())
+				if tc.wake == "batch" {
+					require.Contains(t, w.body(), "first fixture", "failed batch exposed unexpected data")
+					require.NotContains(t, w.body(), "queued fixture", "failed batch exposed unexpected data")
 				}
 
 				// With seven other streams alive, the failed request must release exactly one slot.
 				reopened := &journalStreamProbe{ResponseRecorder: httptest.NewRecorder()}
 				_, nextDone := startJournalStreamRegression(t, h, "routes", reopened, true)
 				assertJournalStreamDone(t, nextDone, false)
-				if reopened.Code != http.StatusOK || reopened.body() != ": ok\n\n" {
-					t.Fatalf("failed stream did not free its admission slot: %d %q", reopened.Code, reopened.body())
-				}
+				require.Equal(t, http.StatusOK, reopened.Code, "failed stream did not free its admission slot: %q", reopened.body())
+				require.Equal(t, ": ok\n\n", reopened.body(), "failed stream did not free its admission slot")
 				refused := &journalStreamProbe{ResponseRecorder: httptest.NewRecorder()}
 				_, rejectedDone := startJournalStreamRegression(t, h, "system", refused, true)
 				assertJournalStreamDone(t, rejectedDone, true)
-				if refused.Code != http.StatusServiceUnavailable || refused.body() != "{\"error\":\"too many journal streams\"}\n" {
-					t.Fatalf("ninth stream response = %d %q", refused.Code, refused.body())
-				}
+				require.Equal(t, http.StatusServiceUnavailable, refused.Code, "ninth stream response = %q", refused.body())
+				require.Equal(t, "{\"error\":\"too many journal streams\"}\n", refused.body(), "ninth stream response")
 				assertJournalStreamCalls(t, refused, "write")
 			})
 		})

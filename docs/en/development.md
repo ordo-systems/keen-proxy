@@ -35,7 +35,7 @@ Project-owned Go tests use `github.com/stretchr/testify`:
 - Keep fatal assertions (`require`) on the goroutine running the test or subtest. Inside spawned goroutines and `httptest.NewServer` / mock server handlers, use `assert` or report errors back to the test goroutine via channels.
 - Preserve semantic distinctions explicitly: use `Nil` vs `NotNil` + `Empty` / `Equal` when distinguishing `nil` from an empty slice or map, `Equal` vs `ElementsMatch` for ordered vs unordered slices, `ErrorIs` for error-chain matching, `ErrorAs` for error-type matching, `Same` or native `==` for exact sentinel, pointer, nil-interface, or opaque identity-token checks, and matching Go numeric or named types.
 - Pass contextual failure messages (`msgAndArgs`) when table cases, inputs, or loop indices aid diagnosis.
-- Manual `t.Error` / `b.Fatal` calls remain acceptable only where they provide clearer structured output or protect allocation-counted benchmark loops (for example, per-violation boundary loops in `internal/arch_test.go` and `internal/runtime/daemon/state_ownership_test.go`, and the hot loop in `internal/domain/filterlist/benchmark_test.go`).
+- In allocation-counted benchmark hot loops (`b.ReportAllocs()`), guard error paths with an explicit `if` check before calling `require.FailNowf` so the happy path does not add assertion overhead.
 
 ## Go race detector
 

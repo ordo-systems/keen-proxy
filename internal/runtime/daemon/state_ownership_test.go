@@ -258,7 +258,7 @@ func checkDaemonNamedSubStates(t *testing.T, specs []*guardedRuntimeSpec) {
 	file, err := parser.ParseFile(fset, "daemon.go", nil, 0)
 	require.NoError(t, err, "parse daemon.go")
 	for _, v := range checkDaemonStruct(file, specs) {
-		t.Error(v)
+		assert.Fail(t, v)
 	}
 }
 
@@ -609,7 +609,7 @@ func TestStateOwnership(t *testing.T) {
 		scannedFiles++
 		violations, calls := inspectFileStateOwnership(fset, name, file, specs, typeIndex)
 		for _, v := range violations {
-			t.Error(v)
+			assert.Fail(t, v)
 		}
 		for k, count := range calls {
 			totalMethodCalls[k] += count

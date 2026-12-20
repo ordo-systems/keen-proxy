@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const vlessLink = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com&type=tcp#Server%20One"
@@ -17,18 +20,11 @@ const trojanLink = "trojan://password@example.net:443?security=tls#Server%20Two"
 func TestParsePlainLinks(t *testing.T) {
 	body := "# provider banner\n" + vlessLink + "\n\n" + trojanLink + "\n// comment\nnot a link\n"
 	servers, err := Parse([]byte(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 2 {
-		t.Fatalf("got %d servers, want 2", len(servers))
-	}
-	if servers[0].Name != "Server One" || servers[0].Link != vlessLink {
-		t.Errorf("first server: %+v", servers[0])
-	}
-	if servers[1].Name != "Server Two" {
-		t.Errorf("second server: %+v", servers[1])
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 2)
+	assert.Equal(t, "Server One", servers[0].Name)
+	assert.Equal(t, vlessLink, servers[0].Link)
+	assert.Equal(t, "Server Two", servers[1].Name)
 }
 
 func TestParseSkipsTUICSecurityNone(t *testing.T) {
@@ -39,12 +35,9 @@ func TestParseSkipsTUICSecurityNone(t *testing.T) {
 		vlessLink,
 	}, "\n")
 	servers, err := Parse([]byte(body))
-	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
-	}
-	if len(servers) != 1 || servers[0].Link != vlessLink {
-		t.Fatalf("expected only valid sibling link, got %+v", servers)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
+	assert.Equal(t, vlessLink, servers[0].Link)
 }
 
 func TestParseLinksIgnoresSpiderX(t *testing.T) {
@@ -56,28 +49,28 @@ func TestParseLinksIgnoresSpiderX(t *testing.T) {
 		"trojan://pw@example.com:443?security=tls&spx=%2Fcrawl#BadTrojanTLS",
 	}, "\n")
 	servers, err := Parse([]byte(bad + "\n" + vless + "\n" + trojan))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 2 || servers[0].Link != vless || servers[1].Link != trojan {
-		t.Fatalf("Parse = %+v; want the VLESS and Trojan SpiderX links retained in order", servers)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 2)
+	assert.Equal(t, vless, servers[0].Link)
+	assert.Equal(t, trojan, servers[1].Link)
 	for i, want := range []struct{ name, sni, sid string }{
 		{"VLESS", "v.example", "ab"},
 		{"Trojan", "t.example", "cd"},
 	} {
-		if servers[i].Name != want.name {
-			t.Errorf("server %d name = %q, want %q", i, servers[i].Name, want.name)
-		}
+		assert.Equal(t, want.name, servers[i].Name, "server %d name", i)
 		o, err := servers[i].ParseOutbound()
-		if err != nil {
-			t.Fatalf("%s: ParseOutbound: %v", want.name, err)
+		require.NoError(t, err, "%s: ParseOutbound", want.name)
+		tls, ok := o["tls"].(map[string]any)
+		if !assert.True(t, ok, "%s outbound missing tls", want.name) {
+			continue
 		}
-		tls, _ := o["tls"].(map[string]any)
-		reality, _ := tls["reality"].(map[string]any)
-		if tls == nil || reality == nil || tls["server_name"] != want.sni || reality["public_key"] != "PUBKEY" || reality["short_id"] != want.sid {
-			t.Errorf("%s outbound changed other parameters: %#v", want.name, o)
+		reality, ok := tls["reality"].(map[string]any)
+		if !assert.True(t, ok, "%s outbound missing reality", want.name) {
+			continue
 		}
+		assert.Equal(t, want.sni, tls["server_name"], "%s outbound changed server_name", want.name)
+		assert.Equal(t, "PUBKEY", reality["public_key"], "%s outbound changed public_key", want.name)
+		assert.Equal(t, want.sid, reality["short_id"], "%s outbound changed short_id", want.name)
 	}
 }
 
@@ -90,9 +83,9 @@ func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
 	const invalid = prefix + "&xPaddingBytes=100--1"
 	body := strings.Join([]string{padding, session, invalid, post, safe}, "\n")
 	servers, err := Parse([]byte(body))
-	if err != nil || len(servers) != 1 || servers[0].Link != safe {
-		t.Fatalf("expected only the unchanged bounded link, got %v, %v", servers, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
+	assert.Equal(t, safe, servers[0].Link)
 }
 
 func TestParseLinksHysteria2ServerPorts(t *testing.T) {
@@ -107,13 +100,10 @@ func TestParseLinksHysteria2ServerPorts(t *testing.T) {
 		valid, implicitUpperBound, base,
 	}, "\n")
 	servers, err := Parse([]byte(body))
-	if err != nil || len(servers) != 3 {
-		t.Fatalf("expected the two bounded hopping links and the base link, got %v, %v", servers, err)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 3)
 	for i, want := range []string{valid, implicitUpperBound, base} {
-		if servers[i].Link != want {
-			t.Errorf("link %d = %q, want %q", i, servers[i].Link, want)
-		}
+		assert.Equal(t, want, servers[i].Link, "link %d", i)
 	}
 }
 
@@ -122,12 +112,8 @@ func TestParseBase64(t *testing.T) {
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		body := enc.EncodeToString([]byte(list))
 		servers, err := Parse([]byte(body))
-		if err != nil {
-			t.Fatalf("%v: %v", enc, err)
-		}
-		if len(servers) != 2 {
-			t.Fatalf("%v: got %d servers", enc, len(servers))
-		}
+		require.NoError(t, err)
+		require.Len(t, servers, 2)
 	}
 }
 
@@ -135,21 +121,17 @@ func TestParseBase64(t *testing.T) {
 func TestParseUnrecognizedBase64KeepsOriginalError(t *testing.T) {
 	body := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 800_000)))
 	servers, err := Parse([]byte(body))
-	if len(servers) != 0 || err == nil || !strings.HasPrefix(err.Error(), "subscription link list could not be read:") {
-		t.Fatalf("Parse() = %d servers, err=%v", len(servers), err)
-	}
+	assert.Empty(t, servers)
+	require.Error(t, err)
+	assert.True(t, strings.HasPrefix(err.Error(), "subscription link list could not be read:"), "error = %v", err)
 }
 
 func TestParseDeduplicates(t *testing.T) {
 	renamed := strings.Replace(vlessLink, "#Server%20One", "#Renamed", 1)
 	otherPassword := strings.Replace(trojanLink, "trojan://password@", "trojan://different@", 1)
 	servers, err := Parse([]byte(strings.Join([]string{vlessLink, renamed, trojanLink, otherPassword}, "\n")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 3 {
-		t.Fatalf("expected one server per unique profile, got %d", len(servers))
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 3, "expected one server per unique profile")
 }
 
 func TestParseSingBoxJSON(t *testing.T) {
@@ -160,116 +142,81 @@ func TestParseSingBoxJSON(t *testing.T) {
 		{"type":"shadowsocks","tag":"Node B","server":"b.example","server_port":8388,"method":"aes-128-gcm","password":"x"}
 	]}`
 	servers, err := Parse([]byte(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 2 {
-		t.Fatalf("got %d servers, want 2 (groups excluded)", len(servers))
-	}
-	if servers[0].Name != "Node A" || servers[0].Link != "" {
-		t.Errorf("first: %+v", servers[0])
-	}
-	if _, tagged := servers[0].Outbound["tag"]; tagged {
-		t.Error("tag must be stripped; the compiler assigns it from the connection ID")
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 2, "groups should be excluded")
+	assert.Equal(t, "Node A", servers[0].Name)
+	assert.Empty(t, servers[0].Link)
+	assert.NotContains(t, servers[0].Outbound, "tag", "tag must be stripped; the compiler assigns it from the connection ID")
 }
 
 func TestParseBareArray(t *testing.T) {
 	body := `[{"type":"trojan","tag":"T","server":"t.example","server_port":443,"password":"p"}]`
 	servers, err := Parse([]byte(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(servers) != 1 || servers[0].Name != "T" {
-		t.Fatalf("got %+v", servers)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
+	assert.Equal(t, "T", servers[0].Name)
 }
 
 func TestParseRejectsUnusableFeeds(t *testing.T) {
-	if _, err := Parse([]byte("   ")); err == nil {
-		t.Error("empty body accepted")
-	}
-	if _, err := Parse([]byte("proxies:\n  - name: x")); err == nil {
-		t.Error("Clash YAML without a usable server accepted")
-	}
-	if _, err := Parse([]byte("no links here")); err == nil {
-		t.Error("body without links accepted")
-	}
-	_, err := Parse([]byte("<!DOCTYPE html><html><body>login</body></html>"))
-	if err == nil || !strings.Contains(err.Error(), "web page") {
-		t.Errorf("HTML page: %v", err)
-	}
+	_, err := Parse([]byte("   "))
+	assert.Error(t, err, "empty body accepted")
+	_, err = Parse([]byte("proxies:\n  - name: x"))
+	assert.Error(t, err, "Clash YAML without a usable server accepted")
+	_, err = Parse([]byte("no links here"))
+	assert.Error(t, err, "body without links accepted")
+	_, err = Parse([]byte("<!DOCTYPE html><html><body>login</body></html>"))
+	assert.ErrorContains(t, err, "web page")
 }
 
 func TestProfileKeyStableAcrossRenames(t *testing.T) {
 	a := Server{Link: vlessLink}
 	b := Server{Link: strings.Replace(vlessLink, "#Server%20One", "#Other", 1)}
-	if a.ProfileKey() != b.ProfileKey() {
-		t.Error("fragment rename changed the profile key")
-	}
+	assert.Equal(t, a.ProfileKey(), b.ProfileKey(), "fragment rename changed the profile key")
 	c := Server{Link: strings.Replace(vlessLink, "example.com:443", "example.com:8443", 1)}
-	if a.ProfileKey() == c.ProfileKey() {
-		t.Error("port change kept the profile key")
-	}
+	assert.NotEqual(t, a.ProfileKey(), c.ProfileKey(), "port change kept the profile key")
 	d := Server{Link: trojanLink}
 	e := Server{Link: strings.Replace(trojanLink, "trojan://password@", "trojan://different@", 1)}
-	if d.ProfileKey() == e.ProfileKey() {
-		t.Error("password change kept the profile key")
-	}
+	assert.NotEqual(t, d.ProfileKey(), e.ProfileKey(), "password change kept the profile key")
 }
 
 func TestProfileKeyFallsBackToRawUnparsedLink(t *testing.T) {
 	a := Server{Link: "bogus://broken"}
 	b := Server{Link: "bogus://broken"}
 	c := Server{Link: "bogus://other"}
-	if a.ProfileKey() != b.ProfileKey() {
-		t.Error("identical unparsed links have different profile keys")
-	}
-	if a.ProfileKey() == c.ProfileKey() {
-		t.Error("different unparsed links share a profile key")
-	}
+	assert.Equal(t, a.ProfileKey(), b.ProfileKey(), "identical unparsed links have different profile keys")
+	assert.NotEqual(t, a.ProfileKey(), c.ProfileKey(), "different unparsed links share a profile key")
 }
 
 func TestParseUserinfo(t *testing.T) {
 	u := ParseUserinfo("upload=100; download=200; total=1000; expire=1700000000")
-	if u == nil || u.Upload != 100 || u.Download != 200 || u.Total != 1000 || u.Expire != 1700000000 {
-		t.Fatalf("got %+v", u)
-	}
-	if ParseUserinfo("") != nil {
-		t.Error("empty header parsed")
-	}
-	if ParseUserinfo("garbage") != nil {
-		t.Error("unrecognized header parsed")
-	}
+	require.NotNil(t, u)
+	assert.Equal(t, int64(100), u.Upload)
+	assert.Equal(t, int64(200), u.Download)
+	assert.Equal(t, int64(1000), u.Total)
+	assert.Equal(t, int64(1700000000), u.Expire)
+	assert.Nil(t, ParseUserinfo(""), "empty header parsed")
+	assert.Nil(t, ParseUserinfo("garbage"), "unrecognized header parsed")
 	partial := ParseUserinfo("download=5; total=10")
-	if partial == nil || partial.Download != 5 || partial.Upload != -1 {
-		t.Fatalf("partial: %+v", partial)
-	}
+	require.NotNil(t, partial)
+	assert.Equal(t, int64(5), partial.Download)
+	assert.Equal(t, int64(-1), partial.Upload)
 }
 
 func TestFetch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("User-Agent") == "" {
-			t.Error("missing User-Agent")
-		}
-		if r.Header.Get("X-Hwid") != "" {
-			t.Error("default fetch sent an installation ID")
-		}
+		assert.NotEmpty(t, r.Header.Get("User-Agent"), "missing User-Agent")
+		assert.Empty(t, r.Header.Get("X-Hwid"), "default fetch sent an installation ID")
 		w.Header().Set("subscription-userinfo", "upload=1; download=2; total=3")
 		w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(vlessLink))))
 	}))
 	defer srv.Close()
 	body, ui, err := Fetch(context.Background(), srv.URL, "", AllowLocalLiteral)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ui == nil || ui.Total != 3 {
-		t.Fatalf("userinfo: %+v", ui)
-	}
+	require.NoError(t, err)
+	require.NotNil(t, ui)
+	assert.Equal(t, int64(3), ui.Total)
 	servers, err := Parse(body)
-	if err != nil || len(servers) != 1 {
-		t.Fatalf("parse: %v %d", err, len(servers))
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
 }
 
 func TestFetchErrors(t *testing.T) {
@@ -277,12 +224,10 @@ func TestFetchErrors(t *testing.T) {
 		http.Error(w, "nope", http.StatusForbidden)
 	}))
 	defer srv.Close()
-	if _, _, err := Fetch(context.Background(), srv.URL, "", AllowLocalLiteral); err == nil {
-		t.Error("HTTP 403 accepted")
-	}
-	if _, _, err := Fetch(context.Background(), "ftp://example.com", "", PublicOnly); err == nil {
-		t.Error("non-HTTP scheme accepted")
-	}
+	_, _, err := Fetch(context.Background(), srv.URL, "", AllowLocalLiteral)
+	assert.Error(t, err, "HTTP 403 accepted")
+	_, _, err = Fetch(context.Background(), "ftp://example.com", "", PublicOnly)
+	assert.Error(t, err, "non-HTTP scheme accepted")
 }
 
 func TestFetchErrorDoesNotLeakURL(t *testing.T) {
@@ -293,13 +238,9 @@ func TestFetchErrorDoesNotLeakURL(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, _, err := Fetch(ctx, srv.URL+"/sub/TOKEN-SECRET-123?token=TOKEN-SECRET-123", "", AllowLocalLiteral)
-	if err == nil {
-		t.Fatal("expected a timeout error")
-	}
+	require.Error(t, err, "expected a timeout error")
 	// The error outlives the URL in the status API, journal, and exports.
-	if strings.Contains(err.Error(), "TOKEN-SECRET-123") {
-		t.Errorf("fetch error leaks the provider token: %v", err)
-	}
+	assert.NotContains(t, err.Error(), "TOKEN-SECRET-123", "fetch error leaks the provider token")
 }
 
 // TestLegacyJSONProfileKey checks that the 1.0 projection matches the key of
@@ -360,27 +301,18 @@ func TestLegacyJSONProfileKey(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, ok := tt.server.LegacyJSONProfileKey()
 			if len(tt.dropped) == 0 {
-				if ok || got != ([32]byte{}) {
-					t.Fatalf("LegacyJSONProfileKey() = %x, %v; want zero key, false", got, ok)
-				}
+				require.False(t, ok)
+				require.Equal(t, [32]byte{}, got)
 				return
 			}
-			if !ok {
-				t.Fatal("LegacyJSONProfileKey() reported no legacy projection")
-			}
+			require.True(t, ok, "LegacyJSONProfileKey() reported no legacy projection")
 			legacy := maps.Clone(tt.server.Outbound)
 			for _, field := range tt.dropped {
-				if _, present := tt.server.Outbound[field]; !present {
-					t.Fatalf("LegacyJSONProfileKey() removed %q from the caller's outbound", field)
-				}
+				require.Contains(t, tt.server.Outbound, field, "LegacyJSONProfileKey() removed %q from the caller's outbound", field)
 				delete(legacy, field)
 			}
-			if want := (Server{Outbound: legacy}).ProfileKey(); got != want {
-				t.Errorf("LegacyJSONProfileKey() = %x, want 1.0 key %x", got, want)
-			}
-			if got == tt.server.ProfileKey() {
-				t.Error("legacy key equals the current profile key")
-			}
+			assert.Equal(t, (Server{Outbound: legacy}).ProfileKey(), got)
+			assert.NotEqual(t, tt.server.ProfileKey(), got, "legacy key equals the current profile key")
 		})
 	}
 }

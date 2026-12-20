@@ -10,6 +10,7 @@ import (
 
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateNativeSRSFixtures(t *testing.T) {
@@ -22,16 +23,14 @@ func TestValidateNativeSRSFixtures(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			data, err := os.ReadFile("testdata/" + fixture.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count, err := ValidateNativeSRS(data); err != nil || count == 0 {
-				t.Fatalf("native rule count = %d, err = %v", count, err)
-			}
+			require.NoError(t, err)
+			count, err := ValidateNativeSRS(data)
+			require.NoError(t, err)
+			require.NotZero(t, count, "native rule count")
 			if fixture.nativeOnly {
-				if editable := Decode(SRS, data); editable.Valid || len(editable.List.Entries) != 0 {
-					t.Fatalf("editable import must still reject non-convertible predicates: %+v", editable)
-				}
+				editable := Decode(SRS, data)
+				require.False(t, editable.Valid, "editable import must still reject non-convertible predicates")
+				require.Empty(t, editable.List.Entries, "editable import must still reject non-convertible predicates")
 			}
 		})
 	}
@@ -61,9 +60,9 @@ func TestValidateNativeSRSLogicalPredicates(t *testing.T) {
 			}},
 		},
 	}}}
-	if count, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err != nil || count != 5 {
-		t.Fatalf("native rule count = %d, err = %v; want 5 rule nodes", count, err)
-	}
+	count, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...))
+	require.NoError(t, err)
+	require.Equal(t, 5, count, "want 5 rule nodes")
 }
 
 func TestValidateNativeSRSRejectsMalformedAndUnsupported(t *testing.T) {
@@ -112,9 +111,8 @@ func TestValidateNativeSRSRejectsMalformedAndUnsupported(t *testing.T) {
 		{"truncated string", "string value", packSRSTestBody(t, 2, []byte{1, 0, 3, 1, 1})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ValidateNativeSRS(tc.data); err == nil || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
-			}
+			_, err := ValidateNativeSRS(tc.data)
+			require.ErrorContains(t, err, tc.reason)
 		})
 	}
 }
@@ -138,9 +136,8 @@ func TestValidateNativeSRSRuleTreeLimits(t *testing.T) {
 		{"too deep", "logical rule nested too deep", deep},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ValidateNativeSRS(packSRSTestBody(t, 2, tc.body)); err == nil || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
-			}
+			_, err := ValidateNativeSRS(packSRSTestBody(t, 2, tc.body))
+			require.ErrorContains(t, err, tc.reason)
 		})
 	}
 }
@@ -161,9 +158,8 @@ func TestValidateNativeSRSStringAndRegexLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := writeNativeSRSTestRules(t, option.HeadlessRule{Type: "default", DefaultOptions: tc.fields})
-			if _, err := ValidateNativeSRS(data); err == nil || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
-			}
+			_, err := ValidateNativeSRS(data)
+			require.ErrorContains(t, err, tc.reason)
 		})
 	}
 }
@@ -172,19 +168,15 @@ func TestValidateNativeSRSRegexBudgetAcrossRules(t *testing.T) {
 	rules := slices.Repeat([]option.HeadlessRule{{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
 		DomainRegex: []string{`(?:abcdefghijklmnopqrstuvwxyz){64}`},
 	}}}, 5)
-	if _, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules[:4]...)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err == nil || !strings.Contains(err.Error(), "total regular expression program limit") {
-		t.Fatalf("expected aggregate program rejection, got %v", err)
-	}
+	_, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules[:4]...))
+	require.NoError(t, err)
+	_, err = ValidateNativeSRS(writeNativeSRSTestRules(t, rules...))
+	require.ErrorContains(t, err, "total regular expression program limit")
 }
 
 func writeNativeSRSTestRules(t *testing.T, rules ...option.HeadlessRule) []byte {
 	t.Helper()
 	var data bytes.Buffer
-	if err := srs.Write(&data, option.PlainRuleSet{Rules: rules}, 2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, srs.Write(&data, option.PlainRuleSet{Rules: rules}, 2))
 	return data.Bytes()
 }

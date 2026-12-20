@@ -6,12 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -50,9 +51,7 @@ clients: []
 func parseFixture(t *testing.T, raw []byte) *model.Config {
 	t.Helper()
 	cfg, err := model.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return cfg
 }
 
@@ -63,79 +62,55 @@ func candidate(t *testing.T, name string) *model.Config {
 
 func putFile(t *testing.T, path string, raw []byte) {
 	t.Helper()
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 }
 
 func fileBytes(t *testing.T, path string) []byte {
 	t.Helper()
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return raw
 }
 
 func checkFile(t *testing.T, path string, raw []byte) {
 	t.Helper()
-	if !bytes.Equal(fileBytes(t, path), raw) {
-		t.Errorf("unexpected contents after transaction: %s", path)
-	}
+	assert.Equal(t, raw, fileBytes(t, path), "unexpected contents after transaction: %s", path)
 }
 
 func checkMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
 	st, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode() != want {
-		t.Errorf("%s: mode %v, want %v", path, st.Mode(), want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, want, st.Mode(), "%s: mode", path)
 }
 
 func loadCurrent(t *testing.T, path string) *model.Config {
 	t.Helper()
 	cfg, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return cfg
 }
 
 func loadPrevious(t *testing.T, path string) *model.Config {
 	t.Helper()
 	cfg, err := Previous(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return cfg
 }
 
 func TestFirewallBackendSaveLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte("firewall: {backend: nftables}\n"))
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	cfg := loadCurrent(t, path)
-	if got := cfg.Firewall.Backend; got != "nftables" {
-		t.Fatalf("backend after migration = %q, want nftables", got)
-	}
+	require.Equal(t, "nftables", cfg.Firewall.Backend, "backend after migration")
 
 	cfg.Firewall.Backend = "iptables"
 	saveConfig(t, path, cfg)
 	cfg.Firewall.Backend = "iptables-nft"
-	if err := Save(path, cfg); err == nil || !strings.Contains(err.Error(), "firewall.backend:") {
-		t.Fatalf("saving unsupported backend: %v", err)
-	}
-	if got := loadCurrent(t, path).Firewall.Backend; got != "iptables" {
-		t.Fatalf("current backend = %q, want iptables", got)
-	}
-	if got := loadPrevious(t, path).Firewall.Backend; got != "nftables" {
-		t.Fatalf("previous backend = %q, want nftables", got)
-	}
+	require.ErrorContains(t, Save(path, cfg), "firewall.backend:", "saving unsupported backend")
+	require.Equal(t, "iptables", loadCurrent(t, path).Firewall.Backend, "current backend")
+	require.Equal(t, "nftables", loadPrevious(t, path).Firewall.Backend, "previous backend")
 }
 
 func TestDNSUDPFallbackSaveLoad(t *testing.T) {
@@ -151,37 +126,25 @@ dns:
   failure: direct
   upstreams: ['https://192.0.2.53/dns-query']
 `))
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	cfg := loadCurrent(t, path)
-	if got := cfg.DNS.UDPFallback; got != "" {
-		t.Fatalf("fallback after migration = %q, want disabled", got)
-	}
+	require.Empty(t, cfg.DNS.UDPFallback, "fallback after migration")
 
 	const endpoint = "192.168.10.53:53"
 	cfg.DNS.UDPFallback = endpoint
 	saveConfig(t, path, cfg)
 	cfg = loadCurrent(t, path)
-	if got := cfg.DNS.UDPFallback; got != endpoint {
-		t.Fatalf("saved fallback = %q, want %q", got, endpoint)
-	}
+	require.Equal(t, endpoint, cfg.DNS.UDPFallback, "saved fallback")
 
 	cfg.DNS.UDPFallback = ""
 	saveConfig(t, path, cfg)
-	if got := loadCurrent(t, path).DNS.UDPFallback; got != "" {
-		t.Fatalf("fallback after clearing = %q, want disabled", got)
-	}
-	if got := loadPrevious(t, path).DNS.UDPFallback; got != endpoint {
-		t.Fatalf("previous fallback = %q, want %q", got, endpoint)
-	}
+	require.Empty(t, loadCurrent(t, path).DNS.UDPFallback, "fallback after clearing")
+	require.Equal(t, endpoint, loadPrevious(t, path).DNS.UDPFallback, "previous fallback")
 }
 
 func saveConfig(t *testing.T, path string, cfg *model.Config) {
 	t.Helper()
-	if err := Save(path, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Save(path, cfg))
 }
 
 func checkConfig(t *testing.T, got, want *model.Config) {
@@ -189,24 +152,19 @@ func checkConfig(t *testing.T, got, want *model.Config) {
 	// Match the existing persistence semantics: model.Marshal normalizes
 	// omitted and explicitly empty collections to the same YAML.
 	x, err := got.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	y, err := want.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.SchemaVersion != 1 || got.Revision != "" || !bytes.Equal(x, y) {
-		t.Errorf("assembled config differs:\n got %s\nwant %s", x, y)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.SchemaVersion, "assembled config schema_version")
+	assert.Empty(t, got.Revision, "assembled config revision")
+	assert.Equal(t, string(y), string(x), "assembled config differs")
 }
 
 func rootManifest(t *testing.T, path string) manifest {
 	t.Helper()
 	m, err := decodeRoot(fileBytes(t, path))
-	if err != nil || m.Rules == "" {
-		t.Fatalf("expected managed root: %v", err)
-	}
+	require.NoError(t, err, "expected managed root")
+	require.NotEmpty(t, m.Rules, "expected managed root")
 	return m
 }
 
@@ -218,9 +176,7 @@ func objectFiles(t *testing.T, path string) map[string][]byte {
 	t.Helper()
 	dir := path + ".store"
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	files := make(map[string][]byte, len(entries))
 	for _, entry := range entries {
 		files[entry.Name()] = fileBytes(t, filepath.Join(dir, entry.Name()))
@@ -237,57 +193,38 @@ groups:
   - {name: Media, target: direct, udp_ports: ["3478", "50000-50100"]}
   - {name: Off, target: direct, udp_ports: ["3479"], disabled: true}
 `))
-	if err := Save(path, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Save(path, cfg))
 	stored, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(stored.Groups, cfg.Groups) {
-		t.Fatalf("loaded groups = %+v, want %+v", stored.Groups, cfg.Groups)
-	}
+	require.NoError(t, err)
+	require.Equal(t, cfg.Groups, stored.Groups, "loaded groups")
 }
 
 func TestPanelTLSPathsSurviveMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte("api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}\n"))
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	cfg := loadCurrent(t, path)
-	if cfg.API.TLSCertFile != "/etc/panel/cert.pem" || cfg.API.TLSKeyFile != "/etc/panel/key.pem" {
-		t.Fatalf("managed settings lost TLS paths: %q, %q", cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
-	}
+	require.Equal(t, "/etc/panel/cert.pem", cfg.API.TLSCertFile, "managed settings lost TLS cert path")
+	require.Equal(t, "/etc/panel/key.pem", cfg.API.TLSKeyFile, "managed settings lost TLS key path")
 }
 
 func TestWANsSurviveMigrationAndSnapshots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte("lan: {interface: br0, wan: ' eth+ '}\n"))
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	wantLegacy := model.LAN{Interface: "br0", WAN: " eth+ "}
-	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
-		t.Fatalf("migration changed legacy LAN: %+v", got)
-	}
+	require.Equal(t, wantLegacy, loadCurrent(t, path).LAN, "migration changed legacy LAN")
 
 	cfg := parseFixture(t, []byte(`lan: {interface: br0, wan: "", additional_wans: [ppp0, eth4]}`))
 	saveConfig(t, path, cfg)
 	wantMulti := model.LAN{Interface: "br0"}
 	wantMulti.AdditionalWANs = []string{"ppp0", "eth4"}
-	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
-		t.Fatalf("managed settings lost WAN list: %+v", got)
-	}
-	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
-		t.Fatalf("previous changed legacy WAN: %+v", got)
-	}
+	require.Equal(t, wantMulti, loadCurrent(t, path).LAN, "managed settings lost WAN list")
+	require.Equal(t, wantLegacy, loadPrevious(t, path).LAN, "previous changed legacy WAN")
 
 	cfg.LAN.WAN = "eth3"
 	saveConfig(t, path, cfg)
-	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
-		t.Fatalf("previous lost WAN list or populated empty scalar: %+v", got)
-	}
+	require.Equal(t, wantMulti, loadPrevious(t, path).LAN, "previous lost WAN list or populated empty scalar")
 }
 
 func TestConfirmedLANsSurviveManagedSaveAndPrevious(t *testing.T) {
@@ -296,9 +233,8 @@ func TestConfirmedLANsSurviveManagedSaveAndPrevious(t *testing.T) {
 	cfg := parseFixture(t, []byte("lan: {interface: br0, confirmed_lans: {br0: "+digest+"}, strict_ingress: true}"))
 	checkConfirmation := func(c *model.Config) {
 		t.Helper()
-		if !c.LAN.StrictIngress || !reflect.DeepEqual(c.LAN.ConfirmedLANs, map[string]string{"br0": digest}) {
-			t.Fatalf("stored LAN confirmation changed: %+v", c.LAN)
-		}
+		require.True(t, c.LAN.StrictIngress, "stored LAN confirmation changed: %+v", c.LAN)
+		require.Equal(t, map[string]string{"br0": digest}, c.LAN.ConfirmedLANs, "stored LAN confirmation changed: %+v", c.LAN)
 	}
 	clone := cfg.Clone()
 	checkConfirmation(clone)
@@ -309,9 +245,9 @@ func TestConfirmedLANsSurviveManagedSaveAndPrevious(t *testing.T) {
 	checkConfirmation(loadCurrent(t, path))
 	cfg.LAN.ConfirmedLANs = nil
 	saveConfig(t, path, cfg)
-	if got := loadCurrent(t, path).LAN; len(got.ConfirmedLANs) != 0 || !got.StrictIngress {
-		t.Fatalf("revocation changed strict ingress or was not saved: %+v", got)
-	}
+	got := loadCurrent(t, path).LAN
+	require.Empty(t, got.ConfirmedLANs, "revocation was not saved: %+v", got)
+	require.True(t, got.StrictIngress, "revocation changed strict ingress: %+v", got)
 	checkConfirmation(loadPrevious(t, path))
 }
 
@@ -325,16 +261,17 @@ clients:
 `))
 	check := func(cfg *model.Config, ipv4 string) {
 		t.Helper()
-		if len(cfg.Networks) != 1 || cfg.Networks[0].DirectSourceIPv4 != ipv4 || cfg.Networks[0].DirectSourceIPv6 != "2001:0DB8::90" ||
-			len(cfg.Clients) != 1 || cfg.Clients[0].DirectSourceIPv4 != "system" || cfg.Clients[0].DirectSourceIPv6 != "2001:0DB8::78" ||
-			cfg.Clients[0].Mode != "" || cfg.Clients[0].Target != "" {
-			t.Fatalf("Direct source settings changed: networks=%+v clients=%+v", cfg.Networks, cfg.Clients)
-		}
+		require.Len(t, cfg.Networks, 1, "Direct source settings changed: networks=%+v clients=%+v", cfg.Networks, cfg.Clients)
+		require.Equal(t, ipv4, cfg.Networks[0].DirectSourceIPv4, "Direct source settings changed: networks=%+v", cfg.Networks)
+		require.Equal(t, "2001:0DB8::90", cfg.Networks[0].DirectSourceIPv6, "Direct source settings changed: networks=%+v", cfg.Networks)
+		require.Len(t, cfg.Clients, 1, "Direct source settings changed: clients=%+v", cfg.Clients)
+		require.Equal(t, "system", cfg.Clients[0].DirectSourceIPv4, "Direct source settings changed: clients=%+v", cfg.Clients)
+		require.Equal(t, "2001:0DB8::78", cfg.Clients[0].DirectSourceIPv6, "Direct source settings changed: clients=%+v", cfg.Clients)
+		require.Empty(t, cfg.Clients[0].Mode, "Direct source settings changed: clients=%+v", cfg.Clients)
+		require.Empty(t, cfg.Clients[0].Target, "Direct source settings changed: clients=%+v", cfg.Clients)
 	}
 	check(loadCurrent(t, path), "192.0.2.90")
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	cfg := loadCurrent(t, path)
 	check(cfg, "192.0.2.90")
 	cfg.Networks[0].DirectSourceIPv4 = "192.0.2.78"
@@ -352,57 +289,44 @@ func TestMigratePreservesRevisionsAndCompilerOutput(t *testing.T) {
 	wantCurrent, wantPrevious := parseFixture(t, old), parseFixture(t, previous)
 	checkConfig(t, loadCurrent(t, path), wantCurrent)
 	checkConfig(t, loadPrevious(t, path), wantPrevious)
-	if legacy, err := Legacy(path); !legacy || err != nil {
-		t.Fatalf("expected legacy root: %v, %v", legacy, err)
-	}
-	if managed, err := ConfirmManaged(path); managed || err != nil {
-		t.Fatalf("legacy root treated as managed: %t, %v", managed, err)
-	}
+	legacy, err := Legacy(path)
+	require.NoError(t, err, "expected legacy root")
+	require.True(t, legacy, "expected legacy root")
+	managed, err := ConfirmManaged(path)
+	require.NoError(t, err, "legacy root treated as managed")
+	require.False(t, managed, "legacy root treated as managed")
 	checkFile(t, path, old)
-	if _, err := os.Stat(path + ".store"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy reads created a store: %v", err)
-	}
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	_, err = os.Stat(path + ".store")
+	require.ErrorIs(t, err, os.ErrNotExist, "legacy reads created a store")
+	require.NoError(t, Migrate(path))
 	got := loadCurrent(t, path)
 	checkConfig(t, got, wantCurrent)
 	checkConfig(t, loadPrevious(t, path), wantPrevious)
 	for _, cfg := range []*model.Config{got, wantCurrent} {
-		if cfg.Revision != "" {
-			t.Fatal("runtime revision was persisted")
-		}
+		require.Empty(t, cfg.Revision, "runtime revision was persisted")
 	}
 	before, err := compile.Compile(compile.Input{Config: wantCurrent, RuleSetDir: "/synthetic/rules"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	after, err := compile.Compile(compile.Input{Config: got, RuleSetDir: "/synthetic/rules"})
-	if err != nil || !reflect.DeepEqual(before, after) {
-		t.Fatalf("migration changed engine configuration, rule sets or firewall plan: %v", err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, before, after, "migration changed engine configuration, rule sets or firewall plan")
 	checkFile(t, path+".previous", previous)
 	checkFile(t, objectPath(path, backupPrefix, digest(old)), old)
 	checkFile(t, objectPath(path, previousBackup, digest(previous)), previous)
 	checkMode(t, path, 0o600)
 	checkMode(t, path+".store", os.ModeDir|0o700)
 	entries, err := os.ReadDir(path + ".store")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, entry := range entries {
 		checkMode(t, filepath.Join(path+".store", entry.Name()), 0o600)
 	}
 	root := fileBytes(t, path)
-	if bytes.Contains(root, []byte("domain.example.org")) || !bytes.Contains(root, []byte("keep.example.org")) {
-		t.Fatal("disk root did not separate groups from other settings")
-	}
-	if legacy, err := Legacy(path); legacy || err != nil {
-		t.Fatalf("expected managed root: %v, %v", legacy, err)
-	}
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NotContains(t, string(root), "domain.example.org", "disk root did not separate groups from other settings")
+	require.Contains(t, string(root), "keep.example.org", "disk root did not separate groups from other settings")
+	legacy, err = Legacy(path)
+	require.NoError(t, err, "expected managed root")
+	require.False(t, legacy, "expected managed root")
+	require.NoError(t, Migrate(path))
 	checkFile(t, path, root)
 }
 
@@ -414,26 +338,21 @@ func TestMigrateRejectsSymlinkedLegacyPreviousSnapshot(t *testing.T) {
 	previous := []byte("# Older settings\r\ngroups: []\r\n")
 	putFile(t, path, legacy)
 	putFile(t, target, previous)
-	if err := os.Symlink(target, path+".previous"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(target, path+".previous"))
 
 	err := Migrate(path)
-	if err == nil || !strings.HasPrefix(err.Error(), "rollback snapshot could not be read:") {
-		t.Fatalf("migration with symlinked rollback snapshot: %v", err)
-	}
+	require.Error(t, err, "migration with symlinked rollback snapshot")
+	require.True(t, strings.HasPrefix(err.Error(), "rollback snapshot could not be read:"), "migration with symlinked rollback snapshot: %v", err)
 	var pathErr *os.PathError
-	if !errors.As(err, &pathErr) || pathErr.Path != path+".previous" {
-		t.Fatalf("rollback snapshot read error = %v, pathErr = %#v, want path %s", err, pathErr, path+".previous")
-	}
+	require.ErrorAs(t, err, &pathErr, "rollback snapshot read error")
+	require.Equal(t, path+".previous", pathErr.Path, "rollback snapshot read error path")
 	checkFile(t, path, legacy)
 	checkFile(t, target, previous)
-	if linkTarget, err := os.Readlink(path + ".previous"); err != nil || linkTarget != target {
-		t.Fatalf("legacy previous symlink changed: %q, %v", linkTarget, err)
-	}
-	if _, err := os.Lstat(path + ".store"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("store directory lstat = %v, want os.ErrNotExist", err)
-	}
+	linkTarget, err := os.Readlink(path + ".previous")
+	require.NoError(t, err, "legacy previous symlink changed")
+	require.Equal(t, target, linkTarget, "legacy previous symlink changed")
+	_, err = os.Lstat(path + ".store")
+	require.ErrorIs(t, err, os.ErrNotExist, "store directory lstat")
 }
 
 func TestFirstLegacySaveArchivesBothFiles(t *testing.T) {
@@ -461,9 +380,7 @@ func TestMigratePreservesLegacyVersionDefaults(t *testing.T) {
 			want := parseFixture(t, []byte(raw))
 			putFile(t, path, []byte(raw))
 			checkConfig(t, loadCurrent(t, path), want)
-			if err := Migrate(path); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, Migrate(path))
 			checkConfig(t, loadCurrent(t, path), want)
 		})
 	}
@@ -488,28 +405,20 @@ func TestLegacyMigrationBeforeAndAfterCommitFailure(t *testing.T) {
 	previous := []byte("# Older settings\ngroups: []\n")
 	putFile(t, path, old)
 	putFile(t, path+".previous", previous)
-	if err := os.Mkdir(path+".store", 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(path+".store", 0o700))
 	// A byte-identical archive from an earlier attempt is not owned by this one.
 	putFile(t, objectPath(path, backupPrefix, digest(old)), old)
 	objects := objectFiles(t, path)
 	failure := errors.New("synthetic migration failure")
-	if err := saveAtFault(t, path, nil, renameRoot, failure); !errors.Is(err, failure) || errors.Is(err, ErrDurabilityUncertain) {
-		t.Fatalf("precommit migration failure: %v", err)
-	}
+	err := saveAtFault(t, path, nil, renameRoot, failure)
+	require.ErrorIs(t, err, failure, "precommit migration failure")
+	require.NotErrorIs(t, err, ErrDurabilityUncertain, "precommit migration failure")
 	checkFile(t, path, old)
 	checkFile(t, path+".previous", previous)
-	if !reflect.DeepEqual(objectFiles(t, path), objects) {
-		t.Fatal("precommit migration changed the existing store objects")
-	}
-	if err := saveAtFault(t, path, nil, syncRoot, failure); !errors.Is(err, ErrDurabilityUncertain) {
-		t.Fatalf("postcommit migration sync failure: %v", err)
-	}
+	require.Equal(t, objects, objectFiles(t, path), "precommit migration changed the existing store objects")
+	require.ErrorIs(t, saveAtFault(t, path, nil, syncRoot, failure), ErrDurabilityUncertain, "postcommit migration sync failure")
 	root := fileBytes(t, path)
-	if err := Migrate(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, Migrate(path))
 	checkFile(t, path, root)
 	checkFile(t, path+".previous", previous)
 	checkFile(t, objectPath(path, backupPrefix, digest(old)), old)
@@ -528,21 +437,15 @@ func TestSettingsChangeRetainsRulesAndChecksExistingRoot(t *testing.T) {
 	putFile(t, path, broken)
 	next := current.Clone()
 	next.API.Listen = "127.0.0.1:8087"
-	if err := Save(path, next); err == nil {
-		t.Fatal("settings-only save replaced corrupt current data")
-	}
+	require.Error(t, Save(path, next), "settings-only save replaced corrupt current data")
 	checkFile(t, path, broken)
 	putFile(t, path, root)
 	invalid := next.Clone()
 	invalid.Groups[0].Target = "unknown"
-	if err := Save(path, invalid); err == nil {
-		t.Fatal("save accepted an invalid candidate")
-	}
+	require.Error(t, Save(path, invalid), "save accepted an invalid candidate")
 	checkFile(t, path, root)
 	saveConfig(t, path, next)
-	if got := rootManifest(t, path).Rules; got != rules {
-		t.Fatalf("settings-only save changed rules ref from %s to %s", rules, got)
-	}
+	require.Equal(t, rules, rootManifest(t, path).Rules, "settings-only save changed rules ref")
 	checkConfig(t, loadCurrent(t, path), next)
 	checkConfig(t, loadPrevious(t, path), current)
 }
@@ -566,9 +469,7 @@ func TestNativeRuleSetRefreshPreservesRulesRefAndPrevious(t *testing.T) {
 	refreshed := cfg.Clone()
 	refreshed.NativeRuleSets[0].Digest = strings.Repeat("b", 64)
 	saveConfig(t, path, refreshed)
-	if got := rootManifest(t, path).Rules; got != rules {
-		t.Fatalf("digest-only refresh changed the group rules ref from %s to %s", rules, got)
-	}
+	require.Equal(t, rules, rootManifest(t, path).Rules, "digest-only refresh changed the group rules ref")
 	checkConfig(t, loadCurrent(t, path), refreshed)
 	checkConfig(t, loadPrevious(t, path), cfg)
 }
@@ -584,13 +485,10 @@ func TestPrecommitFailuresPreserveCurrentAndPrevious(t *testing.T) {
 			root := fileBytes(t, path)
 			objects := objectFiles(t, path)
 			err := saveAtFault(t, path, next, at, failure)
-			if !errors.Is(err, failure) || errors.Is(err, ErrDurabilityUncertain) {
-				t.Fatalf("precommit failure: %v", err)
-			}
+			require.ErrorIs(t, err, failure, "precommit failure")
+			require.NotErrorIs(t, err, ErrDurabilityUncertain, "precommit failure")
 			checkFile(t, path, root)
-			if !reflect.DeepEqual(objectFiles(t, path), objects) {
-				t.Fatal("precommit error changed the existing store objects")
-			}
+			require.Equal(t, objects, objectFiles(t, path), "precommit error changed the existing store objects")
 			checkConfig(t, loadCurrent(t, path), current)
 			checkConfig(t, loadPrevious(t, path), previous)
 			saveConfig(t, path, next)
@@ -607,26 +505,18 @@ func TestPrecommitFailureKeepsNewlyReachablePreviousRules(t *testing.T) {
 	previousRules := objectPath(path, rulesPrefix, rootManifest(t, path).Rules)
 	saveConfig(t, path, current)
 	root, objects := fileBytes(t, path), objectFiles(t, path)
-	if err := os.Remove(previousRules); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(previousRules))
 	failure := errors.New("synthetic staged root failure")
-	if err := saveAtFault(t, path, previous, stageRoot, failure); !errors.Is(err, failure) {
-		t.Fatalf("precommit failure: %v", err)
-	}
+	require.ErrorIs(t, saveAtFault(t, path, previous, stageRoot, failure), failure, "precommit failure")
 	checkFile(t, path, root)
 	checkConfig(t, loadPrevious(t, path), previous)
-	if !reflect.DeepEqual(objectFiles(t, path), objects) {
-		t.Fatal("only the now-reachable rules should survive the failed save")
-	}
+	require.Equal(t, objects, objectFiles(t, path), "only the now-reachable rules should survive the failed save")
 }
 
 func saveAtFault(t *testing.T, path string, cfg *model.Config, at string, failure error) error {
 	t.Helper()
 	s, err := openStore(path, unix.LOCK_EX)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer s.close()
 	s.fault = func(step string) error {
 		if step == at {
@@ -647,64 +537,57 @@ func TestUncertainSyncRetryDoesNotRotatePrevious(t *testing.T) {
 	oldBytes := fileBytes(t, oldSnapshot)
 	failure := errors.New("synthetic sync failure")
 	err := saveAtFault(t, path, next, syncRoot, failure)
-	if !errors.Is(err, failure) || !errors.Is(err, ErrDurabilityUncertain) {
-		t.Fatalf("post-rename sync failure: %v", err)
-	}
+	require.ErrorIs(t, err, failure, "post-rename sync failure")
+	require.ErrorIs(t, err, ErrDurabilityUncertain, "post-rename sync failure")
 	root := fileBytes(t, path)
 	checkConfig(t, loadCurrent(t, path), next)
 	checkConfig(t, loadPrevious(t, path), current)
 	checkFile(t, oldSnapshot, oldBytes)
-	if err := saveAtFault(t, path, next, syncRoot, failure); !errors.Is(err, ErrDurabilityUncertain) {
-		t.Fatalf("retry did not check directory durability: %v", err)
-	}
+	require.ErrorIs(t, saveAtFault(t, path, next, syncRoot, failure), ErrDurabilityUncertain, "retry did not check directory durability")
 	checkFile(t, oldSnapshot, oldBytes)
-	if err := saveAtFault(t, path, before, stageRoot, failure); !errors.Is(err, failure) {
-		t.Fatalf("different candidate failure: %v", err)
-	}
+	require.ErrorIs(t, saveAtFault(t, path, before, stageRoot, failure), failure, "different candidate failure")
 	checkFile(t, oldSnapshot, oldBytes)
 	saveConfig(t, path, loadCurrent(t, path))
 	checkFile(t, path, root)
 	checkConfig(t, loadPrevious(t, path), current)
-	if _, err := os.Stat(oldSnapshot); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("obsolete snapshot was not reclaimed after confirmed commit: %v", err)
-	}
+	_, err = os.Stat(oldSnapshot)
+	require.ErrorIs(t, err, os.ErrNotExist, "obsolete snapshot was not reclaimed after confirmed commit")
 }
 
 func TestInterruptedProcessAndSharedReaderLock(t *testing.T) {
 	if action := os.Getenv("KEENPROXY_CONFIGSTORE_TEST_ACTION"); action != "" {
 		path := os.Getenv("KEENPROXY_CONFIGSTORE_TEST_PATH")
 		if action == "reader" {
-			if s, err := openStore(path, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
-				if s != nil {
-					s.close()
-				}
-				t.Fatalf("exclusive lock was not held out by reader in another process: %v", err)
+			s, err := openStore(path, unix.LOCK_EX|unix.LOCK_NB)
+			if s != nil {
+				s.close()
 			}
+			require.ErrorIs(t, err, unix.EWOULDBLOCK, "exclusive lock was not held out by reader in another process")
 			checkConfig(t, loadCurrent(t, path), candidate(t, "current"))
 			return
 		}
 		s, err := openStore(path, unix.LOCK_EX)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		s.fault = func(step string) error {
 			if step == action {
 				os.Exit(29) // No deferred cleanup; the next process must recover.
 			}
 			return nil
 		}
-		t.Fatalf("did not interrupt child writer: %v", s.save(candidate(t, "next")))
+		require.Failf(t, "did not interrupt child writer", "%v", s.save(candidate(t, "next")))
 	}
 	run := func(t *testing.T, path, action string, exit int) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedProcessAndSharedReaderLock$")
 		cmd.Env = append(os.Environ(), "KEENPROXY_CONFIGSTORE_TEST_ACTION="+action, "KEENPROXY_CONFIGSTORE_TEST_PATH="+path)
 		out, err := cmd.CombinedOutput()
-		var child *exec.ExitError
-		if exit == 0 && err == nil || errors.As(err, &child) && child.ExitCode() == exit {
+		if exit == 0 {
+			require.NoError(t, err, "child %s:\n%s", action, out)
 			return
 		}
-		t.Fatalf("child %s: %v\n%s", action, err, out)
+		var child *exec.ExitError
+		require.ErrorAs(t, err, &child, "child %s:\n%s", action, out)
+		require.Equal(t, exit, child.ExitCode(), "child %s:\n%s", action, out)
 	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	before, current, next := candidate(t, "before"), candidate(t, "current"), candidate(t, "next")
@@ -712,9 +595,7 @@ func TestInterruptedProcessAndSharedReaderLock(t *testing.T) {
 	saveConfig(t, path, current)
 	func() {
 		s, err := openStore(path, unix.LOCK_SH)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		defer s.close()
 		run(t, path, "reader", 0)
 	}()
@@ -730,9 +611,7 @@ func TestInterruptedProcessAndSharedReaderLock(t *testing.T) {
 	objects := objectFiles(t, path)
 	func() {
 		s, err := openStore(path, unix.LOCK_EX)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		defer s.close()
 		syncFailure := errors.New("synthetic restarted process sync failure")
 		s.fault = func(step string) error {
@@ -741,23 +620,21 @@ func TestInterruptedProcessAndSharedReaderLock(t *testing.T) {
 			}
 			return nil
 		}
-		if managed, err := s.confirmManaged(); !managed || !errors.Is(err, ErrDurabilityUncertain) || !errors.Is(err, syncFailure) {
-			t.Fatalf("confirmation after interrupted commit: %t, %v", managed, err)
-		}
+		managed, err := s.confirmManaged()
+		require.True(t, managed, "confirmation after interrupted commit")
+		require.ErrorIs(t, err, ErrDurabilityUncertain, "confirmation after interrupted commit")
+		require.ErrorIs(t, err, syncFailure, "confirmation after interrupted commit")
 	}()
-	if !reflect.DeepEqual(objectFiles(t, path), objects) {
-		t.Fatal("failed confirmation deleted objects that could still be referenced")
-	}
-	if managed, err := ConfirmManaged(path); !managed || err != nil {
-		t.Fatalf("retry confirmation: %t, %v", managed, err)
-	}
+	require.Equal(t, objects, objectFiles(t, path), "failed confirmation deleted objects that could still be referenced")
+	managed, err := ConfirmManaged(path)
+	require.NoError(t, err, "retry confirmation")
+	require.True(t, managed, "retry confirmation")
 	checkFile(t, path, root)
 	checkConfig(t, loadPrevious(t, path), current)
 	saveConfig(t, path, next)
 	entries, err := os.ReadDir(path + ".store")
-	if err != nil || len(entries) != 3 {
-		t.Fatalf("durable root must retain only two rules and one snapshot: %v, %v", entries, err)
-	}
+	require.NoError(t, err, "durable root must retain only two rules and one snapshot")
+	require.Len(t, entries, 3, "durable root must retain only two rules and one snapshot: %v", entries)
 }
 
 func TestManagedCorruptionNeverUsesReplacementOrFallback(t *testing.T) {
@@ -770,53 +647,38 @@ func TestManagedCorruptionNeverUsesReplacementOrFallback(t *testing.T) {
 	rulesPath := objectPath(path, rulesPrefix, root.Rules)
 	rules := fileBytes(t, rulesPath)
 	_, otherRules, err := splitConfig(previous)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, raw := range [][]byte{[]byte("[not YAML"), []byte("[]\n"), otherRules} {
 		putFile(t, rulesPath, raw)
-		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
-			t.Fatalf("current rule substitution was accepted: %v", err)
-		}
-		if err := Save(path, previous); err == nil {
-			t.Fatal("save discarded corrupt current data")
-		}
+		_, err := Load(path)
+		require.ErrorContains(t, err, "digest mismatch", "current rule substitution was accepted")
+		require.Error(t, Save(path, previous), "save discarded corrupt current data")
 		checkFile(t, path, rootBytes)
 	}
 	putFile(t, rulesPath, rules)
 	snapshotPath := objectPath(path, snapshotPrefix, root.Previous)
 	snapshot := fileBytes(t, snapshotPath)
-	if err := os.Remove(snapshotPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Previous(path); err == nil || errors.Is(err, ErrNoPrevious) {
-		t.Fatalf("missing dependency treated as absent optional previous: %v", err)
-	}
+	require.NoError(t, os.Remove(snapshotPath))
+	_, err = Previous(path)
+	require.Error(t, err, "missing dependency treated as absent optional previous")
+	require.NotErrorIs(t, err, ErrNoPrevious, "missing dependency treated as absent optional previous")
 	putFile(t, snapshotPath, rootBytes)
-	if _, err := Previous(path); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
-		t.Fatalf("previous snapshot substitution was accepted: %v", err)
-	}
+	_, err = Previous(path)
+	require.ErrorContains(t, err, "digest mismatch", "previous snapshot substitution was accepted")
 	putFile(t, snapshotPath, snapshot)
 	previousRulesPath := objectPath(path, rulesPrefix, digest(otherRules))
 	putFile(t, previousRulesPath, rules)
-	if _, err := Previous(path); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
-		t.Fatalf("previous endpoint accepted substituted rules: %v", err)
-	}
-	if err := Migrate(path); err != nil {
-		t.Fatalf("unrelated history corruption prevented confirming the active root: %v", err)
-	}
+	_, err = Previous(path)
+	require.ErrorContains(t, err, "digest mismatch", "previous endpoint accepted substituted rules")
+	require.NoError(t, Migrate(path), "unrelated history corruption prevented confirming the active root")
 	saveConfig(t, path, cfg)
 	checkFile(t, path, rootBytes)
 	putFile(t, previousRulesPath, otherRules)
-	if err := os.Remove(rulesPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil || errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing current rules was treated as absent root: %v", err)
-	}
-	if err := Save(path, previous); err == nil {
-		t.Fatal("save repaired a broken digest reference by overwriting the root")
-	}
+	require.NoError(t, os.Remove(rulesPath))
+	_, err = Load(path)
+	require.Error(t, err, "missing current rules was treated as absent root")
+	require.NotErrorIs(t, err, os.ErrNotExist, "missing current rules was treated as absent root")
+	require.Error(t, Save(path, previous), "save repaired a broken digest reference by overwriting the root")
 	checkFile(t, path, rootBytes)
 	checkConfig(t, loadPrevious(t, path), previous)
 	// A genuine save uses the valid active revision as its new previous.
@@ -873,30 +735,24 @@ func TestStrictManagedYAML(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			putFile(t, path, tc.raw)
 			_, err := Load(path)
-			if err == nil {
-				t.Fatal("malformed root was accepted")
-			}
-			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
+			require.Error(t, err, "malformed root was accepted")
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}
 	quoted := bytes.Replace(original, []byte("rules: "+m.Rules), []byte("rules: \""+m.Rules+"\""), 1)
 	putFile(t, path, quoted)
-	if _, err := Load(path); err != nil {
-		t.Fatalf("quoted rules reference was rejected: %v", err)
-	}
+	_, err := Load(path)
+	require.NoError(t, err, "quoted rules reference was rejected")
 	for _, rules := range []string{"", "null\n", "{}\n", "- null\n", "[]\n---\n[]\n", "- {name: sample, target: direct, unknown: field}\n"} {
 		m.Rules = digest([]byte(rules))
 		putFile(t, objectPath(path, rulesPrefix, m.Rules), []byte(rules))
 		raw, err := yaml.Marshal(&m)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		putFile(t, path, raw)
-		if _, err := Load(path); err == nil {
-			t.Errorf("invalid rules YAML accepted at matching digest: %q", rules)
-		}
+		_, err = Load(path)
+		assert.Error(t, err, "invalid rules YAML accepted at matching digest: %q", rules)
 	}
 }
 
@@ -907,24 +763,13 @@ func TestSymlinkedStorageAndRootsAreRejected(t *testing.T) {
 	m := rootManifest(t, path)
 	for _, entry := range []string{path, path + ".store", objectPath(path, rulesPrefix, m.Rules)} {
 		original := entry + ".held"
-		if err := os.Rename(entry, original); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(original, entry); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Load(path); err == nil {
-			t.Errorf("followed symlink reading %s", entry)
-		}
-		if err := Save(path, candidate(t, "next")); err == nil {
-			t.Errorf("accepted symlink on save: %s", entry)
-		}
-		if err := os.Remove(entry); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(original, entry); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Rename(entry, original))
+		require.NoError(t, os.Symlink(original, entry))
+		_, err := Load(path)
+		assert.Error(t, err, "followed symlink reading %s", entry)
+		assert.Error(t, Save(path, candidate(t, "next")), "accepted symlink on save: %s", entry)
+		require.NoError(t, os.Remove(entry))
+		require.NoError(t, os.Rename(original, entry))
 		checkConfig(t, loadCurrent(t, path), cfg)
 	}
 }
@@ -933,9 +778,9 @@ func TestStoreNamespacesAndNoCleanupWithoutReadableRoot(t *testing.T) {
 	dir := t.TempDir()
 	path, other := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "other.yaml")
 	old, current, next := candidate(t, "old"), candidate(t, "current"), candidate(t, "next")
-	if legacy, err := Legacy(path); !legacy || err != nil {
-		t.Fatalf("missing root treated as managed: %v, %v", legacy, err)
-	}
+	legacy, err := Legacy(path)
+	require.NoError(t, err, "missing root treated as managed")
+	require.True(t, legacy, "missing root treated as managed")
 	saveConfig(t, path, old)
 	saveConfig(t, path, current)
 	saveConfig(t, other, current)
@@ -944,37 +789,25 @@ func TestStoreNamespacesAndNoCleanupWithoutReadableRoot(t *testing.T) {
 	retained := objectPath(path, snapshotPrefix, m.Previous)
 	snap := fileBytes(t, retained)
 	putFile(t, path, []byte("not a YAML mapping\n"))
-	if err := Save(path, next); err == nil {
-		t.Fatal("save replaced a corrupt root")
-	}
+	require.Error(t, Save(path, next), "save replaced a corrupt root")
 	checkFile(t, retained, snap)
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := Migrate(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing legacy root unexpectedly migrated: %v", err)
-	}
+	require.NoError(t, os.Remove(path))
+	require.ErrorIs(t, Migrate(path), os.ErrNotExist, "missing legacy root unexpectedly migrated")
 	checkFile(t, retained, snap)
 	objects := objectFiles(t, path)
 	failure := errors.New("synthetic first save failure")
-	if err := saveAtFault(t, path, next, stageRoot, failure); !errors.Is(err, failure) {
-		t.Fatalf("precommit first save failure: %v", err)
-	}
-	if !reflect.DeepEqual(objectFiles(t, path), objects) {
-		t.Fatal("precommit error changed objects without a readable root")
-	}
+	require.ErrorIs(t, saveAtFault(t, path, next, stageRoot, failure), failure, "precommit first save failure")
+	require.Equal(t, objects, objectFiles(t, path), "precommit error changed objects without a readable root")
 	saveConfig(t, path, next)
 	checkFile(t, retained, snap)
 	staged := filepath.Join(path+".store", tempPrefix+strings.Repeat("a", 32))
 	putFile(t, staged, []byte("abandoned temporary root"))
 	saveConfig(t, path, next)
 	checkFile(t, retained, snap)
-	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("commit confirmation left abandoned staging files: %v", err)
-	}
-	if _, err := Previous(path); !errors.Is(err, ErrNoPrevious) {
-		t.Fatalf("fresh root inherited stale snapshot: %v", err)
-	}
+	_, err = os.Stat(staged)
+	require.ErrorIs(t, err, os.ErrNotExist, "commit confirmation left abandoned staging files")
+	_, err = Previous(path)
+	require.ErrorIs(t, err, ErrNoPrevious, "fresh root inherited stale snapshot")
 	checkConfig(t, loadCurrent(t, other), old)
 	checkConfig(t, loadPrevious(t, other), current)
 }

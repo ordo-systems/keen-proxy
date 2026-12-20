@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -22,13 +21,13 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { occupied.Close() })
 
 	for _, tc := range []struct {
@@ -64,8 +63,12 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 				publishStartupState(ctx, state, listening, path, log)
 				cancel()
 			})
-			if (err != nil) != tc.listenFail || called == tc.listenFail {
-				t.Fatalf("serveAPI: error = %v, listening callback called = %t", err, called)
+			if tc.listenFail {
+				require.Error(t, err, "serveAPI: listening callback called = %t", called)
+				require.False(t, called, "serveAPI: listening callback called")
+			} else {
+				require.NoError(t, err, "serveAPI: listening callback called = %t", called)
+				require.True(t, called, "serveAPI: listening callback called")
 			}
 			if tc.listenFail {
 				if tc.mode != "active" {
@@ -75,11 +78,10 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 			}
 			got, err := os.ReadFile(path)
 			if tc.mode == "active" || (tc.mode == "management-only" && !tc.listenFail) {
-				if want := fmt.Sprintf("%s %d\n", tc.mode, os.Getpid()); err != nil || string(got) != want {
-					t.Fatalf("startup state = %q, %v; want %q", got, err, want)
-				}
-			} else if !os.IsNotExist(err) {
-				t.Fatalf("unexpected startup state = %q, %v", got, err)
+				require.NoError(t, err, "startup state")
+				require.Equal(t, fmt.Sprintf("%s %d\n", tc.mode, os.Getpid()), string(got), "startup state")
+			} else {
+				require.ErrorIs(t, err, os.ErrNotExist, "unexpected startup state = %q", got)
 			}
 		})
 	}
@@ -105,7 +107,7 @@ func TestPublishStartupStateParkedCancelledBeforeAPIListening(t *testing.T) {
 	select {
 	case state <- "management-only":
 	case <-watchdog.C:
-		t.Fatal("publishStartupState did not receive the parked handoff")
+		require.FailNow(t, "publishStartupState did not receive the parked handoff")
 	}
 
 	cancel()
@@ -113,18 +115,15 @@ func TestPublishStartupStateParkedCancelledBeforeAPIListening(t *testing.T) {
 	select {
 	case <-done:
 	case <-watchdog.C:
-		t.Fatal("publishStartupState did not return after cancellation")
+		require.FailNow(t, "publishStartupState did not return after cancellation")
 	}
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("startup marker Lstat = %v, want os.ErrNotExist", err)
-	}
+	_, err := os.Lstat(path)
+	require.ErrorIs(t, err, os.ErrNotExist, "startup marker Lstat")
 }
 
 func TestNewAPITokenIsNotLogged(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer occupied.Close()
 	cfg := &model.Config{}
 	cfg.API.Listen = occupied.Addr().String()
@@ -133,20 +132,13 @@ func TestNewAPITokenIsNotLogged(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	// Token creation runs before bind. A held port exercises that branch
 	// without starting an HTTP server.
-	if err := serveAPI(t.Context(), cfg.API, demo.New(cfg), nil, log, nil); err == nil {
-		t.Fatal("occupied API listener unexpectedly started")
-	}
+	require.Error(t, serveAPI(t.Context(), cfg.API, demo.New(cfg), nil, log, nil), "occupied API listener unexpectedly started")
 	raw, err := os.ReadFile(cfg.API.TokenFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	token := strings.TrimSpace(string(raw))
-	if token == "" || !strings.Contains(logs.String(), "login token created") {
-		t.Fatal("token creation did not complete")
-	}
-	if strings.Contains(logs.String(), token) {
-		t.Fatal("login token was logged")
-	}
+	require.NotEmpty(t, token, "token creation did not complete")
+	require.Contains(t, logs.String(), "login token created", "token creation did not complete")
+	require.NotContains(t, logs.String(), token, "login token was logged")
 }
 
 func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
@@ -154,24 +146,16 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 	configPath := filepath.Join(dir, "config.yaml")
 	raw := []byte("dns: {upstreams: [\"https://1.1.1.1/dns-query\"]}\n" +
 		"networks:\n  - {name: Home, cidr: 192.168.7.0/24, mode: split, target: direct}\n")
-	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(configPath, raw, 0o600))
 	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
 	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{ProtectedPrefixes: protected}, nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(out.Plan.ProtectedPrefixes, protected) {
-		t.Fatalf("ProtectedPrefixes = %v, want %v", out.Plan.ProtectedPrefixes, protected)
-	}
+	require.NoError(t, err)
+	require.Equal(t, protected, out.Plan.ProtectedPrefixes, "ProtectedPrefixes")
 	rules := out.Plan.Render()
 	for _, prefix := range protected {
-		if !strings.Contains(rules, "-d "+prefix.String()+" -j RETURN") {
-			t.Errorf("dry-run plan lost protected destination %s:\n%s", prefix, rules)
-		}
+		assert.Contains(t, rules, "-d "+prefix.String()+" -j RETURN", "dry-run plan lost protected destination %s", prefix)
 	}
 
 	const profile = "synthetic-connection-secret"
@@ -182,28 +166,29 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 		var got strings.Builder
 		writeDryRun(&got, out, t.TempDir(), sensitive)
 		text := got.String()
-		if strings.Contains(text, profile) != sensitive || strings.Contains(text, ruleSet) != sensitive ||
-			!strings.Contains(text, "# jumps\niptables") {
-			t.Fatalf("unexpected dry-run output (sensitive=%t): %q", sensitive, text)
+		if sensitive {
+			require.Contains(t, text, profile, "unexpected dry-run output (sensitive=%t)", sensitive)
+			require.Contains(t, text, ruleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
+		} else {
+			require.NotContains(t, text, profile, "unexpected dry-run output (sensitive=%t)", sensitive)
+			require.NotContains(t, text, ruleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
 		}
+		require.Contains(t, text, "# jumps\niptables", "unexpected dry-run output (sensitive=%t)", sensitive)
 	}
 }
 
 func TestNFTCLIReadOnlyModesRejectLegacyConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
 	for _, mode := range []string{"-check-nft", "-verify-nft"} {
 		t.Run(mode, func(t *testing.T) {
 			stdout, stderr, code := runKeenproxy(t, mode, "-config", path, "-rule-sets", filepath.Join(dir, "rules"))
-			if code != 1 || stdout != "" || !strings.Contains(stderr, "requires firewall.backend: nftables") {
-				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
-			}
-			if _, err := os.Stat(filepath.Join(dir, "rules")); !os.IsNotExist(err) {
-				t.Fatalf("read-only command touched rule-set directory: %v", err)
-			}
+			require.Equal(t, 1, code, "stdout %q, stderr %q", stdout, stderr)
+			require.Empty(t, stdout, "exit %d, stderr %q", code, stderr)
+			require.Contains(t, stderr, "requires firewall.backend: nftables")
+			_, err := os.Stat(filepath.Join(dir, "rules"))
+			require.ErrorIs(t, err, os.ErrNotExist, "read-only command touched rule-set directory")
 		})
 	}
 }
@@ -211,9 +196,7 @@ func TestNFTCLIReadOnlyModesRejectLegacyConfig(t *testing.T) {
 func TestNFTVerifyRejectsZeroEligibleIngress(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600))
 	// No command runner is needed: the compiled plan already proves that
 	// installed hooks could not admit LAN traffic.
 	t.Setenv("PATH", dir)
@@ -221,34 +204,27 @@ func TestNFTVerifyRejectsZeroEligibleIngress(t *testing.T) {
 		func(*model.Config) (topology.Topology, error) {
 			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}, nil
 		})
-	if err == nil || !strings.Contains(err.Error(), "no eligible LAN ingress") {
-		t.Fatalf("verify with zero eligible interfaces: %v", err)
-	}
+	require.ErrorContains(t, err, "no eligible LAN ingress", "verify with zero eligible interfaces")
 }
 
 func TestNativeDryRunEmitsRawBatchToEOF(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600))
 	out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rules"), false,
 		func(*model.Config) (topology.Topology, error) { return topology.Topology{}, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var got strings.Builder
-	if err := writeDryRun(&got, out, dir, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, writeDryRun(&got, out, dir, false))
 	before, batch, found := strings.Cut(got.String(), "# nft -f -\n")
-	if !found || before != "" || !strings.HasPrefix(batch, "create table ip keenproxy ") ||
-		!strings.Contains(batch, "hook prerouting priority -99;") ||
-		!strings.Contains(batch, "hook prerouting priority -98;") ||
-		!strings.Contains(batch, "hook forward priority -5;") ||
-		strings.Contains(batch, "iptables") || !strings.HasSuffix(batch, "\n") {
-		t.Fatalf("invalid native dry-run framing or missing hook priorities:\n%s", got.String())
-	}
+	require.True(t, found, "invalid native dry-run framing:\n%s", got.String())
+	require.Empty(t, before, "invalid native dry-run framing:\n%s", got.String())
+	require.True(t, strings.HasPrefix(batch, "create table ip keenproxy "), "invalid native dry-run framing:\n%s", got.String())
+	require.Contains(t, batch, "hook prerouting priority -99;", "missing hook priority")
+	require.Contains(t, batch, "hook prerouting priority -98;", "missing hook priority")
+	require.Contains(t, batch, "hook forward priority -5;", "missing hook priority")
+	require.NotContains(t, batch, "iptables")
+	require.True(t, strings.HasSuffix(batch, "\n"), "invalid native dry-run framing:\n%s", got.String())
 }
 
 func TestDryRunPreservesRoutingAcrossConfigMigration(t *testing.T) {
@@ -264,58 +240,43 @@ groups:
     entries: [work.example, 198.51.100.0/24, excluded.example]
     disabled_entries: [excluded.example]
 `)
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	dryRun := func() compile.Output {
 		t.Helper()
 		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (topology.Topology, error) {
 			return topology.Topology{}, nil
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return out
 	}
 	before := dryRun()
-	if got, err := os.ReadFile(path); err != nil || string(got) != string(raw) {
-		t.Fatalf("read-only dry-run changed the legacy configuration: %q, %v", got, err)
-	}
-	if err := configstore.Migrate(path); err != nil {
-		t.Fatal(err)
-	}
-	if after := dryRun(); !reflect.DeepEqual(before, after) {
-		t.Fatal("disk migration changed the compiled routing or firewall configuration")
-	}
+	got, err := os.ReadFile(path)
+	require.NoError(t, err, "read-only dry-run changed the legacy configuration")
+	require.Equal(t, string(raw), string(got), "read-only dry-run changed the legacy configuration")
+	require.NoError(t, configstore.Migrate(path))
+	require.Equal(t, before, dryRun(), "disk migration changed the compiled routing or firewall configuration")
 }
 
 func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(configPath, []byte("{}\n"), 0o600))
 	readErr := errors.New("route feed unavailable")
 	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{}, readErr
 	})
-	if !errors.Is(err, readErr) {
-		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)
-	}
+	require.ErrorIs(t, err, readErr, "dry-run must propagate protected prefix read failures")
 
 	_, err = dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{ScopeUnavailable: "configured DNS address is not present"}, nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "configured DNS address is not present") {
-		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
-	}
+	require.ErrorContains(t, err, "configured DNS address is not present", "dry-run did not reject unavailable scope")
 
 	_, err = dryRunOutput(configPath, "", dir, false, func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{ScopeCarrierConflict: true, ScopeUnavailable: "carrier tun-fixture is a WAN"}, nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "WAN") || strings.Contains(err.Error(), "tun-fixture") {
-		t.Fatalf("dry-run must explain the WAN conflict without naming the carrier: %v", err)
-	}
+	require.ErrorContains(t, err, "WAN", "dry-run must explain the WAN conflict without naming the carrier")
+	require.NotContains(t, err.Error(), "tun-fixture", "dry-run must explain the WAN conflict without naming the carrier")
 }
 
 func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
@@ -328,15 +289,11 @@ func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
 	cfg.Defaults()
 	cfg.DNS.Route, cfg.DNS.Connection = "connection", "local"
 	cfg.DNS.Upstreams = []string{"tls://192.0.2.53"}
-	if err := configstore.Save(path, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, configstore.Save(path, cfg))
 	_, err := dryRunOutput(path, "", dir, true, func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{}, nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
-		t.Fatalf("dry-run accepted a non-VPN DNS interface: %v", err)
-	}
+	require.ErrorContains(t, err, "not a verified outbound VPN", "dry-run accepted a non-VPN DNS interface")
 }
 
 func TestDryRunPreservesUnassignedDirectSource(t *testing.T) {
@@ -344,37 +301,26 @@ func TestDryRunPreservesUnassignedDirectSource(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	const address = "192.0.2.78"
 	raw := []byte("networks: [{name: LAN, cidr: 198.51.100.0/24, mode: split, direct_source_ipv4: " + address + "}]\n")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	readTopology := func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{}, nil
 	}
 	for _, sensitive := range []bool{false, true} {
 		out, err := dryRunOutput(path, "", dir, sensitive, readTopology)
-		if err != nil {
-			t.Fatalf("dry-run sensitive=%v rejected a saved binding: %v", sensitive, err)
-		}
+		require.NoError(t, err, "dry-run sensitive=%v rejected a saved binding", sensitive)
 		var plan struct {
 			Outbounds []map[string]any `json:"outbounds"`
 		}
-		if err := json.Unmarshal(out.SingBox, &plan); err != nil {
-			t.Fatal(err)
-		}
-		if !slices.ContainsFunc(plan.Outbounds, func(o map[string]any) bool {
+		require.NoError(t, json.Unmarshal(out.SingBox, &plan))
+		require.True(t, slices.ContainsFunc(plan.Outbounds, func(o map[string]any) bool {
 			return o["type"] == "direct" && o["inet4_bind_address"] == address
-		}) {
-			t.Fatalf("dry-run sensitive=%v dropped the saved Direct source", sensitive)
-		}
+		}), "dry-run sensitive=%v dropped the saved Direct source", sensitive)
 	}
-	if got, err := os.ReadFile(path); err != nil || string(raw) != string(got) {
-		t.Fatalf("dry-run modified configuration: %q, %v", got, err)
-	}
+	got, err := os.ReadFile(path)
+	require.NoError(t, err, "dry-run modified configuration")
+	require.Equal(t, string(raw), string(got), "dry-run modified configuration")
 	invalid := strings.Replace(string(raw), address, "not-an-ip", 1)
-	if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dryRunOutput(path, "", dir, false, readTopology); err == nil {
-		t.Fatal("dry-run accepted a malformed Direct source")
-	}
+	require.NoError(t, os.WriteFile(path, []byte(invalid), 0o600))
+	_, err = dryRunOutput(path, "", dir, false, readTopology)
+	require.Error(t, err, "dry-run accepted a malformed Direct source")
 }

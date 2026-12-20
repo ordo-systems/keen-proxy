@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
 	"github.com/oschwald/maxminddb-golang/v2"
+	"github.com/stretchr/testify/require"
 )
 
 // Child values of a search-tree fixture node besides node indexes.
@@ -143,95 +143,67 @@ var sharedTrees = []struct {
 
 func TestIPv6AliasFixtureExercisesIncludeAliasedNetworks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "alias.mmdb")
-	if err := os.WriteFile(path, ipv6AliasSharedTree(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, ipv6AliasSharedTree(), 0o600))
 	db, err := Open(path)
-	if err != nil {
-		t.Fatalf("fixture must open like a valid database: %v", err)
-	}
+	require.NoError(t, err, "fixture must open like a valid database")
 	defer db.Close()
 
 	limit := 4 * (uint64(db.r.Metadata.NodeCount) + 1)
 	var withoutAliases, withAliases uint64
 	for res := range db.r.Networks(maxminddb.IncludeNetworksWithoutData()) {
-		if err := res.Err(); err != nil {
-			t.Fatalf("unexpected traversal error without aliases: %v", err)
-		}
+		require.NoError(t, res.Err(), "unexpected traversal error without aliases")
 		withoutAliases++
 	}
 	for res := range db.r.Networks(maxminddb.IncludeAliasedNetworks(), maxminddb.IncludeNetworksWithoutData()) {
-		if err := res.Err(); err != nil {
-			t.Fatalf("unexpected traversal error with aliases: %v", err)
-		}
+		require.NoError(t, res.Err(), "unexpected traversal error with aliases")
 		withAliases++
 	}
-	if withoutAliases > limit {
-		t.Fatalf("precondition failed: withoutAliases=%d exceeds limit=%d", withoutAliases, limit)
-	}
-	if withAliases <= limit {
-		t.Fatalf("precondition failed: withAliases=%d does not exceed limit=%d", withAliases, limit)
-	}
-	if err := db.CheckTree(t.Context()); !errors.Is(err, ErrTooManyNetworks) || !errors.Is(err, ErrInvalidTree) {
-		t.Fatalf("CheckTree error = %v, want ErrTooManyNetworks (and ErrInvalidTree)", err)
-	}
+	require.LessOrEqual(t, withoutAliases, limit, "precondition failed: withoutAliases exceeds limit")
+	require.Greater(t, withAliases, limit, "precondition failed: withAliases does not exceed limit")
+	err = db.CheckTree(t.Context())
+	require.ErrorIs(t, err, ErrTooManyNetworks)
+	require.ErrorIs(t, err, ErrInvalidTree)
 }
 
 func TestCheckTreeWrapsMalformedTraversalError(t *testing.T) {
 	// Node 0 points left to an out-of-bounds record offset (above node_count+16+dataLen)
 	// so Open succeeds but Networks yields a non-budget InvalidDatabaseError.
 	path := filepath.Join(t.TempDir(), "corrupt.mmdb")
-	if err := os.WriteFile(path, mmdbFixture(4, [][2]int{{10_000, toData}}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, mmdbFixture(4, [][2]int{{10_000, toData}}), 0o600))
 	db, err := Open(path)
-	if err != nil {
-		t.Fatalf("fixture must open before traversal: %v", err)
-	}
+	require.NoError(t, err, "fixture must open before traversal")
 	defer db.Close()
 	err = db.CheckTree(t.Context())
-	if !errors.Is(err, ErrInvalidTree) || errors.Is(err, ErrTooManyNetworks) {
-		t.Fatalf("CheckTree error = %v, want ErrInvalidTree without ErrTooManyNetworks", err)
-	}
+	require.ErrorIs(t, err, ErrInvalidTree)
+	require.NotErrorIs(t, err, ErrTooManyNetworks)
 }
 
 func TestCheckTreeCachesSuccessfulValidation(t *testing.T) {
 	db := openFixture(t, mmdbFixture(4, bfsTree(15)))
-	if err := db.CheckTree(t.Context()); err != nil {
-		t.Fatalf("first CheckTree error = %v", err)
-	}
+	require.NoError(t, db.CheckTree(t.Context()), "first CheckTree")
 	// Any re-walk would now fail at the node-count check, so passing proves the
 	// second call reused the remembered result instead of walking the tree.
 	setLimits(t, 0, 0, maxPrefixes)
-	if err := db.CheckTree(t.Context()); err != nil {
-		t.Fatalf("second CheckTree error = %v, want cached success", err)
-	}
+	require.NoError(t, db.CheckTree(t.Context()), "second CheckTree: want cached success")
 }
 
 func TestPrefixesRejectsSharedSearchTree(t *testing.T) {
 	for _, tc := range sharedTrees {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "dag.mmdb")
-			if err := os.WriteFile(path, tc.raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(path, tc.raw, 0o600))
 			db, err := Open(path)
-			if err != nil {
-				t.Fatalf("fixture must open like a valid database: %v", err)
-			}
+			require.NoError(t, err, "fixture must open like a valid database")
 			defer db.Close()
-			if _, err := db.Prefixes([]string{"RU"}); !errors.Is(err, ErrTooManyNetworks) {
-				t.Fatalf("Prefixes error = %v, want %v", err, ErrTooManyNetworks)
-			}
+			_, err = db.Prefixes([]string{"RU"})
+			require.ErrorIs(t, err, ErrTooManyNetworks)
 		})
 	}
 }
 
 func TestUpdateRejectsSharedSearchTree(t *testing.T) {
 	good := filepath.Join(t.TempDir(), "good.mmdb")
-	if err := geoiptest.WriteTestDB(good, map[string]string{"10.0.0.0/8": "RU"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(good, map[string]string{"10.0.0.0/8": "RU"}))
 	files := map[string][]byte{}
 	files["/good.mmdb"], _ = os.ReadFile(good)
 	for i, tc := range sharedTrees {
@@ -245,42 +217,32 @@ func TestUpdateRejectsSharedSearchTree(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewStore(t.TempDir())
 			store.Client = srv.Client()
-			if _, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
+			_, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{})
+			require.NoError(t, err)
 			src := URLSource{URL: srv.URL + "/dag" + string(rune('0'+i)) + ".mmdb"}
 			changed, err := store.Update(t.Context(), "db", src, UpdateOptions{})
-			if changed || !errors.Is(err, ErrTooManyNetworks) {
-				t.Fatalf("Update changed=%v err=%v, want rejection with %v", changed, err, ErrTooManyNetworks)
-			}
-			if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, files["/good.mmdb"]) {
-				t.Fatalf("previous database was not kept: %v", err)
-			}
+			require.False(t, changed)
+			require.ErrorIs(t, err, ErrTooManyNetworks)
+			got, err := os.ReadFile(store.Path("db"))
+			require.NoError(t, err)
+			require.Equal(t, files["/good.mmdb"], got, "previous database was not kept")
 		})
 	}
 }
 
 func TestUpdateCanceledBeforeTreeValidation(t *testing.T) {
 	goodPath := filepath.Join(t.TempDir(), "good.mmdb")
-	if err := geoiptest.WriteTestDB(goodPath, map[string]string{"10.0.0.0/8": "RU"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(goodPath, map[string]string{"10.0.0.0/8": "RU"}))
 	goodRaw, err := os.ReadFile(goodPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	nextNets := make(map[string]string, 64)
 	for i := range 64 {
 		nextNets[fmt.Sprintf("10.1.%d.0/24", i)] = "DE"
 	}
 	nextPath := filepath.Join(t.TempDir(), "next.mmdb")
-	if err := geoiptest.WriteTestDB(nextPath, nextNets); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(nextPath, nextNets))
 	nextRaw, err := os.ReadFile(nextPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -296,44 +258,36 @@ func TestUpdateCanceledBeforeTreeValidation(t *testing.T) {
 
 	store := NewStore(t.TempDir())
 	store.Client = srv.Client()
-	if _, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{})
+	require.NoError(t, err)
 
 	// A canceled context must stop the update before it walks the tree or
 	// replaces the installed database.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if !store.TryLock() {
-		t.Fatal("initial store reservation failed")
-	}
+	require.True(t, store.TryLock(), "initial store reservation failed")
 	changed, err := func() (bool, error) {
 		defer store.Unlock()
 		return store.Update(ctx, "db", URLSource{URL: srv.URL + "/next.mmdb"}, UpdateOptions{})
 	}()
-	if changed || !errors.Is(err, context.Canceled) {
-		t.Fatalf("Update changed=%v err=%v, want cancellation with %v", changed, err, context.Canceled)
-	}
-	if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, goodRaw) {
-		t.Fatalf("previous database was not preserved byte-for-byte: %v", err)
-	}
-	if _, err := os.Stat(store.Path("db") + ".tmp"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("canceled update staged a replacement file: %v", err)
-	}
+	require.False(t, changed)
+	require.ErrorIs(t, err, context.Canceled)
+	got, err := os.ReadFile(store.Path("db"))
+	require.NoError(t, err)
+	require.Equal(t, goodRaw, got, "previous database was not preserved byte-for-byte")
+	_, err = os.Stat(store.Path("db") + ".tmp")
+	require.ErrorIs(t, err, os.ErrNotExist, "canceled update staged a replacement file")
 
 	// Reservation was released and a new update attempt can now succeed.
-	if !store.TryLock() {
-		t.Fatal("store reservation was not released after cancellation")
-	}
+	require.True(t, store.TryLock(), "store reservation was not released after cancellation")
 	defer store.Unlock()
 	changed, err = store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/next.mmdb"}, UpdateOptions{})
-	if !changed || err != nil {
-		t.Fatalf("follow-up Update changed=%v err=%v, want success", changed, err)
-	}
-	if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, nextRaw) {
-		t.Fatalf("follow-up database was not installed: %v", err)
-	}
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err = os.ReadFile(store.Path("db"))
+	require.NoError(t, err)
+	require.Equal(t, nextRaw, got, "follow-up database was not installed")
 }
 
 func TestHasCountriesCanceledContext(t *testing.T) {
@@ -360,9 +314,8 @@ func TestHasCountriesCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	ok, err := db.hasCountries(ctx)
-	if ok || !errors.Is(err, context.Canceled) {
-		t.Fatalf("hasCountries ok=%v err=%v, want false with %v", ok, err, context.Canceled)
-	}
+	require.False(t, ok)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // bfsTree returns n nodes of a valid search tree without shared nodes: node i
@@ -386,13 +339,9 @@ func bfsTree(n int) [][2]int {
 func openFixture(t *testing.T, raw []byte) *DB {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.mmdb")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	db, err := Open(path)
-	if err != nil {
-		t.Fatalf("fixture must open like a valid database: %v", err)
-	}
+	require.NoError(t, err, "fixture must open like a valid database")
 	t.Cleanup(func() { db.Close() })
 	return db
 }
@@ -415,12 +364,11 @@ func TestOversizedTreeRejected(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openFixture(t, mmdbFixture(4, bfsTree(tc.nodes)))
-			if err := db.CheckTree(t.Context()); !errors.Is(err, ErrDatabaseTooLarge) || !errors.Is(err, ErrInvalidTree) {
-				t.Fatalf("CheckTree error = %v, want %v wrapping %v", err, ErrDatabaseTooLarge, ErrInvalidTree)
-			}
-			if p, err := db.Prefixes([]string{"RU"}); !errors.Is(err, ErrDatabaseTooLarge) {
-				t.Fatalf("Prefixes returned %d countries, error %v; want %v", len(p), err, ErrDatabaseTooLarge)
-			}
+			err := db.CheckTree(t.Context())
+			require.ErrorIs(t, err, ErrDatabaseTooLarge)
+			require.ErrorIs(t, err, ErrInvalidTree)
+			_, err = db.Prefixes([]string{"RU"})
+			require.ErrorIs(t, err, ErrDatabaseTooLarge)
 		})
 	}
 }
@@ -438,8 +386,10 @@ func TestCheckTreeLeafLimit(t *testing.T) {
 			setLimits(t, maxTreeNodes, tc.leaves, maxPrefixes)
 			db := openFixture(t, mmdbFixture(4, bfsTree(200)))
 			err := db.CheckTree(t.Context())
-			if tc.wantErr != errors.Is(err, ErrDatabaseTooLarge) || (!tc.wantErr && err != nil) {
-				t.Fatalf("CheckTree error = %v, want too-large rejection %v", err, tc.wantErr)
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrDatabaseTooLarge)
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}
@@ -450,23 +400,17 @@ func TestPrefixLimit(t *testing.T) {
 	ru := []string{"RU"}
 	dir := t.TempDir()
 	whole := filepath.Join(dir, "whole.mmdb")
-	if err := geoiptest.WriteTestDB(whole, map[string]string{"10.0.0.0/8": "RU"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(whole, map[string]string{"10.0.0.0/8": "RU"}))
 	holes := map[string]string{}
 	for i := range 8 {
 		holes[fmt.Sprintf("10.%d.0.1/32", i*16)] = "DE"
 	}
 	holed := filepath.Join(dir, "holes.mmdb")
-	if err := geoiptest.WriteTestDB(holed, holes); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(holed, holes))
 	open := func(t *testing.T, path string) *DB {
 		t.Helper()
 		db, err := Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return db
 	}
 	type extract func(t *testing.T) (map[string][]netip.Prefix, error)
@@ -498,24 +442,21 @@ func TestPrefixLimit(t *testing.T) {
 		t.Run(tc.name+" within the limit", func(t *testing.T) {
 			setLimits(t, maxTreeNodes, maxTreeLeaves, tc.need)
 			got, err := tc.run(t)
-			if err != nil || len(got["RU"]) != tc.want {
-				t.Fatalf("got %d prefixes, error %v; want %d", len(got["RU"]), err, tc.want)
-			}
+			require.NoError(t, err)
+			require.Len(t, got["RU"], tc.want)
 		})
 		t.Run(tc.name+" above the limit", func(t *testing.T) {
 			setLimits(t, maxTreeNodes, maxTreeLeaves, tc.need-1)
-			if got, err := tc.run(t); !errors.Is(err, ErrDatabaseTooLarge) || !errors.Is(err, ErrInvalidTree) {
-				t.Fatalf("got %d prefixes, error %v; want %v wrapping %v", len(got["RU"]), err, ErrDatabaseTooLarge, ErrInvalidTree)
-			}
+			_, err := tc.run(t)
+			require.ErrorIs(t, err, ErrDatabaseTooLarge)
+			require.ErrorIs(t, err, ErrInvalidTree)
 		})
 	}
 }
 
 func TestUpdateRejectsOversizedTree(t *testing.T) {
 	good := filepath.Join(t.TempDir(), "good.mmdb")
-	if err := geoiptest.WriteTestDB(good, map[string]string{"10.0.0.0/8": "RU"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(good, map[string]string{"10.0.0.0/8": "RU"}))
 	files := map[string][]byte{}
 	files["/good.mmdb"], _ = os.ReadFile(good)
 	limit := openFixture(t, files["/good.mmdb"]).r.Metadata.NodeCount
@@ -527,14 +468,12 @@ func TestUpdateRejectsOversizedTree(t *testing.T) {
 	defer srv.Close()
 	store := NewStore(t.TempDir())
 	store.Client = srv.Client()
-	if _, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/good.mmdb"}, UpdateOptions{})
+	require.NoError(t, err)
 	changed, err := store.Update(t.Context(), "db", URLSource{URL: srv.URL + "/big.mmdb"}, UpdateOptions{})
-	if changed || !errors.Is(err, ErrDatabaseTooLarge) {
-		t.Fatalf("Update changed=%v err=%v, want rejection with %v", changed, err, ErrDatabaseTooLarge)
-	}
-	if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, files["/good.mmdb"]) {
-		t.Fatalf("previous database was not kept: %v", err)
-	}
+	require.False(t, changed)
+	require.ErrorIs(t, err, ErrDatabaseTooLarge)
+	got, err := os.ReadFile(store.Path("db"))
+	require.NoError(t, err)
+	require.Equal(t, files["/good.mmdb"], got, "previous database was not kept")
 }

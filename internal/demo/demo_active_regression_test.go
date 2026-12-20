@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoActiveSubscriptionRouting(t *testing.T) {
@@ -32,9 +33,7 @@ func TestDemoActiveSubscriptionRouting(t *testing.T) {
 		},
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("invalid subscription fixture: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "invalid subscription fixture")
 	for _, tc := range []struct{ name, target, want string }{
 		{"auto skips disabled and uses configuration order", "regional", "regional-z"},
 		{"auto accepts a single active member", "single", "single-exit"},
@@ -44,9 +43,7 @@ func TestDemoActiveSubscriptionRouting(t *testing.T) {
 		{"empty feed blocks", "empty", "block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := demoActive(cfg, tc.target); got != tc.want {
-				t.Fatalf("subscription %q routed to %q, want %q", tc.target, got, tc.want)
-			}
+			require.Equal(t, tc.want, demoActive(cfg, tc.target), "subscription %q", tc.target)
 		})
 	}
 }
@@ -59,9 +56,7 @@ func TestDemoActiveConnectionRouting(t *testing.T) {
 		{ID: "off-without-backup", Type: model.ConnLink, Link: "socks5://198.51.100.13:1080", Disabled: true},
 	}}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("invalid connection fixture: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "invalid connection fixture")
 	for _, tc := range []struct{ name, target, want string }{
 		{"explicit direct", "direct", "direct"},
 		{"explicit block", "block", "block"},
@@ -72,9 +67,7 @@ func TestDemoActiveConnectionRouting(t *testing.T) {
 		{"unknown target blocks", "removed-profile", "block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := demoActive(cfg, tc.target); got != tc.want {
-				t.Fatalf("target %q routed to %q, want %q", tc.target, got, tc.want)
-			}
+			require.Equal(t, tc.want, demoActive(cfg, tc.target), "target %q", tc.target)
 		})
 	}
 }

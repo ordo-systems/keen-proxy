@@ -6,10 +6,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestConnectionErrorDoesNotChangeNativeJournalRetention(t *testing.T) {
@@ -25,37 +26,38 @@ func TestConnectionErrorDoesNotChangeNativeJournalRetention(t *testing.T) {
 	j.AddConnectionError(a, msg)
 	j.AddConnectionError(b, msg)
 	j.AddConnectionError(netip.Addr{}, msg)
-	if updated := j.Add(native); updated.ID != original.ID || updated.Count != 2 {
-		t.Fatalf("private rows interrupted native deduplication: %+v", updated)
-	}
+	updated := j.Add(native)
+	require.Equal(t, original.ID, updated.ID, "private rows interrupted native deduplication")
+	require.Equal(t, 2, updated.Count, "private rows interrupted native deduplication")
 
 	rows := j.Find(Query{Text: "i/o timeout"}, Fields[System]).Entries
-	if len(rows) != 3 || rows[0].Message != "Client connection error from 2001:db8::10: "+msg ||
-		rows[0].Count > 1 || rows[1].Message != "Client connection error from 192.0.2.10: "+msg ||
-		rows[1].Count != 2 || rows[2].Message != msg || rows[2].Count != 2 {
-		t.Fatalf("panel conflated sources or changed the native error: %+v", rows)
-	}
+	require.Len(t, rows, 3)
+	require.Equal(t, "Client connection error from 2001:db8::10: "+msg, rows[0].Message)
+	require.LessOrEqual(t, rows[0].Count, 1)
+	require.Equal(t, "Client connection error from 192.0.2.10: "+msg, rows[1].Message)
+	require.Equal(t, 2, rows[1].Count)
+	require.Equal(t, msg, rows[2].Message)
+	require.Equal(t, 2, rows[2].Count)
+
 	j.Close()
 	raw, err := os.ReadFile(opt.File)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Count(raw, []byte{'\n'}) != 1 || !bytes.Contains(raw, []byte(msg)) ||
-		bytes.Contains(raw, []byte(a.String())) || bytes.Contains(raw, []byte(b.String())) {
-		t.Fatalf("disk did not retain only the native row: %s", raw)
-	}
+	require.NoError(t, err)
+	require.Equal(t, 1, bytes.Count(raw, []byte{'\n'}), "disk did not retain only the native row: %s", raw)
+	require.Contains(t, string(raw), msg)
+	require.NotContains(t, string(raw), a.String())
+	require.NotContains(t, string(raw), b.String())
+
 	var out strings.Builder
-	if err := j.Export(&out, System, time.Time{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if text := out.String(); strings.Count(text, "\n") != 1 || !strings.Contains(text, msg+" (×2)") {
-		t.Fatalf("export did not retain only the native row and count: %s", text)
-	}
+	require.NoError(t, j.Export(&out, System, time.Time{}, nil))
+	text := out.String()
+	require.Equal(t, 1, strings.Count(text, "\n"), "export did not retain only the native row: %s", text)
+	require.Contains(t, text, msg+" (×2)")
+
 	restored := New(opt)
 	defer restored.Close()
-	if rows := restored.Find(Query{}, Fields[System]).Entries; len(rows) != 1 || rows[0].Message != msg {
-		t.Fatalf("disk reload recovered panel-only diagnostics: %+v", rows)
-	}
+	rows = restored.Find(Query{}, Fields[System]).Entries
+	require.Len(t, rows, 1, "disk reload recovered panel-only diagnostics")
+	require.Equal(t, msg, rows[0].Message)
 }
 
 func TestConnectionErrorPressureKeepsLastNativeRepeat(t *testing.T) {
@@ -85,19 +87,17 @@ func TestConnectionErrorPressureKeepsLastNativeRepeat(t *testing.T) {
 				source = source.Next() // Do not collapse the panel flood via deduplication.
 			}
 			var out strings.Builder
-			if err := j.Export(&out, System, time.Time{}, nil); err != nil {
-				t.Fatal(err)
-			}
-			if got := out.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, msg+" (×2)") {
-				t.Fatalf("panel pressure changed the native export count: %s", got)
-			}
-			if again := j.Add(native); again.ID != first.ID || again.Count != 3 {
-				t.Fatalf("panel pressure interrupted native deduplication: %+v", again)
-			}
+			require.NoError(t, j.Export(&out, System, time.Time{}, nil))
+			got := out.String()
+			require.Equal(t, 1, strings.Count(got, "\n"), "panel pressure changed the native export count: %s", got)
+			require.Contains(t, got, msg+" (×2)")
+
+			again := j.Add(native)
+			require.Equal(t, first.ID, again.ID, "panel pressure interrupted native deduplication")
+			require.Equal(t, 3, again.Count, "panel pressure interrupted native deduplication")
+
 			panel := j.Find(Query{Text: "Client connection error from " + source.Prev().String()}, Fields[System])
-			if got := len(panel.Entries) == 1; got != tc.wantPrivate {
-				t.Fatalf("latest client companion retained = %t, want %t", got, tc.wantPrivate)
-			}
+			require.Equal(t, tc.wantPrivate, len(panel.Entries) == 1, "latest client companion retained")
 		})
 	}
 }
@@ -136,30 +136,26 @@ func TestConnectionErrorPressureKeepsAllNativeCounts(t *testing.T) {
 			j.AddConnectionError(netip.MustParseAddr("192.0.2.11"), third.Message)
 
 			var out strings.Builder
-			if err := j.Export(&out, System, time.Time{}, nil); err != nil {
-				t.Fatal(err)
-			}
-			if got := out.String(); strings.Count(got, "\n") != 2 || !strings.Contains(got, first.Message+" (×2)") || !strings.Contains(got, second.Message) {
-				t.Fatalf("private pressure changed ordinary export rows: %s", got)
-			}
+			require.NoError(t, j.Export(&out, System, time.Time{}, nil))
+			got := out.String()
+			require.Equal(t, 2, strings.Count(got, "\n"), "private pressure changed ordinary export rows: %s", got)
+			require.Contains(t, got, first.Message+" (×2)")
+			require.Contains(t, got, second.Message)
+
 			panel := j.Find(Query{Text: "Client connection error from "}, Fields[System])
 			if tc.wantPrivate {
-				if len(panel.Entries) != 1 || panel.Entries[0].Message != "Client connection error from 192.0.2.11: "+third.Message {
-					t.Fatalf("expected the newer diagnostic to replace the older one: %+v", panel)
-				}
-			} else if len(panel.Entries) > 0 {
-				t.Fatalf("companions must be omitted when only the ordinary rows fit: %+v", panel)
+				require.Len(t, panel.Entries, 1, "expected the newer diagnostic to replace the older one")
+				require.Equal(t, "Client connection error from 192.0.2.11: "+third.Message, panel.Entries[0].Message)
+			} else {
+				require.Empty(t, panel.Entries, "companions must be omitted when only the ordinary rows fit")
 			}
-			if updated := j.Add(second); updated.ID != last.ID || updated.Count != 2 {
-				t.Fatalf("panel rows interrupted ordinary deduplication: %+v", updated)
-			}
-			if len(j.Find(Query{Text: first.Message}, Fields[System]).Entries) != 1 {
-				t.Fatal("panel rows removed the oldest ordinary row")
-			}
+			updated := j.Add(second)
+			require.Equal(t, last.ID, updated.ID, "panel rows interrupted ordinary deduplication")
+			require.Equal(t, 2, updated.Count, "panel rows interrupted ordinary deduplication")
+			require.Len(t, j.Find(Query{Text: first.Message}, Fields[System]).Entries, 1, "panel rows removed the oldest ordinary row")
 			if !tc.wantPrivate {
-				if added := j.Add(third); added.ID != last.ID+1 {
-					t.Fatalf("omitted companions consumed IDs: previous=%d new=%d", last.ID, added.ID)
-				}
+				added := j.Add(third)
+				require.Equal(t, last.ID+1, added.ID, "omitted companions consumed IDs")
 			}
 		})
 	}
@@ -190,26 +186,21 @@ func TestNativeAppendReclaimsPanelCompanionBeforeOrdinaryRows(t *testing.T) {
 				j.Add(first)
 				j.Add(first)
 				j.AddConnectionError(source, second.Message)
-				if got := j.Find(Query{Text: source.String()}, Fields[System]); len(got.Entries) != 1 {
-					t.Fatalf("the companion should fit before the new native row: %+v", got.Entries)
-				}
+				require.Len(t, j.Find(Query{Text: source.String()}, Fields[System]).Entries, 1, "the companion should fit before the new native row")
 				added := j.Add(second)
-				if repeat := j.Add(second); repeat.ID != added.ID || repeat.Count != 2 {
-					t.Fatalf("the second native row did not deduplicate: %+v", repeat)
-				}
+				repeat := j.Add(second)
+				require.Equal(t, added.ID, repeat.ID, "the second native row did not deduplicate")
+				require.Equal(t, 2, repeat.Count, "the second native row did not deduplicate")
 
 				var out strings.Builder
-				if err := j.Export(&out, System, time.Time{}, nil); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, j.Export(&out, System, time.Time{}, nil))
 				got := out.String()
 				a, b := strings.Index(got, first.Message+" (×2)"), strings.Index(got, second.Message+" (×2)")
-				if strings.Count(got, "\n") != 2 || a < 0 || b <= a || strings.Contains(got, source.String()) {
-					t.Fatalf("the native append did not preserve both counts in order: %s", got)
-				}
-				if got := j.Find(Query{Text: source.String()}, Fields[System]); len(got.Entries) > 0 {
-					t.Fatalf("the optional companion displaced an ordinary row: %+v", got.Entries)
-				}
+				require.Equal(t, 2, strings.Count(got, "\n"), "the native append did not preserve both counts: %s", got)
+				require.GreaterOrEqual(t, a, 0, "first message missing: %s", got)
+				require.Greater(t, b, a, "the native append did not preserve both counts in order: %s", got)
+				require.NotContains(t, got, source.String())
+				require.Empty(t, j.Find(Query{Text: source.String()}, Fields[System]).Entries, "the optional companion displaced an ordinary row")
 			})
 		}
 	}
@@ -223,9 +214,9 @@ func TestNativeAppendUsesOrdinaryEvictionAfterReclaimingPanelRows(t *testing.T) 
 	j.Add(small)
 	j.AddConnectionError(netip.MustParseAddr("192.0.2.10"), small.Message)
 	j.Add(large)
-	if rows := j.Find(Query{}, Fields[System]).Entries; len(rows) != 1 || rows[0].Message != large.Message {
-		t.Fatalf("oversized combination did not fall back to ordinary retention: %+v", rows)
-	}
+	rows := j.Find(Query{}, Fields[System]).Entries
+	require.Len(t, rows, 1, "oversized combination did not fall back to ordinary retention")
+	require.Equal(t, large.Message, rows[0].Message)
 }
 
 func TestFullJournalBatchesPanelReclamation(t *testing.T) {
@@ -260,9 +251,7 @@ func TestFullJournalBatchesPanelReclamation(t *testing.T) {
 					for _, row := range rows {
 						ids = append(ids, row.ID)
 					}
-					if !slices.Equal(ids, want) {
-						t.Fatalf("newest-first history IDs = %v, want %v", ids, want)
-					}
+					require.Equal(t, want, ids, "newest-first history IDs")
 				}
 				for i := range capacity {
 					add(i, i%2 == 1)
@@ -301,12 +290,8 @@ func TestPanelByteReclamationKeepsNewerCompanionsWhenOneLargeRowIsEnough(t *test
 	for _, row := range j.Find(Query{}, Fields[System]).Entries {
 		got = append(got, row.ID)
 	}
-	if want := []uint64{5, 4, 3, 1}; !slices.Equal(got, want) {
-		t.Fatalf("newest-first history IDs = %v, want %v", got, want)
-	}
-	if j.ringBytes > budget-budget/4 {
-		t.Fatalf("one eviction did not leave the target byte headroom: %d bytes retained of %d", j.ringBytes, budget)
-	}
+	require.Equal(t, []uint64{5, 4, 3, 1}, got, "newest-first history IDs")
+	require.LessOrEqual(t, j.ringBytes, budget-budget/4, "one eviction did not leave the target byte headroom: %d bytes retained of %d", j.ringBytes, budget)
 }
 
 func TestPanelReclamationHonorsBothHeadroomTargets(t *testing.T) {
@@ -331,7 +316,5 @@ func TestPanelReclamationHonorsBothHeadroomTargets(t *testing.T) {
 	for _, row := range j.Find(Query{}, Fields[System]).Entries {
 		got = append(got, row.ID)
 	}
-	if want := []uint64{9, 8, 7, 4, 1}; !slices.Equal(got, want) {
-		t.Fatalf("newest-first history IDs = %v, want %v", got, want)
-	}
+	require.Equal(t, []uint64{9, 8, 7, 4, 1}, got, "newest-first history IDs")
 }

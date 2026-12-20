@@ -1,7 +1,6 @@
 package fakeip
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -11,57 +10,49 @@ import (
 	"testing"
 
 	"github.com/sagernet/bbolt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStore(t *testing.T) {
 	s := openTestStore(t, filepath.Join(t.TempDir(), "fakeip.db"))
-	if got := Prefix.String(); got != "198.18.0.0/15" {
-		t.Fatalf("Prefix = %s", got)
-	}
+	require.Equal(t, "198.18.0.0/15", Prefix.String(), "Prefix")
 	addr := createTestAddress(t, s, "Example.COM.")
-	if got := createTestAddress(t, s, "example.com"); got != addr {
-		t.Fatalf("same DNS name got %s and %s", addr, got)
-	}
-	if !addr.Is4() || !s.Contains(addr) || !Prefix.Contains(addr) {
-		t.Fatalf("invalid FakeIP address: %s", addr)
-	}
-	if got, ok := s.Lookup(addr); !ok || got != "example.com" {
-		t.Fatalf("Lookup(%s) = %q, %t", addr, got, ok)
-	}
+	require.Equal(t, addr, createTestAddress(t, s, "example.com"), "same DNS name got different addresses")
+	require.True(t, addr.Is4(), "invalid FakeIP address: %s", addr)
+	require.True(t, s.Contains(addr), "invalid FakeIP address: %s", addr)
+	require.True(t, Prefix.Contains(addr), "invalid FakeIP address: %s", addr)
+	got, ok := s.Lookup(addr)
+	require.True(t, ok, "Lookup(%s)", addr)
+	require.Equal(t, "example.com", got, "Lookup(%s)", addr)
 	mapped := netip.AddrFrom16(addr.As16())
-	if got, ok := s.Lookup(mapped); !ok || got != "example.com" {
-		t.Fatalf("Lookup(%s) = %q, %t", mapped, got, ok)
-	}
+	got, ok = s.Lookup(mapped)
+	require.True(t, ok, "Lookup(%s)", mapped)
+	require.Equal(t, "example.com", got, "Lookup(%s)", mapped)
 	for _, ip := range []netip.Addr{{}, netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("198.20.0.0"), netip.MustParseAddr("198.19.255.254")} {
-		if got, ok := s.Lookup(ip); ok || got != "" {
-			t.Errorf("unassigned Lookup(%s) = %q, %t", ip, got, ok)
-		}
+		got, ok := s.Lookup(ip)
+		assert.False(t, ok, "unassigned Lookup(%s)", ip)
+		assert.Empty(t, got, "unassigned Lookup(%s)", ip)
 	}
-	if s.Contains(netip.MustParseAddr("198.20.0.0")) || !s.Contains(netip.MustParseAddr("198.19.255.254")) {
-		t.Fatal("Contains must identify the pool, not just assigned addresses")
-	}
+	require.False(t, s.Contains(netip.MustParseAddr("198.20.0.0")), "Contains must identify the pool, not just assigned addresses")
+	require.True(t, s.Contains(netip.MustParseAddr("198.19.255.254")), "Contains must identify the pool, not just assigned addresses")
 	for _, invalid := range []string{"", ".", "too..many.dots"} {
-		if got, err := s.Provision([]string{invalid}); err == nil || len(got) != 0 {
-			t.Fatalf("Provision(%q) = %v, %v", invalid, got, err)
-		}
+		got, err := s.Provision([]string{invalid})
+		require.Error(t, err, "Provision(%q)", invalid)
+		require.Empty(t, got, "Provision(%q)", invalid)
 	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Provision([]string{"example.com"}); err == nil {
-		t.Fatal("Provision succeeded after Close")
-	}
-	if got, ok := s.Lookup(addr); ok || got != "" {
-		t.Fatalf("Lookup after Close = %q, %t", got, ok)
-	}
+	require.NoError(t, s.Close())
+	_, err := s.Provision([]string{"example.com"})
+	require.Error(t, err, "Provision succeeded after Close")
+	got, ok = s.Lookup(addr)
+	require.False(t, ok, "Lookup after Close")
+	require.Empty(t, got, "Lookup after Close")
 }
 
 func TestStoreCommittedBeforeClose(t *testing.T) {
 	if path := os.Getenv("KEENPROXY_TEST_UNCLOSED_FAKEIP"); path != "" {
 		s, err := Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		addr := createTestAddress(t, s, "before.example")
 		fmt.Println(addr)
 		os.Exit(0) // Simulate process exit without the store's cleanup.
@@ -70,64 +61,47 @@ func TestStoreCommittedBeforeClose(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestStoreCommittedBeforeClose$")
 	cmd.Env = append(os.Environ(), "KEENPROXY_TEST_UNCLOSED_FAKEIP="+path)
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("child process: %v\n%s", err, output)
-	}
+	require.NoError(t, err, "child process:\n%s", output)
 	var rawAddr string
-	if _, err := fmt.Sscan(string(output), &rawAddr); err != nil {
-		t.Fatalf("read child allocation: %v\n%s", err, output)
-	}
+	_, err = fmt.Sscan(string(output), &rawAddr)
+	require.NoError(t, err, "read child allocation:\n%s", output)
 	addr, err := netip.ParseAddr(rawAddr)
-	if err != nil {
-		t.Fatalf("parse child allocation: %v\n%s", err, output)
-	}
+	require.NoError(t, err, "parse child allocation:\n%s", output)
 	s := openTestStore(t, path)
-	if domain, ok := s.Lookup(addr); !ok || domain != "before.example" {
-		t.Fatalf("Lookup after restart = %q, %t", domain, ok)
-	}
-	if got := createTestAddress(t, s, "before.example"); got != addr {
-		t.Fatalf("Create after restart = %s, want %s", got, addr)
-	}
-	if got := createTestAddress(t, s, "after.example"); got == addr {
-		t.Fatalf("address reused after restart: %s", got)
-	}
+	domain, ok := s.Lookup(addr)
+	require.True(t, ok, "Lookup after restart")
+	require.Equal(t, "before.example", domain, "Lookup after restart")
+	require.Equal(t, addr, createTestAddress(t, s, "before.example"), "Create after restart")
+	require.NotEqual(t, addr, createTestAddress(t, s, "after.example"), "address reused after restart")
 }
 
 func TestStoreExhaustionSurvivesReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fakeip.db")
 	pool := netip.MustParsePrefix("198.18.0.0/30")
 	s, err := open(path, pool)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	first := createTestAddress(t, s, "first.example")
 	second := createTestAddress(t, s, "second.example")
-	if first == second || first != pool.Addr().Next() || second != first.Next() {
-		t.Fatalf("unexpected assignments: %s and %s", first, second)
-	}
+	require.NotEqual(t, first, second, "unexpected assignments: %s and %s", first, second)
+	require.Equal(t, pool.Addr().Next(), first, "unexpected assignments: %s and %s", first, second)
+	require.Equal(t, first.Next(), second, "unexpected assignments: %s and %s", first, second)
 	checkExhausted := func(s *Store) {
 		t.Helper()
-		if addrs, err := s.Provision([]string{"third.example"}); !errors.Is(err, ErrExhausted) || len(addrs) != 0 {
-			t.Fatalf("Provision with exhausted pool = %v, %v", addrs, err)
-		}
+		addrs, err := s.Provision([]string{"third.example"})
+		require.ErrorIs(t, err, ErrExhausted, "Provision with exhausted pool")
+		require.Empty(t, addrs, "Provision with exhausted pool")
 		for domain, want := range map[string]netip.Addr{"first.example": first, "second.example": second} {
-			if got := createTestAddress(t, s, domain); got != want {
-				t.Fatalf("provisioned %q at %s, want %s", domain, got, want)
-			}
-			if got, ok := s.Lookup(want); !ok || got != domain {
-				t.Fatalf("Lookup(%s) = %q, %t", want, got, ok)
-			}
+			require.Equal(t, want, createTestAddress(t, s, domain), "provisioned %q", domain)
+			got, ok := s.Lookup(want)
+			require.True(t, ok, "Lookup(%s)", want)
+			require.Equal(t, domain, got, "Lookup(%s)", want)
 		}
 	}
 	checkExhausted(s)
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.Close())
 	reopened, err := open(path, pool)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = reopened.Close() })
 	checkExhausted(reopened)
 }
@@ -143,35 +117,31 @@ func TestStoreConcurrentBijection(t *testing.T) {
 		wg.Go(func() {
 			<-start
 			result, err := s.Provision([]string{"shared.example"})
-			if err != nil {
-				t.Errorf("Provision(shared.example): %v", err)
+			if !assert.NoError(t, err, "Provision(shared.example)") {
 				return
 			}
 			domain := fmt.Sprintf("name-%d.example", i)
 			same[i] = result["shared.example"]
 			result, err = s.Provision([]string{domain})
-			if err != nil {
-				t.Errorf("Provision(%q): %v", domain, err)
+			if !assert.NoError(t, err, "Provision(%q)", domain) {
 				return
 			}
 			addr := result[domain]
 			addrs[i] = addr
-			if got, ok := s.Lookup(addr); !ok || got != domain {
-				t.Errorf("Lookup(%s) = %q, %t, want %q", addr, got, ok, domain)
-			}
+			got, ok := s.Lookup(addr)
+			assert.True(t, ok, "Lookup(%s)", addr)
+			assert.Equal(t, domain, got, "Lookup(%s)", addr)
 		})
 	}
 	close(start)
 	wg.Wait()
 	seen := map[netip.Addr]bool{same[0]: true}
 	for i, addr := range addrs {
-		if seen[addr] || !addr.IsValid() {
-			t.Errorf("worker %d got duplicate or invalid independent address %s", i, addr)
-		}
+		assert.False(t, seen[addr], "worker %d got duplicate independent address %s", i, addr)
+		assert.True(t, addr.IsValid(), "worker %d got invalid independent address %s", i, addr)
 		seen[addr] = true
-		if same[i] != same[0] || !same[i].IsValid() {
-			t.Errorf("worker %d got shared address %s, want %s", i, same[i], same[0])
-		}
+		assert.Equal(t, same[0], same[i], "worker %d shared address", i)
+		assert.True(t, same[i].IsValid(), "worker %d got invalid shared address %s", i, same[i])
 	}
 }
 
@@ -179,38 +149,29 @@ func TestStoreOpenProtectsFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fakeip.db")
 	s := openTestStore(t, path)
 	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mode := info.Mode().Perm(); mode&^0o600 != 0 {
-		t.Errorf("database permissions too broad: %o", mode)
-	}
-	if second, err := Open(path); err == nil {
+	require.NoError(t, err)
+	mode := info.Mode().Perm()
+	assert.Zero(t, mode&^0o600, "database permissions too broad: %o", mode)
+	second, err := Open(path)
+	if second != nil {
 		_ = second.Close()
-		t.Fatal("second writer acquired the database lock")
 	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if second, err := Open(path); err == nil {
+	require.Error(t, err, "second writer acquired the database lock")
+	require.NoError(t, s.Close())
+	require.NoError(t, os.Chmod(path, 0o644))
+	second, err = Open(path)
+	if second != nil {
 		_ = second.Close()
-		t.Fatal("Open accepted a database readable by other users")
 	}
+	require.Error(t, err, "Open accepted a database readable by other users")
 }
 
 func openTestStore(t *testing.T, path string) *Store {
 	t.Helper()
 	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Error(err)
-		}
+		assert.NoError(t, s.Close())
 	})
 	return s
 }
@@ -218,22 +179,18 @@ func openTestStore(t *testing.T, path string) *Store {
 func createTestAddress(t *testing.T, s *Store, domain string) netip.Addr {
 	t.Helper()
 	addrs, err := s.Provision([]string{domain})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, addr := range addrs {
 		return addr
 	}
-	t.Fatal("missing provisioned name")
+	require.FailNow(t, "missing provisioned name")
 	return netip.Addr{}
 }
 
 func TestStoreLifetimeCapAndAtomicProvision(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fakeip.db")
 	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		if s != nil {
 			_ = s.Close()
@@ -245,44 +202,36 @@ func TestStoreLifetimeCapAndAtomicProvision(t *testing.T) {
 	}
 	got, err := s.Provision(append(names, "NAME-0000.EXAMPLE."))
 	first := Prefix.Addr().Next()
-	if err != nil || len(got) != MaxMappings-1 || got["name-0000.example"] != first || got["name-0001.example"] != first.Next() {
-		t.Fatalf("provisioned %d names (first = %s): %v", len(got), got["name-0000.example"], err)
-	}
+	require.NoError(t, err)
+	require.Len(t, got, MaxMappings-1)
+	require.Equal(t, first, got["name-0000.example"])
+	require.Equal(t, first.Next(), got["name-0001.example"])
 
 	final := netip.MustParseAddr("198.18.16.0")
-	if got, err := s.Provision([]string{"last.example", "too-many.example"}); !errors.Is(err, ErrExhausted) || len(got) != 0 {
-		t.Fatalf("over-capacity batch = %v, %v", got, err)
-	}
-	if name, ok := s.Lookup(final); ok {
-		t.Fatalf("partial batch assigned final address to %q", name)
-	}
-	if got := createTestAddress(t, s, "fits.example"); got != final {
-		t.Fatalf("last free address = %s, want %s", got, final)
-	}
+	got, err = s.Provision([]string{"last.example", "too-many.example"})
+	require.ErrorIs(t, err, ErrExhausted, "over-capacity batch")
+	require.Empty(t, got, "over-capacity batch")
+	name, ok := s.Lookup(final)
+	require.False(t, ok, "partial batch assigned final address to %q", name)
+	require.Equal(t, final, createTestAddress(t, s, "fits.example"), "last free address")
 
 	// Simulate an existing v1 database that allocated past the product cap.
 	historical := final.Next().As4()
 	domain := []byte("historical.example")
-	if err := s.db.Update(func(tx *bbolt.Tx) error {
+	err = s.db.Update(func(tx *bbolt.Tx) error {
 		if err := tx.Bucket(byDomain).Put(domain, historical[:]); err != nil {
 			return err
 		}
 		return tx.Bucket(byAddr).Put(historical[:], domain)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
 	s = nil
 	reopened := openTestStore(t, path)
-	if got := createTestAddress(t, reopened, string(domain)); got != final.Next() {
-		t.Fatalf("existing assignment over the cap changed: %s", got)
-	}
-	if name, ok := reopened.Lookup(final.Next()); !ok || name != string(domain) {
-		t.Fatalf("historical reverse mapping lost: %q, %t", name, ok)
-	}
-	if _, err := reopened.Provision([]string{"new.example"}); !errors.Is(err, ErrExhausted) {
-		t.Fatalf("expected legacy over-capacity store to reject new names, got %v", err)
-	}
+	require.Equal(t, final.Next(), createTestAddress(t, reopened, string(domain)), "existing assignment over the cap changed")
+	name, ok = reopened.Lookup(final.Next())
+	require.True(t, ok, "historical reverse mapping lost")
+	require.Equal(t, string(domain), name, "historical reverse mapping lost")
+	_, err = reopened.Provision([]string{"new.example"})
+	require.ErrorIs(t, err, ErrExhausted, "expected legacy over-capacity store to reject new names")
 }

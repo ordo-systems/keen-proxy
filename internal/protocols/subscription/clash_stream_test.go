@@ -11,10 +11,11 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
-	"reflect"
 	"testing"
 
 	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -33,25 +34,18 @@ func clashStreamFeed(kind, fields string) []byte {
 func parseClashStreamTest(t *testing.T, kind, fields string, options any) map[string]any {
 	t.Helper()
 	servers, err := Parse(clashStreamFeed(kind, fields))
-	if err != nil || len(servers) != 1 {
-		t.Fatalf("Parse() returned %d servers, err = %v", len(servers), err)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
 	out, err := servers[0].ParseOutbound()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Use the pinned engine's option structs to catch mistyped or invented fields.
 	raw := maps.Clone(out)
 	delete(raw, "type")
 	body, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(options); err != nil {
-		t.Fatalf("engine options: %v", err)
-	}
+	require.NoError(t, decoder.Decode(options), "engine options")
 	return out
 }
 
@@ -80,9 +74,8 @@ func TestClashStreamTransportMatrix(t *testing.T) {
 			t.Run(protocol.kind+"/"+transport.name, func(t *testing.T) {
 				fields := protocol.auth + transport.yaml
 				if protocol.kind == "ss" && transport.engine != "" || protocol.kind == "trojan" && transport.engine == "http" {
-					if _, err := Parse(clashStreamFeed(protocol.kind, fields)); err == nil {
-						t.Fatal("imported unsupported protocol/transport pair")
-					}
+					_, err := Parse(clashStreamFeed(protocol.kind, fields))
+					require.Error(t, err, "imported unsupported protocol/transport pair")
 					return
 				}
 				kind := protocol.kind
@@ -99,18 +92,15 @@ func TestClashStreamTransportMatrix(t *testing.T) {
 					opts = new(option.ShadowsocksOutboundOptions)
 				}
 				out := parseClashStreamTest(t, protocol.kind, fields, opts)
-				if out["type"] != kind || out["network"] != "tcp" {
-					t.Fatalf("outbound type/network = %v/%v, want %s/tcp", out["type"], out["network"], kind)
-				}
+				assert.Equal(t, kind, out["type"])
+				assert.Equal(t, "tcp", out["network"])
 				wire, _ := out["transport"].(map[string]any)
 				got, _ := wire["type"].(string)
-				if got != transport.engine {
-					t.Fatalf("transport = %q, want %q", got, transport.engine)
-				}
+				assert.Equal(t, transport.engine, got)
 				if trojan, ok := opts.(*option.TrojanOutboundOptions); ok {
-					if trojan.Password != "pass: word" || trojan.TLS == nil || !trojan.TLS.Enabled {
-						t.Fatal("Trojan password or required TLS was not preserved")
-					}
+					assert.Equal(t, "pass: word", trojan.Password, "Trojan password was not preserved")
+					require.NotNil(t, trojan.TLS, "Trojan required TLS was not preserved")
+					assert.True(t, trojan.TLS.Enabled, "Trojan required TLS was not preserved")
 				}
 			})
 		}
@@ -131,14 +121,25 @@ func TestClashStreamVLESSReality(t *testing.T) {
     short-id: 00123456
 `
 	parseClashStreamTest(t, "vless", fields, &opts)
-	if opts.UUID != clashStreamTestID || opts.Flow != "xtls-rprx-vision" || opts.PacketEncoding == nil || *opts.PacketEncoding != "xudp" || !reflect.DeepEqual(opts.Network.Build(), []string{"tcp", "udp"}) {
-		t.Fatalf("VLESS credentials/flow/UDP options were not preserved: %+v", opts)
-	}
-	if tls := opts.TLS; tls == nil || !tls.Enabled || tls.ServerName != "cover.example" || !reflect.DeepEqual([]string(tls.ALPN), []string{"h2", "http/1.1"}) ||
-		tls.UTLS == nil || !tls.UTLS.Enabled || tls.UTLS.Fingerprint != "chrome" || tls.Reality == nil || !tls.Reality.Enabled ||
-		tls.Reality.PublicKey != clashStreamTestPublicKey || tls.Reality.ShortID != "00123456" || tls.Reality.KeyShare != "classical" {
-		t.Fatalf("TLS/REALITY options were not preserved: %+v", tls)
-	}
+	assert.Equal(t, clashStreamTestID, opts.UUID)
+	assert.Equal(t, "xtls-rprx-vision", opts.Flow)
+	require.NotNil(t, opts.PacketEncoding)
+	assert.Equal(t, "xudp", *opts.PacketEncoding)
+	assert.Equal(t, []string{"tcp", "udp"}, opts.Network.Build())
+
+	tls := opts.TLS
+	require.NotNil(t, tls)
+	assert.True(t, tls.Enabled)
+	assert.Equal(t, "cover.example", tls.ServerName)
+	assert.Equal(t, []string{"h2", "http/1.1"}, []string(tls.ALPN))
+	require.NotNil(t, tls.UTLS)
+	assert.True(t, tls.UTLS.Enabled)
+	assert.Equal(t, "chrome", tls.UTLS.Fingerprint)
+	require.NotNil(t, tls.Reality)
+	assert.True(t, tls.Reality.Enabled)
+	assert.Equal(t, clashStreamTestPublicKey, tls.Reality.PublicKey)
+	assert.Equal(t, "00123456", tls.Reality.ShortID)
+	assert.Equal(t, "classical", tls.Reality.KeyShare)
 }
 
 func TestClashStreamVMessWebSocket(t *testing.T) {
@@ -157,16 +158,26 @@ func TestClashStreamVMessWebSocket(t *testing.T) {
     path: /socket%20name?ed=1024
     headers: {host: cover.example, X-Example: test}
 `, &opts)
-	if opts.Security != "chacha20-poly1305" || opts.AlterId != 7 || opts.PacketEncoding != "packetaddr" || !opts.GlobalPadding || !opts.AuthenticatedLength {
-		t.Fatalf("VMess protocol options were not preserved: %+v", opts)
-	}
-	if tls := opts.TLS; tls == nil || !tls.Insecure || tls.ServerName != "cover.example" || tls.UTLS == nil || tls.UTLS.Fingerprint != "ios" {
-		t.Fatalf("WebSocket TLS options were not preserved: %+v", tls)
-	}
+	assert.Equal(t, "chacha20-poly1305", opts.Security)
+	assert.Equal(t, 7, opts.AlterId)
+	assert.Equal(t, "packetaddr", opts.PacketEncoding)
+	assert.True(t, opts.GlobalPadding)
+	assert.True(t, opts.AuthenticatedLength)
+
+	tls := opts.TLS
+	require.NotNil(t, tls)
+	assert.True(t, tls.Insecure)
+	assert.Equal(t, "cover.example", tls.ServerName)
+	require.NotNil(t, tls.UTLS)
+	assert.Equal(t, "ios", tls.UTLS.Fingerprint)
+
+	require.NotNil(t, opts.Transport)
 	ws := opts.Transport.WebsocketOptions
-	if ws.Path != "/socket%20name" || ws.MaxEarlyData != 1024 || ws.EarlyDataHeaderName != "Sec-WebSocket-Protocol" || ws.Headers.Build().Get("Host") != "cover.example" || ws.Headers.Build().Get("X-Example") != "test" {
-		t.Fatalf("WebSocket options were not preserved: %+v", ws)
-	}
+	assert.Equal(t, "/socket%20name", ws.Path)
+	assert.Equal(t, uint32(1024), ws.MaxEarlyData)
+	assert.Equal(t, "Sec-WebSocket-Protocol", ws.EarlyDataHeaderName)
+	assert.Equal(t, "cover.example", ws.Headers.Build().Get("Host"))
+	assert.Equal(t, "test", ws.Headers.Build().Get("X-Example"))
 }
 
 func TestClashStreamInlineTLSOptions(t *testing.T) {
@@ -174,29 +185,26 @@ func TestClashStreamInlineTLSOptions(t *testing.T) {
 	private := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, private.Public(), private)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	keyDER, err := x509.MarshalPKCS8PrivateKey(private)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	fields := fmt.Sprintf("  tls: true\n  certificate: %q\n  private-key: %q\n  ech-opts: {enable: true, config: %s}\n", cert, key, echWire)
 	var opts option.VLESSOutboundOptions
 	parseClashStreamTest(t, "vless", clashStreamTestUUID+fields, &opts)
-	if opts.TLS == nil || !reflect.DeepEqual([]string(opts.TLS.ClientCertificate), []string{string(cert)}) || !reflect.DeepEqual([]string(opts.TLS.ClientKey), []string{string(key)}) {
-		t.Fatal("inline mTLS identity was not preserved")
-	}
+	require.NotNil(t, opts.TLS, "inline mTLS identity was not preserved")
+	assert.Equal(t, []string{string(cert)}, []string(opts.TLS.ClientCertificate), "inline mTLS identity was not preserved")
+	assert.Equal(t, []string{string(key)}, []string(opts.TLS.ClientKey), "inline mTLS identity was not preserved")
 	ech := opts.TLS.ECH
-	if ech == nil || !ech.Enabled || len(ech.Config) != 1 {
-		t.Fatal("inline ECH config was not preserved")
-	}
+	require.NotNil(t, ech, "inline ECH config was not preserved")
+	assert.True(t, ech.Enabled, "inline ECH config was not preserved")
+	require.Len(t, ech.Config, 1, "inline ECH config was not preserved")
 	block, rest := pem.Decode([]byte(ech.Config[0]))
-	if block == nil || block.Type != "ECH CONFIGS" || len(rest) != 0 || base64.StdEncoding.EncodeToString(block.Bytes) != echWire {
-		t.Fatal("inline ECH config was not wrapped for sing-box")
-	}
+	require.NotNil(t, block, "inline ECH config was not wrapped for sing-box")
+	assert.Equal(t, "ECH CONFIGS", block.Type, "inline ECH config was not wrapped for sing-box")
+	assert.Empty(t, rest, "inline ECH config was not wrapped for sing-box")
+	assert.Equal(t, echWire, base64.StdEncoding.EncodeToString(block.Bytes), "inline ECH config was not wrapped for sing-box")
 }
 
 func TestClashStreamTrojanGRPC(t *testing.T) {
@@ -208,18 +216,21 @@ func TestClashStreamTrojanGRPC(t *testing.T) {
     grpc-service-name: service
     ping-interval: 15
 `, &opts)
+	require.NotNil(t, opts.Transport)
 	grpc := opts.Transport.GRPCOptions
-	if grpc.ServiceName != "service" || grpc.IdleTimeout.Build().String() != "15s" || opts.TLS.ServerName != "cover.example" || !reflect.DeepEqual([]string(opts.TLS.ALPN), []string{"h2"}) || !reflect.DeepEqual(opts.Network.Build(), []string{"tcp"}) {
-		t.Fatalf("gRPC options were not preserved: %+v, TLS = %+v, network = %v", grpc, opts.TLS, opts.Network.Build())
-	}
+	assert.Equal(t, "service", grpc.ServiceName)
+	assert.Equal(t, "15s", grpc.IdleTimeout.Build().String())
+	require.NotNil(t, opts.TLS)
+	assert.Equal(t, "cover.example", opts.TLS.ServerName)
+	assert.Equal(t, []string{"h2"}, []string(opts.TLS.ALPN))
+	assert.Equal(t, []string{"tcp"}, opts.Network.Build())
 }
 
 func TestClashStreamGRPCDefaultService(t *testing.T) {
 	var opts option.TrojanOutboundOptions
 	parseClashStreamTest(t, "trojan", clashStreamTestTrojan+"  network: grpc\n", &opts)
-	if opts.Transport == nil || opts.Transport.GRPCOptions.ServiceName != "GunService" {
-		t.Fatal("gRPC omitted the default GunService path")
-	}
+	require.NotNil(t, opts.Transport, "gRPC omitted the default GunService path")
+	assert.Equal(t, "GunService", opts.Transport.GRPCOptions.ServiceName, "gRPC omitted the default GunService path")
 }
 
 func TestClashStreamHTTPOptions(t *testing.T) {
@@ -232,10 +243,12 @@ func TestClashStreamHTTPOptions(t *testing.T) {
       Host: [first.example, second.example]
       Connection: [keep-alive]
 `, &opts)
+	require.NotNil(t, opts.Transport)
 	http := opts.Transport.HTTPOptions
-	if http.Path != "/tunnel" || http.Method != "POST" || !reflect.DeepEqual([]string(http.Host), []string{"first.example", "second.example"}) || http.Headers.Build().Get("Connection") != "keep-alive" {
-		t.Fatalf("HTTP options were not preserved: %+v", http)
-	}
+	assert.Equal(t, "/tunnel", http.Path)
+	assert.Equal(t, "POST", http.Method)
+	assert.Equal(t, []string{"first.example", "second.example"}, []string(http.Host))
+	assert.Equal(t, "keep-alive", http.Headers.Build().Get("Connection"))
 }
 
 func TestClashStreamH2Options(t *testing.T) {
@@ -244,9 +257,10 @@ func TestClashStreamH2Options(t *testing.T) {
   tls: true
   h2-opts: {path: /tunnel, host: [first.example, second.example]}
 `, &opts)
-	if tr := opts.Transport; tr == nil || tr.HTTPOptions.Path != "/tunnel" || !reflect.DeepEqual([]string(tr.HTTPOptions.Host), []string{"first.example", "second.example"}) {
-		t.Fatalf("H2 options were not preserved: %+v", tr)
-	}
+	tr := opts.Transport
+	require.NotNil(t, tr)
+	assert.Equal(t, "/tunnel", tr.HTTPOptions.Path)
+	assert.Equal(t, []string{"first.example", "second.example"}, []string(tr.HTTPOptions.Host))
 }
 
 func TestClashStreamHTTPUpgrade(t *testing.T) {
@@ -258,17 +272,25 @@ func TestClashStreamHTTPUpgrade(t *testing.T) {
     headers: {Host: cover.example}
     v2ray-http-upgrade: true
 `, &opts)
-	if tr := opts.Transport; tr == nil || tr.Type != "httpupgrade" || tr.HTTPUpgradeOptions.Host != "cover.example" || tr.HTTPUpgradeOptions.Path != "/s" || opts.TLS.ServerName != "cover.example" {
-		t.Fatalf("HTTP upgrade was not preserved: transport=%+v TLS=%+v", tr, opts.TLS)
-	}
+	tr := opts.Transport
+	require.NotNil(t, tr)
+	assert.Equal(t, "httpupgrade", tr.Type)
+	assert.Equal(t, "cover.example", tr.HTTPUpgradeOptions.Host)
+	assert.Equal(t, "/s", tr.HTTPUpgradeOptions.Path)
+	require.NotNil(t, opts.TLS)
+	assert.Equal(t, "cover.example", opts.TLS.ServerName)
+
 	var trojan option.TrojanOutboundOptions
 	parseClashStreamTest(t, "trojan", clashStreamTestTrojan+`  servername: cover.example
   network: ws
   ws-opts: {v2ray-http-upgrade: true}
 `, &trojan)
-	if tr := trojan.Transport; tr == nil || tr.Type != "httpupgrade" || tr.HTTPUpgradeOptions.Host != "cover.example" || trojan.TLS == nil || trojan.TLS.ServerName != "cover.example" {
-		t.Fatalf("Trojan HTTP upgrade fallback was not preserved: transport=%+v TLS=%+v", tr, trojan.TLS)
-	}
+	tr = trojan.Transport
+	require.NotNil(t, tr)
+	assert.Equal(t, "httpupgrade", tr.Type)
+	assert.Equal(t, "cover.example", tr.HTTPUpgradeOptions.Host)
+	require.NotNil(t, trojan.TLS)
+	assert.Equal(t, "cover.example", trojan.TLS.ServerName)
 }
 
 func TestClashStreamWSEarlyData(t *testing.T) {
@@ -288,18 +310,22 @@ func TestClashStreamWSEarlyData(t *testing.T) {
 			var opts option.VLESSOutboundOptions
 			out := parseClashStreamTest(t, "vless", clashStreamTestUUID+"  network: ws\n  ws-opts: "+tc.wsOpts+"\n", &opts)
 			tr := opts.Transport
-			if tr == nil || tr.Type != tc.transportType {
-				t.Fatalf("transport = %+v, want type %q", tr, tc.transportType)
-			}
+			require.NotNil(t, tr)
+			require.Equal(t, tc.transportType, tr.Type)
 			wire, _ := out["transport"].(map[string]any)
 			gotMax, hasMax := wire["max_early_data"]
 			gotHeader, hasHeader := wire["early_data_header_name"]
-			if hasMax != (tc.maxEarlyData != 0) || hasHeader != (tc.headerName != "") ||
-				(hasMax && gotMax != tc.maxEarlyData) || (hasHeader && gotHeader != tc.headerName) {
-				t.Fatalf("early data wire fields = max %v (present %v), header %v (present %v), want max %d header %q", gotMax, hasMax, gotHeader, hasHeader, tc.maxEarlyData, tc.headerName)
+			assert.Equal(t, tc.maxEarlyData != 0, hasMax)
+			assert.Equal(t, tc.headerName != "", hasHeader)
+			if hasMax {
+				assert.Equal(t, tc.maxEarlyData, gotMax)
 			}
-			if tc.transportType == "ws" && (tr.WebsocketOptions.MaxEarlyData != tc.maxEarlyData || tr.WebsocketOptions.EarlyDataHeaderName != tc.headerName) {
-				t.Fatalf("WS early data = %+v, want max=%d header=%q", tr.WebsocketOptions, tc.maxEarlyData, tc.headerName)
+			if hasHeader {
+				assert.Equal(t, tc.headerName, gotHeader)
+			}
+			if tc.transportType == "ws" {
+				assert.Equal(t, tc.maxEarlyData, tr.WebsocketOptions.MaxEarlyData)
+				assert.Equal(t, tc.headerName, tr.WebsocketOptions.EarlyDataHeaderName)
 			}
 		})
 	}
@@ -309,9 +335,8 @@ func TestClashStreamUsesBareDefaultHost(t *testing.T) {
 	var ws, upgrade option.VLESSOutboundOptions
 	parseClashStreamTest(t, "vless", clashStreamTestUUID+"  tls: true\n  network: ws\n", &ws)
 	parseClashStreamTest(t, "vless", clashStreamTestUUID+"  network: ws\n  ws-opts: {v2ray-http-upgrade: true}\n", &upgrade)
-	if ws.Transport.WebsocketOptions.Headers.Build().Get("Host") != "192.0.2.1" || upgrade.Transport.HTTPUpgradeOptions.Host != "192.0.2.1" {
-		t.Fatal("WS and HTTP Upgrade must default to the bare server host")
-	}
+	assert.Equal(t, "192.0.2.1", ws.Transport.WebsocketOptions.Headers.Build().Get("Host"), "WS must default to the bare server host")
+	assert.Equal(t, "192.0.2.1", upgrade.Transport.HTTPUpgradeOptions.Host, "HTTP Upgrade must default to the bare server host")
 }
 
 func TestClashStreamTrojanWSHost(t *testing.T) {
@@ -330,12 +355,11 @@ func TestClashStreamTrojanWSHost(t *testing.T) {
 			var opts option.TrojanOutboundOptions
 			parseClashStreamTest(t, "trojan", clashStreamTestTrojan+tc.fields, &opts)
 			tr := opts.Transport
-			if tr == nil || tr.Type != "ws" || tr.WebsocketOptions.Headers.Build().Get("Host") != tc.host {
-				t.Fatalf("Trojan WS transport = %+v, want Host %q", tr, tc.host)
-			}
-			if opts.TLS == nil || opts.TLS.ServerName != tc.serverName {
-				t.Fatalf("Trojan TLS = %+v, want ServerName %q", opts.TLS, tc.serverName)
-			}
+			require.NotNil(t, tr)
+			assert.Equal(t, "ws", tr.Type)
+			assert.Equal(t, tc.host, tr.WebsocketOptions.Headers.Build().Get("Host"))
+			require.NotNil(t, opts.TLS)
+			assert.Equal(t, tc.serverName, opts.TLS.ServerName)
 		})
 	}
 }
@@ -345,14 +369,12 @@ func TestClashStreamKeepsValidEncryptionAndSkipsBadProfile(t *testing.T) {
 	const valid = prefix + "." + clashStreamTestPublicKey
 	var opts option.VLESSOutboundOptions
 	parseClashStreamTest(t, "vless", clashStreamTestUUID+"  encryption: "+valid+"\n", &opts)
-	if opts.Encryption != valid {
-		t.Fatal("valid VLESS encryption was not retained")
-	}
+	assert.Equal(t, valid, opts.Encryption, "valid VLESS encryption was not retained")
 	invalid := string(clashStreamFeed("vless", clashStreamTestUUID+"  encryption: "+prefix+"\n"))
 	servers, err := Parse([]byte(invalid + "- {name: Good, type: trojan, server: safe.example, port: 443, password: fixture}\n"))
-	if err != nil || len(servers) != 1 || servers[0].Name != "Good" {
-		t.Fatalf("malformed encryption must not break another server: %d profiles, %v", len(servers), err)
-	}
+	require.NoError(t, err, "malformed encryption must not break another server")
+	require.Len(t, servers, 1, "malformed encryption must not break another server")
+	assert.Equal(t, "Good", servers[0].Name, "malformed encryption must not break another server")
 }
 
 func TestClashStreamShadowsocksUDPOverTCP(t *testing.T) {
@@ -367,9 +389,12 @@ func TestClashStreamShadowsocksUDPOverTCP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var opts option.ShadowsocksOutboundOptions
 			parseClashStreamTest(t, "ss", clashStreamTestSS+"  udp: true\n  udp-over-tcp: true\n"+tc.options, &opts)
-			if opts.Method != "aes-128-gcm" || opts.Password != "pass: word" || !reflect.DeepEqual(opts.Network.Build(), []string{"tcp", "udp"}) || opts.UDPOverTCP == nil || !opts.UDPOverTCP.Enabled || opts.UDPOverTCP.Version != tc.version {
-				t.Fatalf("Shadowsocks method/password/UDP options were not preserved: %+v", opts)
-			}
+			assert.Equal(t, "aes-128-gcm", opts.Method)
+			assert.Equal(t, "pass: word", opts.Password)
+			assert.Equal(t, []string{"tcp", "udp"}, opts.Network.Build())
+			require.NotNil(t, opts.UDPOverTCP)
+			assert.True(t, opts.UDPOverTCP.Enabled)
+			assert.Equal(t, tc.version, opts.UDPOverTCP.Version)
 		})
 	}
 }
@@ -378,9 +403,8 @@ func TestClashStreamShadowsocks2022(t *testing.T) {
 	const psk = "AQEBAQEBAQEBAQEBAQEBAQ=="
 	var opts option.ShadowsocksOutboundOptions
 	parseClashStreamTest(t, "ss", "  cipher: 2022-blake3-aes-128-gcm\n  password: "+psk+"\n", &opts)
-	if opts.Method != "2022-blake3-aes-128-gcm" || opts.Password != psk {
-		t.Fatal("Shadowsocks 2022 did not preserve the PSK")
-	}
+	assert.Equal(t, "2022-blake3-aes-128-gcm", opts.Method, "Shadowsocks 2022 did not preserve the method")
+	assert.Equal(t, psk, opts.Password, "Shadowsocks 2022 did not preserve the PSK")
 }
 
 func TestClashStreamRejectsUnrepresentableOptions(t *testing.T) {
@@ -415,9 +439,8 @@ func TestClashStreamRejectsUnrepresentableOptions(t *testing.T) {
 		{"SS 2022 malformed PSK", "ss", clashStreamTestTrojan + "  cipher: 2022-blake3-aes-128-gcm\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Parse(clashStreamFeed(tc.kind, tc.fields)); err == nil {
-				t.Fatal("imported an entry whose connection options cannot be preserved")
-			}
+			_, err := Parse(clashStreamFeed(tc.kind, tc.fields))
+			require.Error(t, err, "imported an entry whose connection options cannot be preserved")
 		})
 	}
 }

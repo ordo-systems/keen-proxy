@@ -1,11 +1,11 @@
 package members
 
 import (
-	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionUserAgentChangePreservesDraftMembersAndSelection(t *testing.T) {
@@ -25,23 +25,20 @@ func TestSubscriptionUserAgentChangePreservesDraftMembersAndSelection(t *testing
 	next.Subscriptions[0].UserAgent = "ProviderClient/1.2"
 	want := next.Clone()
 	PrepareDraft(prev, next)
-	if !reflect.DeepEqual(next, want) {
-		t.Fatalf("User-Agent-only edit changed the draft:\ngot  %+v\nwant %+v", next, want)
-	}
+	require.Equal(t, want, next, "User-Agent-only edit changed the draft")
 
 	// A URL change still replaces the source, while the connection list keeps
 	// only unrelated entries.
 	next.Subscriptions[0].URL = "https://other.example/sub"
 	PrepareDraft(prev, next)
-	if got := next.SubscriptionMembers("feed"); len(got) != 0 {
-		t.Fatalf("URL change retained old members: %v", got)
-	}
-	if len(next.Connections) != 1 || next.Connections[0].ID != "standalone" {
-		t.Fatalf("URL change retained unrelated connections incorrectly: %+v", next.Connections)
-	}
-	if sub := next.Subscriptions[0]; sub.Selected != "" || !sub.SelectionRequired || sub.ManualBackups != nil || sub.UserAgent != "ProviderClient/1.2" {
-		t.Fatalf("URL change prepared subscription = %+v", sub)
-	}
+	require.Empty(t, next.SubscriptionMembers("feed"), "URL change retained old members")
+	require.Len(t, next.Connections, 1, "URL change retained unrelated connections incorrectly")
+	assert.Equal(t, "standalone", next.Connections[0].ID)
+	sub := next.Subscriptions[0]
+	assert.Empty(t, sub.Selected)
+	assert.True(t, sub.SelectionRequired)
+	assert.Nil(t, sub.ManualBackups)
+	assert.Equal(t, "ProviderClient/1.2", sub.UserAgent)
 }
 
 func TestSubscriptionChangePreparation(t *testing.T) {
@@ -55,9 +52,7 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 		}
 		next, want := draft(), draft()
 		PrepareDraft(nil, next)
-		if !reflect.DeepEqual(next, want) {
-			t.Errorf("initial settings or members changed: subscriptions=%+v connections=%+v", next.Subscriptions, next.Connections)
-		}
+		assert.Equal(t, want, next, "initial settings or members changed")
 	})
 
 	t.Run("manual choice", func(t *testing.T) {
@@ -114,15 +109,14 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 				}
 
 				PrepareDraft(prev, next)
-				if !reflect.DeepEqual(next.Subscriptions, []model.Subscription{want}) {
-					t.Errorf("prepared subscriptions = %+v, want %+v", next.Subscriptions, want)
+				assert.Equal(t, []model.Subscription{want}, next.Subscriptions)
+				gotMembers := next.SubscriptionMembers("feed")
+				if len(wantMemberIDs) == 0 {
+					assert.Empty(t, gotMembers)
+				} else {
+					assert.Equal(t, wantMemberIDs, gotMembers)
 				}
-				if got := next.SubscriptionMembers("feed"); !slices.Equal(got, wantMemberIDs) {
-					t.Errorf("prepared members = %v, want %v", got, wantMemberIDs)
-				}
-				if !reflect.DeepEqual(prev, wantPrev) {
-					t.Errorf("previous settings or members changed: subscriptions=%+v connections=%+v", prev.Subscriptions, prev.Connections)
-				}
+				assert.Equal(t, wantPrev, prev, "previous settings or members changed")
 			})
 		}
 	})
@@ -147,11 +141,7 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 			{ID: "left", URL: newURL}, {ID: "added", URL: newURL}, {ID: "right", URL: newURL}, {ID: "stable", URL: oldURL},
 		}
 		PrepareDraft(prev, next)
-		if want := []model.Connection{stable, standalone, added}; !reflect.DeepEqual(next.Connections, want) {
-			t.Errorf("retained connections = %+v, want %+v", next.Connections, want)
-		}
-		if !reflect.DeepEqual(next.Subscriptions, wantOrder) {
-			t.Errorf("subscription order or source changed: got %+v, want %+v", next.Subscriptions, wantOrder)
-		}
+		assert.Equal(t, []model.Connection{stable, standalone, added}, next.Connections)
+		assert.Equal(t, wantOrder, next.Subscriptions, "subscription order or source changed")
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReloadEnforcesAggregateLimit(t *testing.T) {
@@ -20,16 +21,12 @@ func TestReloadEnforcesAggregateLimit(t *testing.T) {
 			p.Parsed.Domains = append(p.Parsed.Domains, fmt.Sprintf("%06d.s%d.test", i, j))
 		}
 		raw, _ := json.Marshal(p)
-		if err := os.WriteFile(m.path(s), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(m.path(s), raw, 0600))
 	}
 	m.Configure(cfg)
 	total := 0
 	for _, p := range m.loaded {
 		total += len(p.Parsed.Domains) + len(p.Parsed.Allow)
 	}
-	if total > MaxTotalRules {
-		t.Fatal("reload bypasses limit", total)
-	}
+	require.LessOrEqual(t, total, MaxTotalRules, "reload bypasses limit")
 }

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func startPanelWithLimit(t *testing.T, maxConnections int) (string, context.CancelFunc, <-chan error) {
@@ -35,15 +37,15 @@ func startPanelWithLimit(t *testing.T, maxConnections int) (string, context.Canc
 	case <-listening:
 	case err := <-done:
 		cancel()
-		t.Fatalf("panel server stopped before listening: %v", err)
+		require.FailNowf(t, "panel server stopped before listening", "%v", err)
 	case <-ctx.Done():
 		cancel()
-		t.Fatalf("panel server did not start: %v", ctx.Err())
+		require.FailNowf(t, "panel server did not start", "%v", ctx.Err())
 	}
 	_, host, ok := strings.Cut(logs.String(), "addr=http://")
 	if !ok {
 		cancel()
-		t.Fatalf("startup did not announce http addr: %s", logs.String())
+		require.FailNowf(t, "startup did not announce http addr", "%s", logs.String())
 	}
 	return strings.TrimSpace(host), cancel, done
 }
@@ -51,14 +53,10 @@ func startPanelWithLimit(t *testing.T, maxConnections int) (string, context.Canc
 func dialKeepAliveSession(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial %s: %v", addr, err)
-	}
+	require.NoError(t, err, "dial %s", addr)
 	t.Cleanup(func() { conn.Close() })
 	br := bufio.NewReader(conn)
-	if err := sendSessionRequest(conn, br); err != nil {
-		t.Fatalf("initial session request on %s: %v", addr, err)
-	}
+	require.NoError(t, sendSessionRequest(conn, br), "initial session request on %s", addr)
 	return conn, br
 }
 
@@ -96,11 +94,9 @@ func TestPanelConnectionLimitBlocksExtraUntilSlotFreed(t *testing.T) {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("panel server: %v", err)
-			}
+			assert.NoError(t, err, "panel server")
 		case <-time.After(3 * time.Second):
-			t.Error("panel server did not stop")
+			assert.Fail(t, "panel server did not stop")
 		}
 	}()
 
@@ -111,9 +107,7 @@ func TestPanelConnectionLimitBlocksExtraUntilSlotFreed(t *testing.T) {
 
 	// A third connection must not be accepted and served while both slots are held.
 	c3, err := net.DialTimeout("tcp", host, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial extra connection: %v", err)
-	}
+	require.NoError(t, err, "dial extra connection")
 	defer c3.Close()
 	br3 := bufio.NewReader(c3)
 	extraDone := make(chan error, 1)
@@ -123,21 +117,17 @@ func TestPanelConnectionLimitBlocksExtraUntilSlotFreed(t *testing.T) {
 
 	select {
 	case err := <-extraDone:
-		t.Fatalf("extra connection completed while listener was at cap (err=%v)", err)
+		require.FailNowf(t, "extra connection completed while listener was at cap", "err=%v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
 
 	// Closing one held connection frees a slot so the waiting connection is served.
-	if err := c1.Close(); err != nil {
-		t.Fatalf("close c1: %v", err)
-	}
+	require.NoError(t, c1.Close(), "close c1")
 	select {
 	case err := <-extraDone:
-		if err != nil {
-			t.Fatalf("extra connection failed after slot freed: %v", err)
-		}
+		require.NoError(t, err, "extra connection failed after slot freed")
 	case <-time.After(2 * time.Second):
-		t.Fatal("extra connection was not served after freeing a slot")
+		require.FailNow(t, "extra connection was not served after freeing a slot")
 	}
 }
 
@@ -151,19 +141,15 @@ func TestPanelConnectionLimitShutdownWhenFull(t *testing.T) {
 	defer c2.Close()
 
 	c3, err := net.DialTimeout("tcp", host, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial queued connection: %v", err)
-	}
+	require.NoError(t, err, "dial queued connection")
 	defer c3.Close()
 
 	cancel()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("panel server shutdown error: %v", err)
-		}
+		require.NoError(t, err, "panel server shutdown error")
 	case <-time.After(2 * time.Second):
-		t.Fatal("panel server did not shut down promptly while all slots were full")
+		require.FailNow(t, "panel server did not shut down promptly while all slots were full")
 	}
 }
 
@@ -173,11 +159,9 @@ func TestPanelSaturationDoesNotBlockLocalTCPForwarder(t *testing.T) {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("panel server: %v", err)
-			}
+			assert.NoError(t, err, "panel server")
 		case <-time.After(3 * time.Second):
-			t.Error("panel server did not stop")
+			assert.Fail(t, "panel server did not stop")
 		}
 	}()
 
@@ -188,9 +172,7 @@ func TestPanelSaturationDoesNotBlockLocalTCPForwarder(t *testing.T) {
 	defer c2.Close()
 
 	c3, err := net.DialTimeout("tcp", host, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial queued panel connection: %v", err)
-	}
+	require.NoError(t, err, "dial queued panel connection")
 	defer c3.Close()
 	extraDone := make(chan error, 1)
 	go func() {
@@ -199,9 +181,7 @@ func TestPanelSaturationDoesNotBlockLocalTCPForwarder(t *testing.T) {
 
 	// Run an independent local TCP forwarding fixture in the same process.
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen echo backend: %v", err)
-	}
+	require.NoError(t, err, "listen echo backend")
 	defer echoLn.Close()
 	go func() {
 		for {
@@ -217,9 +197,7 @@ func TestPanelSaturationDoesNotBlockLocalTCPForwarder(t *testing.T) {
 	}()
 
 	fwdLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp forwarder: %v", err)
-	}
+	require.NoError(t, err, "listen tcp forwarder")
 	defer fwdLn.Close()
 	go func() {
 		for {
@@ -295,25 +273,23 @@ func TestPanelSaturationDoesNotBlockLocalTCPForwarder(t *testing.T) {
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 
 	// Confirm the queued panel connection is still blocked until a panel slot frees.
 	select {
 	case err := <-extraDone:
-		t.Fatalf("queued panel connection was served before a slot freed (err=%v)", err)
+		require.FailNowf(t, "queued panel connection was served before a slot freed", "err=%v", err)
 	default:
 	}
 
 	if err := c1.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("close c1: %v", err)
+		require.NoError(t, err, "close c1")
 	}
 	select {
 	case err := <-extraDone:
-		if err != nil {
-			t.Fatalf("queued panel connection failed after slot freed: %v", err)
-		}
+		require.NoError(t, err, "queued panel connection failed after slot freed")
 	case <-time.After(2 * time.Second):
-		t.Fatal("queued panel connection was not served after freeing a slot")
+		require.FailNow(t, "queued panel connection was not served after freeing a slot")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScheduledAttemptOutcomeRegression(t *testing.T) {
@@ -40,33 +41,29 @@ func TestScheduledAttemptOutcomeRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := New(func() time.Time { return now })
 			res, ok := c.Reserve(name, false)
-			if !ok || !res.TakesSlot() {
-				t.Fatal("new name did not receive a free-slot promise")
-			}
+			require.True(t, ok, "new name did not receive a free-slot promise")
+			require.True(t, res.TakesSlot(), "new name did not receive a free-slot promise")
 			pub, stored := c.CommitAttempt(res, tt.msg, tt.errText, at)
-			if !stored || pub != tt.wantPub {
-				t.Fatalf("commit = %+v, %v; want %+v, true", pub, stored, tt.wantPub)
-			}
+			require.True(t, stored, "commit = %+v, %v", pub, stored)
+			require.Equal(t, tt.wantPub, pub, "commit publication")
 			records, revision := c.SnapshotWithRevision(nil)
-			if len(records) != 1 || revision != tt.wantPub.Revision {
-				t.Fatalf("snapshot = %+v, revision %d", records, revision)
-			}
+			require.Len(t, records, 1, "snapshot = %+v, revision %d", records, revision)
+			require.Equal(t, tt.wantPub.Revision, revision, "snapshot revision")
 			r := records[0]
-			if r.Name != name || r.Error != tt.wantError || r.Source != tt.wantSource ||
-				!r.AttemptedAt.Equal(at) || !r.CheckedAt.Equal(tt.wantChecked) || !r.ObservedAt.IsZero() {
-				t.Fatalf("attempt metadata = %+v; want error %q, source %q, checked %v, attempted %v, no observation",
-					r, tt.wantError, tt.wantSource, tt.wantChecked, at)
-			}
+			require.Equal(t, name, r.Name, "attempt metadata = %+v", r)
+			require.Equal(t, tt.wantError, r.Error, "attempt metadata = %+v", r)
+			require.Equal(t, tt.wantSource, r.Source, "attempt metadata = %+v", r)
+			require.True(t, r.AttemptedAt.Equal(at), "attempt metadata = %+v, want attempted %v", r, at)
+			require.True(t, r.CheckedAt.Equal(tt.wantChecked), "attempt metadata = %+v, want checked %v", r, tt.wantChecked)
+			require.True(t, r.ObservedAt.IsZero(), "attempt metadata = %+v, want no observation", r)
 			wantAddress := !tt.wantPub.Deadline.IsZero()
-			if r.HadAddresses != wantAddress {
-				t.Fatalf("HadAddresses = %v; want %v", r.HadAddresses, wantAddress)
-			}
+			require.Equal(t, wantAddress, r.HadAddresses, "HadAddresses")
 			if wantAddress {
-				if len(r.Addresses) != 1 || r.Addresses[0].IP != "192.0.2.4" || !r.Addresses[0].ExpiresAt.Equal(expires) {
-					t.Fatalf("visible addresses = %+v; want 192.0.2.4 until %v", r.Addresses, expires)
-				}
-			} else if len(r.Addresses) != 0 {
-				t.Fatalf("non-address outcome published %+v", r.Addresses)
+				require.Len(t, r.Addresses, 1, "visible addresses = %+v", r.Addresses)
+				require.Equal(t, "192.0.2.4", r.Addresses[0].IP, "visible addresses = %+v", r.Addresses)
+				require.True(t, r.Addresses[0].ExpiresAt.Equal(expires), "visible addresses = %+v; want expiry %v", r.Addresses, expires)
+			} else {
+				require.Empty(t, r.Addresses, "non-address outcome published %+v", r.Addresses)
 			}
 		})
 	}
@@ -74,44 +71,36 @@ func TestScheduledAttemptOutcomeRegression(t *testing.T) {
 	t.Run("empty_reservation", func(t *testing.T) {
 		c := New(func() time.Time { return now })
 		c.Observe("known.test", answer("known.test. 60 IN A 192.0.2.10"), "observed")
-		if pub, stored := c.CommitAttempt(Reservation{}, positive, "", at); stored || pub != (Publication{}) {
-			t.Fatalf("empty reservation = %+v, %v; want zero publication and refusal", pub, stored)
-		}
+		pub, stored := c.CommitAttempt(Reservation{}, positive, "", at)
+		require.False(t, stored, "empty reservation = %+v, %v; want refusal", pub, stored)
+		require.Equal(t, Publication{}, pub, "empty reservation = %+v, %v; want zero publication", pub, stored)
 		records, revision := c.SnapshotWithRevision(nil)
-		if len(records) != 1 || records[0].Name != "known.test" || revision != 1 {
-			t.Fatalf("empty reservation changed snapshot to %+v, revision %d", records, revision)
-		}
+		require.Len(t, records, 1, "empty reservation changed snapshot to %+v, revision %d", records, revision)
+		require.Equal(t, "known.test", records[0].Name, "empty reservation changed snapshot to %+v", records)
+		require.Equal(t, uint64(1), revision, "empty reservation changed revision")
 	})
 
 	t.Run("stale_reservation", func(t *testing.T) {
 		c := New(func() time.Time { return now })
 		c.Observe("known.test", answer("known.test. 60 IN A 192.0.2.10"), "observed")
 		old, ok := c.Reserve(name, false)
-		if !ok {
-			t.Fatal("initial slot promise missing")
-		}
+		require.True(t, ok, "initial slot promise missing")
 		c.Release(old)
 		current, ok := c.Reserve(name, false)
-		if !ok {
-			t.Fatal("replacement slot promise missing")
-		}
-		if pub, stored := c.CommitAttempt(old, positive, "", at); stored || pub != (Publication{Revision: 1}) {
-			t.Fatalf("stale commit = %+v, %v; want current revision and refusal", pub, stored)
-		}
-		if c.Size() != 1 {
-			t.Fatalf("stale result changed cache size to %d", c.Size())
-		}
-		if pub, stored := c.CommitAttempt(current, positive, "", at); !stored || pub != (Publication{Revision: 2, Deadline: expires}) {
-			t.Fatalf("replacement commit = %+v, %v; want revision 2 and deadline %v", pub, stored, expires)
-		}
+		require.True(t, ok, "replacement slot promise missing")
+		pub, stored := c.CommitAttempt(old, positive, "", at)
+		require.False(t, stored, "stale commit = %+v, %v; want refusal", pub, stored)
+		require.Equal(t, Publication{Revision: 1}, pub, "stale commit = %+v, %v; want current revision", pub, stored)
+		require.Equal(t, 1, c.Size(), "stale result changed cache size")
+		pub, stored = c.CommitAttempt(current, positive, "", at)
+		require.True(t, stored, "replacement commit = %+v, %v", pub, stored)
+		require.Equal(t, Publication{Revision: 2, Deadline: expires}, pub, "replacement commit")
 	})
 
 	t.Run("concurrent_observation", func(t *testing.T) {
 		c := New(func() time.Time { return now })
 		res, ok := c.Reserve(name, false)
-		if !ok {
-			t.Fatal("slot promise missing")
-		}
+		require.True(t, ok, "slot promise missing")
 		observed := answer("scheduled.test. 30 IN A 192.0.2.8")
 		start := make(chan struct{})
 		done := make(chan struct{}, 2)
@@ -134,22 +123,23 @@ func TestScheduledAttemptOutcomeRegression(t *testing.T) {
 			select {
 			case <-done:
 			case <-timeout.C:
-				t.Fatal("commit and observation did not finish")
+				require.FailNow(t, "commit and observation did not finish")
 			}
 		}
-		if !stored || (pub.Revision != 1 && pub.Revision != 2) || !pub.Deadline.Equal(expires) {
-			t.Fatalf("concurrent commit = %+v, %v; want a publication until %v", pub, stored, expires)
-		}
+		require.True(t, stored, "concurrent commit = %+v, %v", pub, stored)
+		require.Contains(t, []uint64{1, 2}, pub.Revision, "concurrent commit = %+v, %v", pub, stored)
+		require.True(t, pub.Deadline.Equal(expires), "concurrent commit = %+v, %v; want deadline %v", pub, stored, expires)
 		records, revision := c.SnapshotWithRevision(nil)
-		if len(records) != 1 || revision != 2 {
-			t.Fatalf("snapshot = %+v, revision %d; want one name at revision 2", records, revision)
-		}
+		require.Len(t, records, 1, "snapshot = %+v, revision %d", records, revision)
+		require.Equal(t, uint64(2), revision, "snapshot = %+v, revision %d", records, revision)
 		r := records[0]
 		seenUntil, seen := addressExpiry(r, "192.0.2.8")
 		resolvedUntil, resolved := addressExpiry(r, "192.0.2.4")
-		if len(r.Addresses) != 2 || !seen || !seenUntil.Equal(time.Unix(1029, 0)) ||
-			!resolved || !resolvedUntil.Equal(expires) || !r.ObservedAt.Equal(at.Add(-time.Second)) {
-			t.Fatalf("concurrent results did not preserve both lifetimes and the client observation: %+v", r)
-		}
+		require.Len(t, r.Addresses, 2, "concurrent results did not preserve both lifetimes: %+v", r)
+		require.True(t, seen, "concurrent results lost observed IP: %+v", r)
+		require.True(t, seenUntil.Equal(time.Unix(1029, 0)), "concurrent results changed observed expiry: %+v", r)
+		require.True(t, resolved, "concurrent results lost resolved IP: %+v", r)
+		require.True(t, resolvedUntil.Equal(expires), "concurrent results changed resolved expiry: %+v", r)
+		require.True(t, r.ObservedAt.Equal(at.Add(-time.Second)), "concurrent results lost ObservedAt: %+v", r)
 	})
 }

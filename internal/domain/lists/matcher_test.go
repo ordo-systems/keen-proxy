@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestMatcher(t *testing.T) {
@@ -23,9 +24,7 @@ func TestMatcher(t *testing.T) {
 		"":                          NoMatch,
 	}
 	for d, want := range domains {
-		if got := m.Domain(d); got != want {
-			t.Errorf("Domain(%q) = %d, want %d", d, got, want)
-		}
+		assert.Equal(t, want, m.Domain(d), "Domain(%q)", d)
 	}
 
 	addrs := map[string]int{
@@ -34,8 +33,6 @@ func TestMatcher(t *testing.T) {
 		"8.8.8.8":        NoMatch,
 	}
 	for a, want := range addrs {
-		if got := m.Addr(netip.MustParseAddr(a)); got != want {
-			t.Errorf("Addr(%s) = %d, want %d", a, got, want)
-		}
+		assert.Equal(t, want, m.Addr(netip.MustParseAddr(a)), "Addr(%s)", a)
 	}
 }

@@ -3,10 +3,11 @@ package journal
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestVisitSnapshotsRepetitionsWithoutBlockingWriters(t *testing.T) {
@@ -24,33 +25,26 @@ func TestVisitSnapshotsRepetitionsWithoutBlockingWriters(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 2 || entries[0].ID != 1 || entries[0].Count != 2 || entries[1].ID != 2 {
-		t.Fatalf("unexpected snapshot: %+v", entries)
-	}
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Equal(t, uint64(1), entries[0].ID)
+	require.Equal(t, 2, entries[0].Count)
+	require.Equal(t, uint64(2), entries[1].ID)
 }
 
 func TestVisitSkipsOverlongRowsAndPreservesFollowingHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	data := strings.Repeat("x", 2<<20) + "\n" + `{"id":12,"action":"kept"}` + "\n"
-	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 	j := New(Options{File: path, MaxBytes: 4 << 20})
 	defer j.Close()
 	j.Add(Entry{Action: "new"})
 	var ids []uint64
-	if err := j.Visit(func(e Entry) error {
+	require.NoError(t, j.Visit(func(e Entry) error {
 		ids = append(ids, e.ID)
 		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(ids, []uint64{12, 13}) {
-		t.Fatalf("retained IDs = %v", ids)
-	}
+	}))
+	require.Equal(t, []uint64{12, 13}, ids)
 }
 
 func TestVisitMergesMemoryAndDiskRetention(t *testing.T) {
@@ -69,15 +63,11 @@ func TestVisitMergesMemoryAndDiskRetention(t *testing.T) {
 				j.Add(Entry{Host: "example.test"})
 			}
 			var ids []uint64
-			if err := j.Visit(func(e Entry) error {
+			require.NoError(t, j.Visit(func(e Entry) error {
 				ids = append(ids, e.ID)
 				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(ids, []uint64{1, 2, 3, 4}) {
-				t.Fatalf("retained IDs = %v", ids)
-			}
+			}))
+			require.Equal(t, []uint64{1, 2, 3, 4}, ids)
 		})
 	}
 }

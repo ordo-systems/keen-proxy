@@ -2,8 +2,10 @@ package trusttunnel
 
 import (
 	"encoding/pem"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func endpointLink(fields map[byte][]byte, repeated map[byte][][]byte) string {
@@ -22,18 +24,14 @@ func endpointLink(fields map[byte][]byte, repeated map[byte][][]byte) string {
 func mustOutbound(t *testing.T, link string) map[string]any {
 	t.Helper()
 	out, err := ParseOutbound(link)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return out
 }
 
 func tlsOf(t *testing.T, out map[string]any) map[string]any {
 	t.Helper()
 	tlsOpts, ok := out["tls"].(map[string]any)
-	if !ok {
-		t.Fatalf("tls = %#v", out["tls"])
-	}
+	require.True(t, ok, "tls = %#v", out["tls"])
 	return tlsOpts
 }
 
@@ -48,28 +46,21 @@ func TestParseOutboundPreservesVerificationSNIAndEndpointIP(t *testing.T) {
 	}, map[byte][][]byte{0x02: {[]byte("203.0.113.50:443"), []byte("[2001:db8::1]:443")}})
 
 	out := mustOutbound(t, link)
-	if out["type"] != "trusttunnel" || out["server"] != "203.0.113.50" || out["server_port"] != 443 {
-		t.Fatalf("dial target = %#v", out)
-	}
-	if _, ok := out["quic"]; ok {
-		t.Fatalf("HTTP/2 link set quic: %#v", out["quic"])
-	}
+	assert.Equal(t, "trusttunnel", out["type"])
+	assert.Equal(t, "203.0.113.50", out["server"])
+	assert.Equal(t, 443, out["server_port"])
+	assert.NotContains(t, out, "quic", "HTTP/2 link set quic")
 	tlsOpts := tlsOf(t, out)
-	if tlsOpts["enabled"] != true || tlsOpts["server_name"] != "vpn.example.com" {
-		t.Fatalf("SNI = %#v", tlsOpts)
-	}
-	if _, skipped := tlsOpts["insecure"]; skipped {
-		t.Fatal("verification was disabled without skip_verification")
-	}
+	assert.Equal(t, true, tlsOpts["enabled"])
+	assert.Equal(t, "vpn.example.com", tlsOpts["server_name"])
+	assert.NotContains(t, tlsOpts, "insecure", "verification was disabled without skip_verification")
 	pemText, _ := tlsOpts["certificate"].(string)
 	block, _ := pem.Decode([]byte(pemText))
-	if block == nil || len(block.Bytes) != len(cert) {
-		t.Fatalf("supplied certificate was not preserved: %q", pemText)
-	}
+	require.NotNil(t, block, "supplied certificate was not preserved: %q", pemText)
+	assert.Len(t, block.Bytes, len(cert), "supplied certificate was not preserved")
 	utls, _ := tlsOpts["utls"].(map[string]any)
-	if utls["enabled"] != true || utls["fingerprint"] != "chrome" {
-		t.Fatalf("HTTP/2 fingerprint = %#v", utls)
-	}
+	assert.Equal(t, true, utls["enabled"])
+	assert.Equal(t, "chrome", utls["fingerprint"])
 }
 
 func TestParseOutboundMapsAntiDPIAndExplicitSkip(t *testing.T) {
@@ -83,19 +74,12 @@ func TestParseOutboundMapsAntiDPIAndExplicitSkip(t *testing.T) {
 		0x0A: []byte{1},
 	}, nil)
 	out := mustOutbound(t, link)
-	if out["server"] != "vpn.example.com" || out["server_port"] != 8443 {
-		t.Fatalf("hostname address = %#v", out)
-	}
+	assert.Equal(t, "vpn.example.com", out["server"])
+	assert.Equal(t, 8443, out["server_port"])
 	tlsOpts := tlsOf(t, out)
-	if tlsOpts["insecure"] != true {
-		t.Fatal("skip_verification was not preserved")
-	}
-	if tlsOpts["fragment"] != true {
-		t.Fatal("anti_dpi was not mapped to tls.fragment")
-	}
-	if tlsOpts["server_name"] != "front.example" {
-		t.Fatalf("server name = %#v", tlsOpts["server_name"])
-	}
+	assert.Equal(t, true, tlsOpts["insecure"], "skip_verification was not preserved")
+	assert.Equal(t, true, tlsOpts["fragment"], "anti_dpi was not mapped to tls.fragment")
+	assert.Equal(t, "front.example", tlsOpts["server_name"])
 }
 
 func TestParseOutboundHTTP3(t *testing.T) {
@@ -108,20 +92,12 @@ func TestParseOutboundHTTP3(t *testing.T) {
 	}, nil)
 	out, err := ParseOutbound(link)
 	if quicAllowed() {
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out["quic"] != true {
-			t.Fatalf("quic = %#v", out["quic"])
-		}
-		if _, ok := tlsOf(t, out)["utls"]; ok {
-			t.Fatal("HTTP/3 outbound enabled uTLS")
-		}
+		require.NoError(t, err)
+		assert.Equal(t, true, out["quic"])
+		assert.NotContains(t, tlsOf(t, out), "utls", "HTTP/3 outbound enabled uTLS")
 		return
 	}
-	if err == nil || !strings.Contains(err.Error(), "HTTP/3") {
-		t.Fatalf("lite error = %v", err)
-	}
+	require.ErrorContains(t, err, "HTTP/3")
 }
 
 func TestParseOutboundRejectsUnrepresentableOptions(t *testing.T) {
@@ -158,12 +134,11 @@ func TestParseOutboundRejectsUnrepresentableOptions(t *testing.T) {
 			}
 			link := endpointLink(fields, nil)
 			_, err := ParseOutbound(link)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
-			if out, name, err := ParseOutboundWithName(link); out != nil || name != "" || err == nil {
-				t.Fatalf("ParseOutboundWithName = %#v, %q, %v; want nil, empty, error", out, name, err)
-			}
+			require.ErrorContains(t, err, tc.want)
+			out, name, err := ParseOutboundWithName(link)
+			assert.Nil(t, out)
+			assert.Empty(t, name)
+			assert.Error(t, err)
 		})
 	}
 }
@@ -171,13 +146,9 @@ func TestParseOutboundRejectsUnrepresentableOptions(t *testing.T) {
 func TestParseOutboundRejectsAmbiguousAddresses(t *testing.T) {
 	fields := map[byte][]byte{0x01: []byte("vpn.example.com"), 0x05: []byte("user"), 0x06: []byte("pass")}
 	_, err := ParseOutbound(endpointLink(fields, map[byte][][]byte{0x02: {[]byte("203.0.113.1:443"), []byte("203.0.113.2:8443")}}))
-	if err == nil || !strings.Contains(err.Error(), "ports") {
-		t.Fatalf("ports: %v", err)
-	}
+	require.ErrorContains(t, err, "ports")
 	_, err = ParseOutbound(endpointLink(fields, map[byte][][]byte{0x02: {[]byte("a.example:443"), []byte("b.example:443")}}))
-	if err == nil || !strings.Contains(err.Error(), "hostnames") {
-		t.Fatalf("hostnames: %v", err)
-	}
+	require.ErrorContains(t, err, "hostnames")
 }
 
 func TestParseOutboundRejectsUnparseableCertificate(t *testing.T) {
@@ -189,9 +160,7 @@ func TestParseOutboundRejectsUnparseableCertificate(t *testing.T) {
 		0x08: []byte{0x30, 0x03, 0x01, 0x01, 0xff},
 	}, nil)
 	_, err := ParseOutbound(link)
-	if err == nil || !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("error = %v", err)
-	}
+	require.ErrorContains(t, err, "certificate")
 }
 
 func TestParseOutboundKeepsVerificationWhenIPv6IsDisabled(t *testing.T) {
@@ -206,13 +175,7 @@ func TestParseOutboundKeepsVerificationWhenIPv6IsDisabled(t *testing.T) {
 	}, nil)
 	out := mustOutbound(t, link)
 	tlsOpts := tlsOf(t, out)
-	if _, skipped := tlsOpts["insecure"]; skipped {
-		t.Fatal("has_ipv6 false disabled certificate verification")
-	}
-	if _, ok := out["domain_resolver"]; ok {
-		t.Fatal("has_ipv6 false invented a domain_resolver the core config does not have")
-	}
-	if out["server"] != "203.0.113.9" {
-		t.Fatalf("server = %#v", out["server"])
-	}
+	assert.NotContains(t, tlsOpts, "insecure", "has_ipv6 false disabled certificate verification")
+	assert.NotContains(t, out, "domain_resolver", "has_ipv6 false invented a domain_resolver the core config does not have")
+	assert.Equal(t, "203.0.113.9", out["server"])
 }

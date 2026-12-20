@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDisabledEntriesFallThroughInOrder(t *testing.T) {
@@ -13,15 +14,10 @@ func TestDisabledEntriesFallThroughInOrder(t *testing.T) {
 		{Target: model.TargetDirect, Entries: []string{"example.com", "192.0.2.0/24"}},
 	}
 	m := New(groups)
-	if got := m.Domain("www.example.com"); got != 1 {
-		t.Fatalf("domain group = %d", got)
-	}
-	if got := m.Addr(netip.MustParseAddr("192.0.2.42")); got != 1 {
-		t.Fatalf("address group = %d", got)
-	}
+	require.Equal(t, 1, m.Domain("www.example.com"), "domain group")
+	require.Equal(t, 1, m.Addr(netip.MustParseAddr("192.0.2.42")), "address group")
 	groups[1].Disabled = true
 	m = New(groups)
-	if m.Domain("example.com") != NoMatch || m.Addr(netip.MustParseAddr("192.0.2.42")) != NoMatch {
-		t.Fatal("inactive rule still matches")
-	}
+	require.Equal(t, NoMatch, m.Domain("example.com"), "inactive rule still matches")
+	require.Equal(t, NoMatch, m.Addr(netip.MustParseAddr("192.0.2.42")), "inactive rule still matches")
 }

@@ -8,6 +8,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Legacy builds persisted member IDs as subID-<16 hex digits of the unkeyed
@@ -32,9 +34,7 @@ func legacyFeedConfig(t *testing.T, selected string, members ...model.Connection
 		Connections: members,
 	}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("legacy fixture is not a valid model: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "legacy fixture is not a valid model")
 	return cfg
 }
 
@@ -42,14 +42,10 @@ func legacyFeedConfig(t *testing.T, selected string, members ...model.Connection
 // prefix and suffix, then rejects reused IDs and legacy digest embedding.
 func requireOpaqueFeedMemberID(t *testing.T, id, oldID string) {
 	t.Helper()
-	if !hasOpaqueMemberID(id) {
-		t.Fatalf("member ID %q is not an opaque feed member ID", id)
-	}
-	if id == oldID {
-		t.Fatalf("member ID %q was not replaced", id)
-	}
-	if digest := strings.TrimPrefix(oldID, "feed-"); len(digest) == 16 && digest != oldID && strings.Contains(id, digest) {
-		t.Fatalf("member ID %q embeds the legacy digest %q", id, digest)
+	require.True(t, hasOpaqueMemberID(id), "member ID %q is not an opaque feed member ID", id)
+	require.NotEqual(t, oldID, id, "member ID %q was not replaced", id)
+	if digest := strings.TrimPrefix(oldID, "feed-"); len(digest) == 16 && digest != oldID {
+		require.NotContains(t, id, digest, "member ID %q embeds the legacy digest %q", id, digest)
 	}
 }
 
@@ -73,9 +69,7 @@ func TestLegacyJSONMixedBatchPreservesManualOrder(t *testing.T) {
 		member(stableID, "stable", false),
 	)
 	cfg.Subscriptions[0].ManualBackups = []string{legacyFeedIDTwo, ambiguousID, stableID}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("invalid manual order fixture: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "invalid manual order fixture")
 	provided := []subscription.Server{
 		{Name: "stable", Outbound: profile("stable", "")},
 		{Name: "ambiguous TCP", Outbound: profile("ambiguous", "tcp")},
@@ -91,9 +85,8 @@ func TestLegacyJSONMixedBatchPreservesManualOrder(t *testing.T) {
 	}{{"original_feed_order", provided}, {"reversed_feed_order", reversed}} {
 		t.Run(tt.name, func(t *testing.T) {
 			next, changed := Refresh(cfg, "feed", tt.servers)
-			if !changed || len(next.Connections) != 5 {
-				t.Fatalf("refresh changed=%t, member count=%d; want true and five members", changed, len(next.Connections))
-			}
+			require.True(t, changed)
+			require.Len(t, next.Connections, 5)
 			byName := make(map[string]model.Connection)
 			byID := make(map[string]string)
 			for _, cn := range next.Connections {
@@ -101,25 +94,21 @@ func TestLegacyJSONMixedBatchPreservesManualOrder(t *testing.T) {
 			}
 			requireOpaqueFeedMemberID(t, byName["primary"].ID, legacyFeedIDOne)
 			requireOpaqueFeedMemberID(t, byName["backup"].ID, legacyFeedIDTwo)
-			if got := byName["stable"].ID; got != stableID {
-				t.Fatalf("exact match lost its ID: got %q, want %q", got, stableID)
-			}
+			require.Equal(t, stableID, byName["stable"].ID, "exact match lost its ID")
 			for _, name := range []string{"ambiguous TCP", "ambiguous UDP"} {
-				if cn, ok := byName[name]; !ok || cn.Disabled {
-					t.Errorf("%s missing or inherited disabled intent from the ambiguous legacy profile", name)
+				cn, ok := byName[name]
+				if assert.True(t, ok, "%s missing", name) {
+					assert.False(t, cn.Disabled, "%s inherited disabled intent from the ambiguous legacy profile", name)
 				}
 			}
 			sub := next.Subscriptions[0]
-			if selected := byID[sub.Selected]; selected != "primary" || sub.SelectionRequired {
-				t.Errorf("selected=%q, selection required=%t; want primary without re-selection", selected, sub.SelectionRequired)
-			}
+			assert.Equal(t, "primary", byID[sub.Selected])
+			assert.False(t, sub.SelectionRequired)
 			var backups []string
 			for _, id := range sub.ManualBackups {
 				backups = append(backups, byID[id])
 			}
-			if want := []string{"backup", "stable"}; !slices.Equal(backups, want) {
-				t.Errorf("manual backup names=%q, want %q", backups, want)
-			}
+			assert.Equal(t, []string{"backup", "stable"}, backups)
 		})
 	}
 }
@@ -136,9 +125,7 @@ func TestRotationDoesNotCopyIntentFromStrongerMatches(t *testing.T) {
 			Outbound: raw("legacy.invalid", "fixture-old")},
 	)
 	cfg.Subscriptions[0].ManualBackups = []string{legacyFeedIDOne}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("invalid manual feed fixture: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "invalid manual feed fixture")
 	upgraded := raw("legacy.invalid", "fixture-old")
 	upgraded["network"] = "tcp"
 	next, changed := Refresh(cfg, "feed", []subscription.Server{
@@ -147,35 +134,27 @@ func TestRotationDoesNotCopyIntentFromStrongerMatches(t *testing.T) {
 		{Name: "retained exact", Outbound: raw("exact.invalid", "fixture-old")},
 		{Name: "new legacy sibling", Outbound: raw("legacy.invalid", "fixture-new")},
 	})
-	if !changed || len(next.Connections) != 4 {
-		t.Fatalf("refresh changed=%t, member count=%d; want true and four members", changed, len(next.Connections))
-	}
+	require.True(t, changed)
+	require.Len(t, next.Connections, 4)
 	members := make(map[string]model.Connection)
 	for _, cn := range next.Connections {
 		members[cn.Name] = cn
 	}
 	for _, name := range []string{"new exact sibling", "new legacy sibling"} {
 		cn, ok := members[name]
-		if !ok {
-			t.Fatalf("%s was not materialized", name)
-		}
-		if cn.Disabled {
-			t.Fatalf("%s inherited disabled intent", name)
-		}
+		require.True(t, ok, "%s was not materialized", name)
+		require.False(t, cn.Disabled, "%s inherited disabled intent", name)
 	}
 	exact := members["retained exact"]
 	legacy := members["upgraded legacy"]
-	if exact.ID != selectedID || !exact.Disabled {
-		t.Error("exact profile lost its ID or disabled flag")
-	}
+	assert.Equal(t, selectedID, exact.ID, "exact profile lost its ID")
+	assert.True(t, exact.Disabled, "exact profile lost its disabled flag")
 	requireOpaqueFeedMemberID(t, legacy.ID, legacyFeedIDOne)
-	if !legacy.Disabled {
-		t.Error("matched legacy upgrade lost its disabled flag")
-	}
-	if sub := next.Subscriptions[0]; sub.Selected != selectedID || sub.SelectionRequired ||
-		!slices.Equal(sub.ManualBackups, []string{legacy.ID}) {
-		t.Error("manual pin or backup moved away from its stronger match")
-	}
+	assert.True(t, legacy.Disabled, "matched legacy upgrade lost its disabled flag")
+	sub := next.Subscriptions[0]
+	assert.Equal(t, selectedID, sub.Selected, "manual pin moved away from its stronger match")
+	assert.False(t, sub.SelectionRequired, "manual pin moved away from its stronger match")
+	assert.Equal(t, []string{legacy.ID}, sub.ManualBackups, "manual backup moved away from its stronger match")
 }
 
 func TestStageRefreshedConfigLegacyJSONHysteriaOptions(t *testing.T) {
@@ -183,24 +162,17 @@ func TestStageRefreshedConfigLegacyJSONHysteriaOptions(t *testing.T) {
 	for key, value := range map[string]string{"hop_interval_max": "10s", "bbr_profile": "standard"} {
 		t.Run(key, func(t *testing.T) {
 			old, err := subscription.Parse([]byte(`[` + profile + `}]`))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			cfg := legacyFeedConfig(t, legacyFeedIDOne, model.Connection{
 				ID: legacyFeedIDOne, Name: "Edge", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound,
 			})
 			servers, err := subscription.Parse(fmt.Appendf(nil, `[%s,%q:%q}]`, profile, key, value))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			next, _ := Refresh(cfg, "feed", servers)
 			sub := next.SubscriptionByID("feed")
-			if sub.SelectionRequired || sub.Selected != next.Connections[0].ID {
-				t.Fatalf("newly retained option lost the legacy selection: %+v", sub)
-			}
-			if got := next.Connections[0].Outbound[key]; got != value {
-				t.Fatalf("newly retained option %q = %v, want %q", key, got, value)
-			}
+			require.False(t, sub.SelectionRequired, "newly retained option lost the legacy selection")
+			require.Equal(t, next.Connections[0].ID, sub.Selected, "newly retained option lost the legacy selection")
+			assert.Equal(t, value, next.Connections[0].Outbound[key], "newly retained option %q", key)
 		})
 	}
 }
@@ -224,9 +196,7 @@ func TestStageRefreshedConfigLegacyJSONRejectsAmbiguousIntent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old, err := subscription.Parse([]byte(`[` + profile + `}` + tc.oldSiblings + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			members := []model.Connection{{
 				ID: tc.oldID, Name: "Selected", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound, Disabled: true,
 			}}
@@ -237,17 +207,13 @@ func TestStageRefreshedConfigLegacyJSONRejectsAmbiguousIntent(t *testing.T) {
 			}
 			cfg := legacyFeedConfig(t, tc.oldID, members...)
 			servers, err := subscription.Parse([]byte(`[` + tc.newProfiles + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			next, _ := Refresh(cfg, "feed", servers)
-			if sub := next.SubscriptionByID("feed"); sub.Selected != "" || !sub.SelectionRequired {
-				t.Fatalf("refresh transferred an ambiguous manual selection: %+v", sub)
-			}
+			sub := next.SubscriptionByID("feed")
+			assert.Empty(t, sub.Selected, "refresh transferred an ambiguous manual selection")
+			assert.True(t, sub.SelectionRequired, "refresh transferred an ambiguous manual selection")
 			for _, cn := range next.Connections {
-				if cn.Disabled {
-					t.Fatalf("refresh transferred ambiguous disabled state to %q", cn.Name)
-				}
+				assert.False(t, cn.Disabled, "refresh transferred ambiguous disabled state to %q", cn.Name)
 			}
 		})
 	}
@@ -262,9 +228,8 @@ func membersByLink(t *testing.T, cfg *model.Config) map[string]model.Connection 
 		if cn.Subscription != "feed" {
 			continue
 		}
-		if _, duplicate := out[cn.Link]; duplicate {
-			t.Fatalf("duplicate feed member for %q", cn.Link)
-		}
+		_, duplicate := out[cn.Link]
+		require.False(t, duplicate, "duplicate feed member for %q", cn.Link)
 		out[cn.Link] = cn
 	}
 	return out
@@ -281,31 +246,21 @@ func TestStageRefreshedConfigManualInitialSelection(t *testing.T) {
 	cfg.Defaults()
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
 	servers, err := subscription.Parse([]byte(linkA + "\n" + bLink + "\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reversed, err := subscription.Parse([]byte(bLink + "\n" + linkA + "\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	next, changed := Refresh(cfg, "feed", servers)
-	if !changed {
-		t.Fatal("first materialization must report a change")
-	}
-	if err := next.Validate(); err != nil {
-		t.Fatalf("materialized manual config invalid: %v", err)
-	}
+	require.True(t, changed, "first materialization must report a change")
+	require.NoError(t, next.Validate(), "materialized manual config invalid")
 	assertSelected := func(cfg *model.Config, want string) {
 		t.Helper()
-		if selected := cfg.SubscriptionByID("feed").Selected; selected != membersByLink(t, cfg)[want].ID || selected == "" {
-			t.Fatalf("manual selection is %q, want first provider endpoint %q", selected, want)
-		}
+		selected := cfg.SubscriptionByID("feed").Selected
+		require.NotEmpty(t, selected, "manual selection is empty, want first provider endpoint %q", want)
+		require.Equal(t, membersByLink(t, cfg)[want].ID, selected, "manual selection mismatch for %q", want)
 	}
 	assertSelected(next, linkA)
 	again, changed := Refresh(next, "feed", reversed)
-	if changed {
-		t.Fatal("reordering the feed changed the existing manual selection or order")
-	}
+	require.False(t, changed, "reordering the feed changed the existing manual selection or order")
 	assertSelected(again, linkA)
 
 	// Reuse fixed IDs for both orderings so one assertion always catches an

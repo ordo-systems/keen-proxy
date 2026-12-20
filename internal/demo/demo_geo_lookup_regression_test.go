@@ -2,11 +2,11 @@ package demo
 
 import (
 	"net/netip"
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoGeoLookupPreservesSelectionAndPriority(t *testing.T) {
@@ -57,22 +57,24 @@ func TestDemoGeoLookupPreservesSelectionAndPriority(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := tt.demo.LookupGeo(tt.ip, tt.id)
-			if (err == nil && tt.err != "" || err != nil && err.Error() != tt.err) || !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("lookup = %#v, %v; want %#v, %q", got, err, tt.want, tt.err)
+			if tt.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tt.err)
 			}
+			require.Equal(t, tt.want, got)
 		})
 	}
 	t.Run("returned results are detached", func(t *testing.T) {
 		got, err := d.LookupGeo(mapped, "")
-		if err != nil || len(got.Results) == 0 || len(got.Categories) == 0 {
-			t.Fatalf("lookup before caller edits = %#v, %v", got, err)
-		}
+		require.NoError(t, err, "lookup before caller edits")
+		require.NotEmpty(t, got.Results, "lookup before caller edits")
+		require.NotEmpty(t, got.Categories, "lookup before caller edits")
 		got.Results[0].Error = "caller change"
 		got.Categories[0] = "caller change"
 		again, err := d.LookupGeo(mapped, "")
-		if err != nil || !reflect.DeepEqual(again, all) {
-			t.Fatalf("lookup after caller edits = %#v, %v; want %#v", again, err, all)
-		}
+		require.NoError(t, err, "lookup after caller edits")
+		require.Equal(t, all, again, "lookup after caller edits")
 	})
 }
 
@@ -88,9 +90,9 @@ func TestDemoGeoLookupSharesAvailabilitySafely(t *testing.T) {
 	check := func(t *testing.T, id string) {
 		t.Helper()
 		got, err := d.LookupGeo(ip, id)
-		if err != nil || got.Country != "NL" || got.Database != id {
-			t.Fatalf("lookup of %q = %#v, %v", id, got, err)
-		}
+		require.NoError(t, err, "lookup of %q", id)
+		require.Equal(t, "NL", got.Country, "lookup of %q", id)
+		require.Equal(t, id, got.Database, "lookup of %q", id)
 	}
 	t.Run("concurrent availability", func(t *testing.T) {
 		t.Run("lookup", func(t *testing.T) {
@@ -99,9 +101,7 @@ func TestDemoGeoLookupSharesAvailabilitySafely(t *testing.T) {
 		})
 		t.Run("mark available", func(t *testing.T) {
 			t.Parallel()
-			if err := d.UpdateGeo(t.Context(), "to-load"); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.UpdateGeo(t.Context(), "to-load"))
 			check(t, "to-load")
 		})
 	})

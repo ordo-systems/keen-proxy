@@ -3,11 +3,12 @@ package links
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net/url"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // get looks up a dotted path such as "tls.reality.public_key".
@@ -86,17 +87,14 @@ func TestParse(t *testing.T) {
 	}
 	for _, c := range cases {
 		o, err := Parse(c.link)
-		if err != nil {
-			t.Errorf("%s: %v", c.link, err)
+		if !assert.NoError(t, err, "%s", c.link) {
 			continue
 		}
 		for path, want := range c.want {
 			got := get(o, path)
 			gj, _ := json.Marshal(got)
 			wj, _ := json.Marshal(want)
-			if string(gj) != string(wj) {
-				t.Errorf("%s\n  %s = %s, expected %s", c.link, path, gj, wj)
-			}
+			assert.Equal(t, string(wj), string(gj), "%s: %s", c.link, path)
 		}
 	}
 }
@@ -111,9 +109,7 @@ func TestParseErrors(t *testing.T) {
 		"nonsense":                         "scheme",
 	} {
 		_, err := Parse(link)
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: error %v, expected to contain %q", link, err, want)
-		}
+		assert.ErrorContains(t, err, want, "%s", link)
 	}
 }
 
@@ -130,9 +126,8 @@ func TestMalformedQuery(t *testing.T) {
 		"ss://YWVzOnB3@h:1?plugin=obfs;x",
 	} {
 		o, err := Parse(link)
-		if !errors.Is(err, ErrMalformedQuery) || o != nil {
-			t.Errorf("%s: got %v, %v; expected ErrMalformedQuery and no outbound", link, o, err)
-		}
+		assert.ErrorIs(t, err, ErrMalformedQuery, "%s", link)
+		assert.Nil(t, o, "%s", link)
 	}
 }
 
@@ -145,19 +140,14 @@ func TestTLSOnlyProtocolsRejectSecurityNone(t *testing.T) {
 		"anytls://pw@any.example:443?security=none",
 	} {
 		o, err := Parse(link)
-		if err == nil || o != nil {
-			t.Errorf("%s: got %v, %v; expected error and nil outbound", link, o, err)
-		}
+		assert.Error(t, err, "%s", link)
+		assert.Nil(t, o, "%s", link)
 	}
 
 	// Trojan defaults to TLS but still allows opting out with security=none.
 	o, err := Parse("trojan://pw@tr.example:443?security=none")
-	if err != nil {
-		t.Fatalf("trojan security=none failed: %v", err)
-	}
-	if _, ok := o["tls"]; ok {
-		t.Fatalf("trojan security=none unexpectedly set tls: %#v", o["tls"])
-	}
+	require.NoError(t, err, "trojan security=none failed")
+	assert.NotContains(t, o, "tls", "trojan security=none unexpectedly set tls")
 }
 
 // vmessLink wraps a v2rayN JSON object in a vmess:// link.
@@ -166,32 +156,22 @@ func vmessLink(body string) string {
 }
 
 func TestName(t *testing.T) {
-	if n := Name("vless://u@h:1#%D0%A4%D0%B8%D0%BD%D0%BB%D1%8F%D0%BD%D0%B4%D0%B8%D1%8F"); n != "\u0424\u0438\u043d\u043b\u044f\u043d\u0434\u0438\u044f" {
-		t.Errorf("Name = %q", n)
-	}
+	assert.Equal(t, "\u0424\u0438\u043d\u043b\u044f\u043d\u0434\u0438\u044f", Name("vless://u@h:1#%D0%A4%D0%B8%D0%BD%D0%BB%D1%8F%D0%BD%D0%B4%D0%B8%D1%8F"))
 }
 
 const supportedVLESSEncryption = "mlkem768x25519plus.native.0rtt.aMVnCpOnew7ZP35GkyCEsK90FCNRjSyacboJFaSlMBM"
 
 func TestVLESSEncryptionNoneIsNotALayer(t *testing.T) {
 	o, err := Parse("vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?encryption=NONE&security=tls")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := o["encryption"]; ok {
-		t.Fatalf("encryption=none stored a layer: %#v", o["encryption"])
-	}
+	require.NoError(t, err)
+	assert.NotContains(t, o, "encryption", "encryption=none stored a layer")
 }
 
 func TestVLESSEncryptionPreserved(t *testing.T) {
 	link := "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?encryption=" + supportedVLESSEncryption
 	o, err := Parse(link)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if o["encryption"] != supportedVLESSEncryption {
-		t.Fatalf("encryption = %#v", o["encryption"])
-	}
+	require.NoError(t, err)
+	assert.Equal(t, supportedVLESSEncryption, o["encryption"])
 }
 
 func TestVLESSVisionTransportCompatibility(t *testing.T) {
@@ -203,25 +183,21 @@ func TestVLESSVisionTransportCompatibility(t *testing.T) {
 					o, err := Parse("vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?" + q.Encode())
 					encrypted := encryption == supportedVLESSEncryption
 					if transport != "tcp" && flow != "" && !encrypted {
-						if err == nil || !strings.Contains(err.Error(), "requires VLESS encryption") {
-							t.Fatalf("incompatible XHTTP/Vision profile: error = %v", err)
-						}
+						require.ErrorContains(t, err, "requires VLESS encryption", "incompatible XHTTP/Vision profile")
 						return
 					}
-					if err != nil {
-						t.Fatal(err)
+					require.NoError(t, err)
+					if flow != "" {
+						assert.Equal(t, flow, o["flow"], "Vision flow was lost")
 					}
-					if flow != "" && o["flow"] != flow {
-						t.Fatalf("Vision flow was lost: %#v", o["flow"])
+					if encrypted {
+						assert.Equal(t, supportedVLESSEncryption, o["encryption"], "VLESS encryption was lost")
 					}
-					if encrypted && o["encryption"] != supportedVLESSEncryption {
-						t.Fatalf("VLESS encryption was lost: %#v", o["encryption"])
+					if !encrypted {
+						assert.Nil(t, o["encryption"], "disabled encryption became a layer")
 					}
-					if !encrypted && o["encryption"] != nil {
-						t.Fatalf("disabled encryption became a layer: %#v", o["encryption"])
-					}
-					if transport != "tcp" && get(o, "transport.type") != "xhttp" {
-						t.Fatalf("XHTTP transport was lost: %#v", o["transport"])
+					if transport != "tcp" {
+						assert.Equal(t, "xhttp", get(o, "transport.type"), "XHTTP transport was lost")
 					}
 				})
 			}
@@ -245,12 +221,8 @@ func TestXHTTPPreservesModePathHostAndExtra(t *testing.T) {
 	q.Set("xPaddingMethod", "tokenish")
 	q.Set("extra", `{"mode":"packet-up","scMaxEachPostBytes":1000000,"scMinPostsIntervalMs":30.0,"scMaxConcurrentPosts":100,"xmux":{"maxConcurrency":"16-32","hMaxRequestTimes":[600,900],"hKeepAlivePeriod":-1},"headers":{"User-Agent":"Mozilla/5.0"}}`)
 	o, err := Parse("vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?" + q.Encode())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := o["encryption"]; ok {
-		t.Fatal("encryption=none was stored")
-	}
+	require.NoError(t, err)
+	assert.NotContains(t, o, "encryption", "encryption=none was stored")
 	want := map[string]any{
 		"transport.type":                     "xhttp",
 		"transport.host":                     "cdn.example",
@@ -273,13 +245,9 @@ func TestXHTTPPreservesModePathHostAndExtra(t *testing.T) {
 		got := get(o, path)
 		gj, _ := json.Marshal(got)
 		wj, _ := json.Marshal(value)
-		if string(gj) != string(wj) {
-			t.Errorf("%s = %s, expected %s", path, gj, wj)
-		}
+		assert.Equal(t, string(wj), string(gj), "%s", path)
 	}
-	if _, ok := get(o, "transport").(map[string]any)["sc_max_concurrent_posts"]; ok {
-		t.Fatal("legacy scMaxConcurrentPosts was copied into the client transport")
-	}
+	assert.NotContains(t, get(o, "transport").(map[string]any), "sc_max_concurrent_posts", "legacy scMaxConcurrentPosts was copied into the client transport")
 }
 
 func TestXHTTPRejectsUnknownAndMalformedOptions(t *testing.T) {
@@ -293,17 +261,13 @@ func TestXHTTPRejectsUnknownAndMalformedOptions(t *testing.T) {
 		"vless://u@h:443?type=ws&extra=%7B%22mode%22%3A%22auto%22%7D":                                     "extra",
 	} {
 		_, err := Parse(link)
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: error %v, expected %q", link, err, want)
-		}
+		assert.ErrorContains(t, err, want, "%s", link)
 	}
 }
 
 func TestREALITYKeyShareAndFragmentBooleans(t *testing.T) {
 	o, err := Parse("vless://u@h:443?security=reality&pbk=PUBKEY&sid=ab&fp=chrome&spx=%2F&key_share=Hybrid&fragment=1&record_fragment=false&fragment_fallback_delay=300ms")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := map[string]any{
 		"tls.reality.key_share":       "hybrid",
 		"tls.fragment":                true,
@@ -314,9 +278,7 @@ func TestREALITYKeyShareAndFragmentBooleans(t *testing.T) {
 		got := get(o, path)
 		gj, _ := json.Marshal(got)
 		wj, _ := json.Marshal(value)
-		if string(gj) != string(wj) {
-			t.Errorf("%s = %s, expected %s", path, gj, wj)
-		}
+		assert.Equal(t, string(wj), string(gj), "%s", path)
 	}
 }
 
@@ -361,9 +323,7 @@ func TestVLESSAndTrojanREALITYIgnoresSpiderX(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			reference, err := Parse(tc.base)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			for spxName, spx := range map[string]string{
 				"encoded slash":  "spx=%2F",
 				"raw slash":      "spx=/",
@@ -372,16 +332,10 @@ func TestVLESSAndTrojanREALITYIgnoresSpiderX(t *testing.T) {
 			} {
 				t.Run(spxName, func(t *testing.T) {
 					got, err := Parse(tc.base + "&" + spx)
-					if err != nil {
-						t.Fatalf("Parse with %s: %v", spx, err)
-					}
-					if !reflect.DeepEqual(got, reference) {
-						t.Fatalf("outbound = %#v, expected %#v without spx", got, reference)
-					}
+					require.NoError(t, err, "Parse with %s", spx)
+					require.Equal(t, reference, got, "outbound should match reference without spx")
 					for path, want := range tc.want {
-						if !reflect.DeepEqual(get(got, path), want) {
-							t.Errorf("%s = %#v, expected %#v", path, get(got, path), want)
-						}
+						assert.Equal(t, want, get(got, path), "%s", path)
 					}
 				})
 			}
@@ -412,9 +366,7 @@ func TestREALITYRejectsUnrepresentableOptions(t *testing.T) {
 		"vless://u@h:443?security=reality&pbk=PUBKEY&pqv=&pqv=signature":                   "conflicting",
 	} {
 		_, err := Parse(link)
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: error %v, expected %q", link, err, want)
-		}
+		assert.ErrorContains(t, err, want, "%s", link)
 	}
 }
 
@@ -427,25 +379,19 @@ func TestNonREALITYTLSAcceptsEmptyAndSlashSpiderX(t *testing.T) {
 		"trojan default tls": "trojan://pw@203.0.113.1:443?sni=www.example.com&fp=chrome",
 	} {
 		want, err := Parse(base)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+		require.NoError(t, err, "%s", name)
 		for _, spx := range []string{"spx=", "spx=/", "spx=%2F"} {
 			got, err := Parse(base + "&" + spx)
-			if err != nil {
-				t.Errorf("%s with %s: %v", name, spx, err)
+			if !assert.NoError(t, err, "%s with %s", name, spx) {
 				continue
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Errorf("%s with %s: %#v, expected %#v", name, spx, got, want)
-			}
+			assert.Equal(t, want, got, "%s with %s", name, spx)
 		}
 	}
 }
 
 func TestTrustTunnelLinkDispatches(t *testing.T) {
 	_, err := Parse("tt://?AQ")
-	if err == nil || strings.Contains(err.Error(), "not supported in links") {
-		t.Fatalf("tt:// was not dispatched to trusttunnel: %v", err)
-	}
+	require.Error(t, err, "tt:// was not dispatched to trusttunnel")
+	assert.NotContains(t, err.Error(), "not supported in links", "tt:// was not dispatched to trusttunnel")
 }

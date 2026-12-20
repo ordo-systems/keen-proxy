@@ -3,12 +3,11 @@
 package subscription
 
 import (
-	"errors"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,8 +29,10 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := nativeSRSEgressDevice(t.Context(), tc.address, tc.lan)
-			if tc.allow && err != nil || !tc.allow && !errors.Is(err, errFeedDestination) {
-				t.Fatalf("route admission: allow = %v, error = %v", tc.allow, err)
+			if tc.allow {
+				require.NoError(t, err, "route admission")
+			} else {
+				require.ErrorIs(t, err, errFeedDestination, "route admission")
 			}
 		})
 	}
@@ -42,16 +43,13 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 		{"route", "replace", "default", "dev", "srswan"},
 		{"route", "add", "198.51.100.0/24", "dev", "srswan"},
 	} {
-		if out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput(); err != nil {
-			t.Fatalf("install fixture route: %v: %s", err, out)
-		}
+		out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput()
+		require.NoError(t, err, "install fixture route: %s", out)
 	}
-	if _, err := nativeSRSEgressDevice(t.Context(), "203.0.113.2:443", nil); err != nil {
-		t.Fatalf("gatewayless default route: %v", err)
-	}
-	if _, err := nativeSRSEgressDevice(t.Context(), "198.51.100.2:443", nil); !errors.Is(err, errFeedDestination) {
-		t.Fatalf("explicit on-link route: %v", err)
-	}
+	_, err := nativeSRSEgressDevice(t.Context(), "203.0.113.2:443", nil)
+	require.NoError(t, err, "gatewayless default route")
+	_, err = nativeSRSEgressDevice(t.Context(), "198.51.100.2:443", nil)
+	require.ErrorIs(t, err, errFeedDestination, "explicit on-link route")
 
 	// Policy routing can send TCP through a different interface than an
 	// address-only lookup. Verify the real socket is constrained before connect.
@@ -62,29 +60,20 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 		{"route", "add", "default", "via", "198.18.0.1", "dev", "srslan", "table", "101"},
 		{"rule", "add", "pref", "100", "ipproto", "tcp", "dport", "443", "table", "101"},
 	} {
-		if out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput(); err != nil {
-			t.Fatalf("install policy fixture: %v: %s", err, out)
-		}
+		out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput()
+		require.NoError(t, err, "install policy fixture: %s", out)
 	}
 	out, err := exec.CommandContext(t.Context(), "ip", "route", "get", "203.0.113.2", "ipproto", "tcp", "dport", "443").CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "dev srslan ") {
-		t.Fatalf("unbound TCP route is not the LAN fixture: %v: %s", err, out)
-	}
+	require.NoError(t, err, "unbound TCP route is not the LAN fixture: %s", out)
+	require.Contains(t, string(out), "dev srslan ", "unbound TCP route is not the LAN fixture")
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	file := os.NewFile(uintptr(fd), "egress-fixture")
 	defer file.Close()
 	raw, err := file.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := bindNativeSRSEgress(t.Context(), "203.0.113.2:443", []string{"srslan"}, raw); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, bindNativeSRSEgress(t.Context(), "203.0.113.2:443", []string{"srslan"}, raw))
 	device, err := unix.GetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
-	if err != nil || device != "srswan" {
-		t.Fatalf("TCP socket is not confined to the WAN fixture: %q, %v", device, err)
-	}
+	require.NoError(t, err, "TCP socket is not confined to the WAN fixture")
+	require.Equal(t, "srswan", device, "TCP socket is not confined to the WAN fixture")
 }

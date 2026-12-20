@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // A link saved by an earlier release with a malformed query pair must load in
@@ -16,18 +18,12 @@ func TestSavedLinkWithMalformedQueryCanBeCorrected(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		putFile(t, path, []byte(raw))
 		if managed {
-			if err := Migrate(path); err != nil {
-				t.Fatalf("migrate: %v", err)
-			}
+			require.NoError(t, Migrate(path), "migrate")
 		}
 		cfg := loadCurrent(t, path)
-		if got := cfg.Connections[0].Link; got != broken {
-			t.Fatalf("managed=%t: loaded link %q", managed, got)
-		}
+		require.Equal(t, broken, cfg.Connections[0].Link, "managed=%t: loaded link", managed)
 		cfg.Connections[0].Link = fixed
 		saveConfig(t, path, cfg)
-		if got := loadCurrent(t, path).Connections[0].Link; got != fixed {
-			t.Fatalf("managed=%t: corrected link was not persisted: %q", managed, got)
-		}
+		require.Equal(t, fixed, loadCurrent(t, path).Connections[0].Link, "managed=%t: corrected link was not persisted", managed)
 	}
 }

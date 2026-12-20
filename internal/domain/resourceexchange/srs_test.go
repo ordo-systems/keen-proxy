@@ -10,6 +10,8 @@ import (
 
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSRSImportVersions(t *testing.T) {
@@ -21,13 +23,10 @@ func TestSRSImportVersions(t *testing.T) {
 		}}, {Type: "default", DefaultOptions: option.DefaultHeadlessRule{
 			Domain: []string{"nested.example.net"},
 		}}}}
-		if err := srs.Write(&buf, rules, version); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, srs.Write(&buf, rules, version))
 		got := Decode(SRS, buf.Bytes())
-		if !got.Valid || len(got.List.Entries) != 4 {
-			t.Fatalf("version %d: unexpected import: %+v", version, got)
-		}
+		require.True(t, got.Valid, "version %d: issues %+v", version, got.Issues)
+		require.Len(t, got.List.Entries, 4, "version %d", version)
 	}
 }
 
@@ -36,13 +35,12 @@ func TestSRSImportRejectsIPSuffix(t *testing.T) {
 		DomainSuffix: []string{"192.0.2.1"},
 	}}}}
 	var buf bytes.Buffer
-	if err := srs.Write(&buf, rules, singBoxExportVersion); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, srs.Write(&buf, rules, singBoxExportVersion))
 	got := Decode(SRS, buf.Bytes())
-	if got.Valid || len(got.List.Entries) != 0 || len(got.Issues) != 1 || got.Issues[0].Location != "rules[0].domain_suffix[0]" {
-		t.Fatalf("expected unrepresentable suffix rejection, got %+v", got)
-	}
+	require.False(t, got.Valid)
+	require.Empty(t, got.List.Entries)
+	require.Len(t, got.Issues, 1)
+	require.Equal(t, "rules[0].domain_suffix[0]", got.Issues[0].Location)
 }
 
 func TestSRSRoundTripRetainsAdjacentAndOverlappingPrefixes(t *testing.T) {
@@ -52,18 +50,11 @@ func TestSRSRoundTripRetainsAdjacentAndOverlappingPrefixes(t *testing.T) {
 		{Type: IPCIDR, Value: "192.0.2.128/25"},
 	}}
 	data, losses, err := Encode(SRS, list)
-	if err != nil || len(losses) != 0 {
-		t.Fatalf("export: %v, losses %v", err, losses)
-	}
+	require.NoError(t, err)
+	require.Empty(t, losses)
 	got := Decode(SRS, data)
-	if !got.Valid || len(got.List.Entries) != len(list.Entries) {
-		t.Fatalf("round trip lost editable prefixes: %+v", got)
-	}
-	for i, expected := range list.Entries {
-		if got.List.Entries[i] != expected {
-			t.Fatalf("entry %d = %+v, want %+v", i, got.List.Entries[i], expected)
-		}
-	}
+	require.True(t, got.Valid, "round trip issues: %+v", got.Issues)
+	require.Equal(t, list.Entries, got.List.Entries)
 }
 
 func TestSRSExportBatchesDomainsWithinMatcherBudget(t *testing.T) {
@@ -76,13 +67,9 @@ func TestSRSExportBatchesDomainsWithinMatcherBudget(t *testing.T) {
 		Entry{Type: IPCIDR, Value: "2001:db8::/32"},
 	)}
 	data, _, err := Encode(SRS, list)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	exported, err := srs.Read(bytes.NewReader(data), true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	batches := 0
 	for _, rule := range exported.Options.Rules {
 		suffixes := rule.DefaultOptions.DomainSuffix
@@ -93,30 +80,22 @@ func TestSRSExportBatchesDomainsWithinMatcherBudget(t *testing.T) {
 		keyBytes := 0
 		for _, suffix := range suffixes {
 			keyBytes += len(suffix) + 1 // v2 matcher marker
-			if m := rule.DefaultOptions.DomainMatcher; !m.Match(suffix) || !m.Match("child."+suffix) {
-				t.Fatalf("matcher lost suffix %q", suffix)
-			}
+			m := rule.DefaultOptions.DomainMatcher
+			require.True(t, m.Match(suffix), "matcher lost suffix %q", suffix)
+			require.True(t, m.Match("child."+suffix), "matcher lost child of suffix %q", suffix)
 		}
-		if keyBytes > maxSRSMatcherKeyBytes {
-			t.Fatalf("matcher uses %d key bytes, limit %d", keyBytes, maxSRSMatcherKeyBytes)
-		}
+		require.LessOrEqual(t, keyBytes, maxSRSMatcherKeyBytes, "matcher key bytes exceeds limit")
 	}
-	if batches != 3 {
-		t.Fatalf("got %d domain batches, want 3", batches)
-	}
+	require.Equal(t, 3, batches, "domain batches")
 	recovered := Decode(SRS, data)
-	if !recovered.Valid || len(recovered.List.Entries) != len(list.Entries) {
-		t.Fatalf("reimport got %d entries and issues %v, want %d entries without issues",
-			len(recovered.List.Entries), recovered.Issues, len(list.Entries))
-	}
+	require.True(t, recovered.Valid, "reimport issues: %v", recovered.Issues)
+	require.Len(t, recovered.List.Entries, len(list.Entries))
 	got := make(map[Entry]bool, len(list.Entries))
 	for _, entry := range recovered.List.Entries {
 		got[entry] = true
 	}
 	for _, entry := range list.Entries {
-		if !got[entry] {
-			t.Errorf("reimport lost %+v", entry)
-		}
+		assert.True(t, got[entry], "reimport lost %+v", entry)
 	}
 }
 
@@ -124,9 +103,8 @@ func TestSRSExportRejectsOversizedCompressedFile(t *testing.T) {
 	// High-entropy domains fit the entry, matcher and decompressed budgets,
 	// but their encoded output cannot fit the upload budget.
 	data, _, err := Encode(SRS, List{Entries: srsTestDomains(16_000)})
-	if len(data) != 0 || err == nil || !strings.Contains(err.Error(), "SRS encoded file exceeds") {
-		t.Fatalf("unimportable SRS: got %d bytes and error %v", len(data), err)
-	}
+	require.Empty(t, data)
+	require.ErrorContains(t, err, "SRS encoded file exceeds")
 }
 
 func srsTestDomains(count int) []Entry {
@@ -183,9 +161,9 @@ func TestSRSPreflightValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Decode(SRS, tc.file)
-			if got.Valid || len(got.Issues) == 0 || got.Issues[0].Location != tc.location {
-				t.Fatalf("expected rejection at %s, got %+v", tc.location, got)
-			}
+			require.False(t, got.Valid)
+			require.NotEmpty(t, got.Issues)
+			require.Equal(t, tc.location, got.Issues[0].Location)
 		})
 	}
 }
@@ -195,13 +173,11 @@ func TestSRSTrieDepthLimit(t *testing.T) {
 	rules := option.PlainRuleSet{Rules: []option.HeadlessRule{{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
 		DomainSuffix: []string{strings.Repeat("a", maxSRSKeyDepth) + ".test"},
 	}}}}
-	if err := srs.Write(&buf, rules, 2); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, srs.Write(&buf, rules, 2))
 	got := Decode(SRS, buf.Bytes())
-	if got.Valid || len(got.Issues) == 0 || got.Issues[0].Location != "rules[0].domain" {
-		t.Fatalf("expected an oversized trie rejection, got %+v", got)
-	}
+	require.False(t, got.Valid)
+	require.NotEmpty(t, got.Issues)
+	require.Equal(t, "rules[0].domain", got.Issues[0].Location)
 }
 
 func srsTestExpandingRanges() []byte {
@@ -226,12 +202,9 @@ func packSRSTestBody(t *testing.T, version byte, body []byte) []byte {
 	buf.WriteString("SRS")
 	buf.WriteByte(version)
 	zw := zlib.NewWriter(&buf)
-	if _, err := zw.Write(body); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
+	_, err := zw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
 	return buf.Bytes()
 }
 

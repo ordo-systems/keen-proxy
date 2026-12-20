@@ -4,33 +4,29 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
-	"reflect"
 	"testing"
 
 	"github.com/sagernet/sing-box/option"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func parseClashTrustTunnelTest(t *testing.T, fields string) map[string]any {
 	t.Helper()
 	servers, err := Parse([]byte("proxies:\n- name: tunnel\n  type: trusttunnel\n  server: edge.example\n  port: 443\n" + fields))
-	if err != nil || len(servers) != 1 {
-		t.Fatalf("Parse() returned %d servers, err = %v", len(servers), err)
-	}
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
 	out := servers[0].Outbound
 	// Decode with the pinned engine's option struct so a mistyped field cannot
 	// pass as a valid TrustTunnel profile.
 	raw := maps.Clone(out)
 	delete(raw, "type")
 	body, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	var options option.TrustTunnelOutboundOptions
-	if err := decoder.Decode(&options); err != nil {
-		t.Fatalf("engine options: %v", err)
-	}
+	require.NoError(t, decoder.Decode(&options), "engine options")
 	return out
 }
 
@@ -125,12 +121,10 @@ func TestParseClashTrustTunnel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			out := parseClashTrustTunnelTest(t, tc.fields)
 			for key, want := range tc.want {
-				if got := out[key]; !reflect.DeepEqual(got, want) {
-					t.Errorf("%s = %#v, want %#v", key, got, want)
-				}
+				assert.Equal(t, want, out[key], "field %s", key)
 			}
-			if tc.name == "HTTP/3 QUIC settings" && out["bbr_profile"] != nil {
-				t.Error("the default BBR profile was passed as an engine option")
+			if tc.name == "HTTP/3 QUIC settings" {
+				assert.Nil(t, out["bbr_profile"], "the default BBR profile was passed as an engine option")
 			}
 		})
 	}
@@ -162,9 +156,9 @@ func TestRejectNonportableClashTrustTunnel(t *testing.T) {
 			body := "proxies:\n- name: nonportable\n  type: trusttunnel\n  server: edge.example\n  port: 443\n" + fields +
 				"- {name: fallback, type: trusttunnel, server: fallback.example, port: 443, username: test, password: fixture}\n"
 			servers, err := Parse([]byte(body))
-			if err != nil || len(servers) != 1 || servers[0].Name != "fallback" {
-				t.Fatalf("expected only the valid profile, got %d profiles, err=%v", len(servers), err)
-			}
+			require.NoError(t, err)
+			require.Len(t, servers, 1)
+			assert.Equal(t, "fallback", servers[0].Name)
 		})
 	}
 }

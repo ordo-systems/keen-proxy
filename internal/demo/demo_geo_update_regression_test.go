@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDemoGeoUpdatePreservesAvailability(t *testing.T) {
@@ -65,8 +67,10 @@ func TestDemoGeoUpdatePreservesAvailability(t *testing.T) {
 				d.geoFetched = map[string]bool{"existing": true}
 			}
 			err := d.UpdateGeo(t.Context(), tt.id)
-			if (err == nil && tt.wantErr != "") || (err != nil && err.Error() != tt.wantErr) {
-				t.Fatalf("update %q error = %v; want %q", tt.id, err, tt.wantErr)
+			if tt.wantErr == "" {
+				require.NoError(t, err, "update %q", tt.id)
+			} else {
+				require.EqualError(t, err, tt.wantErr, "update %q", tt.id)
 			}
 			var present, loaded []string
 			for _, db := range d.GeoDatabases() {
@@ -77,12 +81,8 @@ func TestDemoGeoUpdatePreservesAvailability(t *testing.T) {
 					loaded = append(loaded, db.ID)
 				}
 			}
-			if got := strings.Join(present, ","); got != tt.wantPresent {
-				t.Errorf("present databases = %q; want %q", got, tt.wantPresent)
-			}
-			if got := strings.Join(loaded, ","); got != tt.wantLoaded {
-				t.Errorf("loaded databases = %q; want %q", got, tt.wantLoaded)
-			}
+			assert.Equal(t, tt.wantPresent, strings.Join(present, ","), "present databases")
+			assert.Equal(t, tt.wantLoaded, strings.Join(loaded, ","), "loaded databases")
 		})
 	}
 }
@@ -172,8 +172,10 @@ func TestDemoGeoUpdateSubscription(t *testing.T) {
 				geoFetched: map[string]bool{"existing": true},
 			}
 			err := d.UpdateGeo(t.Context(), "")
-			if (err == nil && tt.wantErr != "") || (err != nil && err.Error() != tt.wantErr) {
-				t.Fatalf("UpdateGeo error = %v; want %q", err, tt.wantErr)
+			if tt.wantErr == "" {
+				require.NoError(t, err, "UpdateGeo")
+			} else {
+				require.EqualError(t, err, tt.wantErr, "UpdateGeo")
 			}
 			var present []string
 			for _, db := range d.GeoDatabases() {
@@ -181,9 +183,7 @@ func TestDemoGeoUpdateSubscription(t *testing.T) {
 					present = append(present, db.ID)
 				}
 			}
-			if got := strings.Join(present, ","); got != tt.wantPresent {
-				t.Errorf("present databases = %q; want %q", got, tt.wantPresent)
-			}
+			assert.Equal(t, tt.wantPresent, strings.Join(present, ","), "present databases")
 		})
 	}
 }

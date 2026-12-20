@@ -6,17 +6,14 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func writeMatchSnapshot(t *testing.T, m *Manager, s model.FilterSource, parsed Parsed) {
 	t.Helper()
 	raw, err := json.Marshal(snapshot{URL: s.URL, Parsed: parsed})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(m.path(s), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(m.path(s), raw, 0600))
 }
 
 // TestManagerMatchSemantics pins matching, exception precedence, and name
@@ -54,9 +51,7 @@ func TestManagerMatchSemantics(t *testing.T) {
 		{"nonASCII label before suffix", "\u00dc.ADS.TEST", "first"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := m.Match(tc.query); got != tc.want {
-				t.Fatalf("Match(%q) = %q, want %q", tc.query, got, tc.want)
-			}
+			require.Equal(t, tc.want, m.Match(tc.query), "Match(%q)", tc.query)
 		})
 	}
 }

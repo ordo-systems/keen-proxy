@@ -15,144 +15,94 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPrintTokenCustomPathNoMutation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "custom.token")
 	const raw = "  panel-token \n"
-	if err := os.WriteFile(path, []byte(raw), 0o640); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o640))
 	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	var out bytes.Buffer
-	if err := printToken(&out, path); err != nil {
-		t.Fatal(err)
-	}
-	if out.String() != "panel-token\n" {
-		t.Fatalf("stdout = %q", out.String())
-	}
+	require.NoError(t, printToken(&out, path))
+	require.Equal(t, "panel-token\n", out.String(), "stdout")
 	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != raw || info.Mode() != before.Mode() {
-		t.Fatalf("token file changed: %q mode %v", after, info.Mode())
-	}
-	if _, err := os.Stat(filepath.Join(dir, "token")); !os.IsNotExist(err) {
-		t.Fatalf("default token name appeared: %v", err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, raw, string(after), "token file content changed")
+	require.Equal(t, before.Mode(), info.Mode(), "token file mode changed")
+	_, err = os.Stat(filepath.Join(dir, "token"))
+	require.ErrorIs(t, err, os.ErrNotExist, "default token name appeared")
 }
 
 func TestPrintTokenMissingDoesNotCreate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.token")
 	var out bytes.Buffer
 	err := printToken(&out, path)
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-	if out.Len() != 0 {
-		t.Fatalf("stdout = %q", out.String())
-	}
-	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-		t.Fatalf("missing token file was created: %v", statErr)
-	}
+	require.Error(t, err)
+	require.Empty(t, out.String(), "stdout")
+	_, statErr := os.Stat(path)
+	require.ErrorIs(t, statErr, os.ErrNotExist, "missing token file was created")
 }
 
 func TestPrintTokenEmptyDoesNotMutate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.token")
 	const raw = " \n\t"
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
 	var out bytes.Buffer
-	if err := printToken(&out, path); err == nil {
-		t.Fatal("expected an error")
-	}
-	if out.Len() != 0 {
-		t.Fatalf("stdout = %q", out.String())
-	}
+	require.Error(t, printToken(&out, path))
+	require.Empty(t, out.String(), "stdout")
 	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != raw {
-		t.Fatalf("empty token file changed: %q", got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, raw, string(got), "empty token file changed")
 }
 
 func TestPrintTokenUnreadableDoesNotMutate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "locked.token")
 	const raw = "secret\n"
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+	require.NoError(t, os.Chmod(path, 0))
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 	if _, err := os.ReadFile(path); err == nil {
 		t.Skip("process can read mode 000 files")
 	}
 
 	var out bytes.Buffer
-	if err := printToken(&out, path); err == nil {
-		t.Fatal("expected an error")
-	}
-	if out.Len() != 0 {
-		t.Fatalf("stdout = %q", out.String())
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.Error(t, printToken(&out, path))
+	require.Empty(t, out.String(), "stdout")
+	require.NoError(t, os.Chmod(path, 0o600))
 	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != raw {
-		t.Fatalf("unreadable token file changed: %q", got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, raw, string(got), "unreadable token file changed")
 }
 
 func TestDiscloseKeyUsesConfiguredTokenFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "not-the-default")
-	if err := os.WriteFile(tokenPath, []byte("configured-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(tokenPath, []byte("configured-token\n"), 0o600))
 	cfg := filepath.Join(dir, "config.yaml")
 	writeAccessConfig(t, cfg, "192.0.2.9:8086", tokenPath, "br0")
 
 	var out bytes.Buffer
-	if err := discloseAccess(&out, cfg, true); err != nil {
-		t.Fatal(err)
-	}
-	if out.String() != "configured-token\n" {
-		t.Fatalf("stdout = %q", out.String())
-	}
+	require.NoError(t, discloseAccess(&out, cfg, true))
+	require.Equal(t, "configured-token\n", out.String(), "stdout")
 }
 
 func TestDiscloseURLUsesConfiguredLocalInterface(t *testing.T) {
 	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagLoopback != 0 || iface.Name == "eth3" {
 			continue
 		}
 		addrs, err := iface.Addrs()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		var v4 []string
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
@@ -166,12 +116,8 @@ func TestDiscloseURLUsesConfiguredLocalInterface(t *testing.T) {
 		config := filepath.Join(t.TempDir(), "config.yaml")
 		writeAccessConfig(t, config, "0.0.0.0:9090", "", iface.Name)
 		var out bytes.Buffer
-		if err := discloseAccess(&out, config, false); err != nil {
-			t.Fatal(err)
-		}
-		if out.String() != "http://"+net.JoinHostPort(v4[0], "9090")+"\n" {
-			t.Fatalf("wrong local interface URL: %q", out.String())
-		}
+		require.NoError(t, discloseAccess(&out, config, false))
+		require.Equal(t, "http://"+net.JoinHostPort(v4[0], "9090")+"\n", out.String(), "wrong local interface URL")
 		return
 	}
 	t.Skip("requires a non-loopback LAN interface with a single usable IPv4 address")
@@ -243,9 +189,7 @@ func TestPanelURL(t *testing.T) {
 			called := false
 			lookup := func(name string) ([]netip.Addr, error) {
 				called = true
-				if name != tc.iface {
-					t.Errorf("lookup interface = %q, want %q", name, tc.iface)
-				}
+				assert.Equal(t, tc.iface, name, "lookup interface")
 				if tc.lookupErr != nil {
 					return nil, tc.lookupErr
 				}
@@ -257,31 +201,21 @@ func TestPanelURL(t *testing.T) {
 				scheme = "http"
 			}
 			err := printPanelURL(&out, scheme, tc.listen, tc.iface, lookup)
-			if called != tc.lookup {
-				t.Errorf("lookup called = %v, want %v", called, tc.lookup)
-			}
-			if strings.Contains(out.String(), "0.0.0.0") || strings.Contains(out.String(), "[::]") {
-				t.Fatalf("stdout invented a wildcard: %q", out.String())
-			}
+			assert.Equal(t, tc.lookup, called, "lookup called")
+			require.NotContains(t, out.String(), "0.0.0.0", "stdout invented a wildcard")
+			require.NotContains(t, out.String(), "[::]", "stdout invented a wildcard")
 			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
-				}
-				if out.Len() != 0 {
-					t.Fatalf("stdout = %q", out.String())
-				}
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, out.String(), "stdout")
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if out.String() != tc.want {
-				t.Fatalf("stdout = %q, want %q", out.String(), tc.want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, out.String(), "stdout")
 			parsed, err := url.Parse(strings.TrimSpace(out.String()))
-			if err != nil || parsed.Scheme != scheme || parsed.Host == "" || parsed.User != nil {
-				t.Fatalf("stdout is not a %s URL without credentials: %q (%v)", scheme, out.String(), err)
-			}
+			require.NoError(t, err, "stdout is not a %s URL without credentials: %q", scheme, out.String())
+			require.Equal(t, scheme, parsed.Scheme, "stdout is not a %s URL without credentials: %q", scheme, out.String())
+			require.NotEmpty(t, parsed.Host, "stdout is not a %s URL without credentials: %q", scheme, out.String())
+			require.Nil(t, parsed.User, "stdout is not a %s URL without credentials: %q", scheme, out.String())
 		})
 	}
 }
@@ -304,14 +238,10 @@ func TestAccessConflict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := rejectAccessConflict(tc.key, tc.url, tc.dry, tc.demo)
 			if tc.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want substring %q", err, tc.want)
-			}
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -320,40 +250,36 @@ func TestCLIAccessFlags(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "token")
 	const raw = "cli-token\n"
-	if err := os.WriteFile(tokenPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(tokenPath, []byte(raw), 0o600))
 	cfg := filepath.Join(dir, "config.yaml")
 	writeAccessConfig(t, cfg, "192.0.2.9:8086", tokenPath, "br0")
 	ruleSets := filepath.Join(dir, "rule-sets")
 
 	t.Run("key", func(t *testing.T) {
 		stdout, stderr, code := runKeenproxy(t, "-key", "-config", cfg, "-rule-sets", ruleSets)
-		if code != 0 || stderr != "" || stdout != "cli-token\n" {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.Equal(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stderr, "code %d stdout %q", code, stdout)
+		require.Equal(t, "cli-token\n", stdout, "code %d stderr %q", code, stderr)
 		assertUntouched(t, tokenPath, raw)
 		assertAbsent(t, filepath.Join(dir, "journal"))
 		assertAbsent(t, ruleSets)
 	})
 	t.Run("url", func(t *testing.T) {
 		stdout, stderr, code := runKeenproxy(t, "-url", "-config", cfg, "-rule-sets", ruleSets)
-		if code != 0 || stderr != "" || stdout != "http://192.0.2.9:8086\n" {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.Equal(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stderr, "code %d stdout %q", code, stdout)
+		require.Equal(t, "http://192.0.2.9:8086\n", stdout, "code %d stderr %q", code, stderr)
 		assertAbsent(t, filepath.Join(dir, "journal"))
 	})
 	t.Run("https URL", func(t *testing.T) {
 		tlsPath := filepath.Join(dir, "tls.yaml")
 		config := fmt.Sprintf("api: {listen: '192.0.2.9:8086', token_file: %q, tls_cert_file: %q, tls_key_file: %q}\n",
 			tokenPath, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
-		if err := os.WriteFile(tlsPath, []byte(config), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(tlsPath, []byte(config), 0o600))
 		stdout, stderr, code := runKeenproxy(t, "-url", "-config", tlsPath)
-		if code != 0 || stderr != "" || stdout != "https://192.0.2.9:8086\n" {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.Equal(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stderr, "code %d stdout %q", code, stdout)
+		require.Equal(t, "https://192.0.2.9:8086\n", stdout, "code %d stderr %q", code, stderr)
 		assertUntouched(t, tokenPath, raw)
 		assertAbsent(t, filepath.Join(dir, "journal"))
 	})
@@ -361,23 +287,22 @@ func TestCLIAccessFlags(t *testing.T) {
 		tlsPath := filepath.Join(dir, "incomplete-tls.yaml")
 		const privateValue = "private-fixture-value"
 		config := "api: {listen: '" + privateValue + "', tls_key_file: /tmp/key.pem}\n"
-		if err := os.WriteFile(tlsPath, []byte(config), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(tlsPath, []byte(config), 0o600))
 		stdout, stderr, code := runKeenproxy(t, "-url", "-config", tlsPath)
-		if code == 0 || stdout != "" || !strings.Contains(stderr, "api.tls_cert_file and api.tls_key_file must be set together") ||
-			strings.Contains(stderr, privateValue) || strings.Contains(stderr, "/tmp/key.pem") {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.NotEqual(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stdout, "code %d stderr %q", code, stderr)
+		require.Contains(t, stderr, "api.tls_cert_file and api.tls_key_file must be set together")
+		require.NotContains(t, stderr, privateValue)
+		require.NotContains(t, stderr, "/tmp/key.pem")
 	})
 	t.Run("missing token", func(t *testing.T) {
 		missing := filepath.Join(dir, "absent.token")
 		missingCfg := filepath.Join(dir, "missing.yaml")
 		writeAccessConfig(t, missingCfg, "192.0.2.9:8086", missing, "br0")
 		stdout, stderr, code := runKeenproxy(t, "-key", "-config", missingCfg, "-rule-sets", ruleSets)
-		if code == 0 || stdout != "" || stderr == "" {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.NotEqual(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stdout, "code %d stderr %q", code, stderr)
+		require.NotEmpty(t, stderr, "code %d stdout %q", code, stdout)
 		assertAbsent(t, missing)
 		assertAbsent(t, filepath.Join(dir, "journal"))
 	})
@@ -385,9 +310,9 @@ func TestCLIAccessFlags(t *testing.T) {
 		portCfg := filepath.Join(dir, "port0.yaml")
 		writeAccessConfig(t, portCfg, "192.0.2.9:0", tokenPath, "br0")
 		stdout, stderr, code := runKeenproxy(t, "-url", "-config", portCfg)
-		if code == 0 || stdout != "" || !strings.Contains(stderr, "port is 0") {
-			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-		}
+		require.NotEqual(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+		require.Empty(t, stdout, "code %d stderr %q", code, stderr)
+		require.Contains(t, stderr, "port is 0")
 	})
 	for _, args := range [][]string{
 		{"-key", "-url", "-config", cfg},
@@ -396,12 +321,12 @@ func TestCLIAccessFlags(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			stdout, stderr, code := runKeenproxy(t, args...)
-			if code == 0 || stdout != "" || stderr == "" {
-				t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
-			}
-			if strings.Contains(stdout, "cli-token") || strings.Contains(stdout, "http://") || strings.Contains(stdout, "sing-box") {
-				t.Fatalf("conflict disclosed output: %q", stdout)
-			}
+			require.NotEqual(t, 0, code, "stdout %q stderr %q", stdout, stderr)
+			require.Empty(t, stdout, "code %d stderr %q", code, stderr)
+			require.NotEmpty(t, stderr, "code %d stdout %q", code, stdout)
+			require.NotContains(t, stdout, "cli-token", "conflict disclosed output")
+			require.NotContains(t, stdout, "http://", "conflict disclosed output")
+			require.NotContains(t, stdout, "sing-box", "conflict disclosed output")
 			assertUntouched(t, tokenPath, raw)
 			assertAbsent(t, filepath.Join(dir, "journal"))
 		})
@@ -425,39 +350,33 @@ func TestLegacyLoopbackIngressDisclosure(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "token")
 	const raw = "loopback-token\n"
-	if err := os.WriteFile(tokenPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(tokenPath, []byte(raw), 0o600))
 	cfg := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(cfg, []byte(fmt.Sprintf(
+	require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(
 		"api: {listen: \"0.0.0.0:9090\", token_file: %q}\nlan: {interface: lo}\n", tokenPath,
-	)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	)), 0o600))
 	ruleSets := filepath.Join(dir, "rule-sets")
 	stdout, stderr, code := runKeenproxy(t, "-key", "-config", cfg, "-rule-sets", ruleSets)
-	if code != 0 || stderr != "" || stdout != raw {
-		t.Fatalf("key: code %d stdout %q stderr %q", code, stdout, stderr)
-	}
+	require.Equal(t, 0, code, "key: stdout %q stderr %q", stdout, stderr)
+	require.Empty(t, stderr, "key: code %d stdout %q", code, stdout)
+	require.Equal(t, raw, stdout, "key: code %d stderr %q", code, stderr)
 	assertUntouched(t, tokenPath, raw)
 	assertAbsent(t, ruleSets)
 
 	var out bytes.Buffer
-	if err := printPanelURL(&out, "http", "0.0.0.0:9090", "lo", func(name string) ([]netip.Addr, error) {
-		if name != "lo" {
-			t.Errorf("lookup interface = %q", name)
-		}
+	err := printPanelURL(&out, "http", "0.0.0.0:9090", "lo", func(name string) ([]netip.Addr, error) {
+		assert.Equal(t, "lo", name, "lookup interface")
 		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-	}); err != nil || out.String() != "http://127.0.0.1:9090\n" {
-		t.Fatalf("loopback panel URL = %q, %v", out.String(), err)
-	}
+	})
+	require.NoError(t, err, "loopback panel URL")
+	require.Equal(t, "http://127.0.0.1:9090\n", out.String(), "loopback panel URL")
 	if _, err := net.InterfaceByName("lo"); err != nil {
 		t.Skip("host has no lo interface name")
 	}
 	stdout, stderr, code = runKeenproxy(t, "-url", "-config", cfg, "-rule-sets", ruleSets)
-	if code != 0 || stderr != "" || stdout != "http://127.0.0.1:9090\n" {
-		t.Fatalf("url: code %d stdout %q stderr %q", code, stdout, stderr)
-	}
+	require.Equal(t, 0, code, "url: stdout %q stderr %q", stdout, stderr)
+	require.Empty(t, stderr, "url: code %d stdout %q", code, stdout)
+	require.Equal(t, "http://127.0.0.1:9090\n", stdout, "url: code %d stderr %q", code, stderr)
 	assertUntouched(t, tokenPath, raw)
 	assertAbsent(t, ruleSets)
 }
@@ -465,9 +384,7 @@ func TestLegacyLoopbackIngressDisclosure(t *testing.T) {
 func writeAccessConfig(t *testing.T, path, listen, tokenFile, iface string) {
 	t.Helper()
 	body := fmt.Sprintf("api:\n  listen: %q\n  token_file: %q\nlan:\n  interface: %q\n", listen, tokenFile, iface)
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 }
 
 func runKeenproxy(t *testing.T, args ...string) (string, string, int) {
@@ -481,9 +398,7 @@ func runKeenproxy(t *testing.T, args ...string) (string, string, int) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("timed out; stdout %q stderr %q", stdout.String(), stderr.String())
-	}
+	require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded, "timed out; stdout %q stderr %q", stdout.String(), stderr.String())
 	if err == nil {
 		return stdout.String(), stderr.String(), 0
 	}
@@ -491,7 +406,7 @@ func runKeenproxy(t *testing.T, args ...string) (string, string, int) {
 	if errors.As(err, &exitErr) {
 		return stdout.String(), stderr.String(), exitErr.ExitCode()
 	}
-	t.Fatal(err)
+	require.NoError(t, err)
 	return "", "", -1
 }
 
@@ -507,17 +422,12 @@ func argsAfterDoubleDash(args []string) []string {
 func assertUntouched(t *testing.T, path, raw string) {
 	t.Helper()
 	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != raw {
-		t.Fatalf("file %s changed: %q", path, got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, raw, string(got), "file %s changed", path)
 }
 
 func assertAbsent(t *testing.T, path string) {
 	t.Helper()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("%s exists or could not be checked: %v", path, err)
-	}
+	_, err := os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist, "%s exists or could not be checked", path)
 }

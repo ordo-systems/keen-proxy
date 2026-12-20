@@ -3,9 +3,10 @@ package resourceexchange
 import (
 	"bytes"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestExchangeNormalizedRoundTrip(t *testing.T) {
@@ -32,9 +33,8 @@ func TestExchangeNormalizedRoundTrip(t *testing.T) {
 			preview := Decode(tc.format, []byte(tc.source))
 			assertExchangeList(t, preview, tc.want)
 			data, losses, err := Encode(tc.format, preview.List)
-			if err != nil || len(losses) != 0 {
-				t.Fatalf("encode: losses %v, error %v", losses, err)
-			}
+			require.NoError(t, err)
+			require.Empty(t, losses)
 			assertExchangeList(t, Decode(tc.format, data), tc.want)
 		})
 	}
@@ -42,8 +42,13 @@ func TestExchangeNormalizedRoundTrip(t *testing.T) {
 
 func assertExchangeList(t *testing.T, preview Preview, want List) {
 	t.Helper()
-	if !preview.Valid || len(preview.Issues) != 0 || preview.List.Name != want.Name || !slices.Equal(preview.List.Entries, want.Entries) {
-		t.Fatalf("got %+v, want valid list %+v", preview, want)
+	require.True(t, preview.Valid, "issues: %+v", preview.Issues)
+	require.Empty(t, preview.Issues)
+	require.Equal(t, want.Name, preview.List.Name)
+	if len(want.Entries) == 0 {
+		require.Empty(t, preview.List.Entries)
+	} else {
+		require.Equal(t, want.Entries, preview.List.Entries)
 	}
 }
 
@@ -59,13 +64,11 @@ func TestExchangeEmptyLists(t *testing.T) {
 	} {
 		preview := Decode(tc.format, []byte(tc.data))
 		assertExchangeList(t, preview, List{})
-		if preview.List.Entries == nil || preview.Issues == nil {
-			t.Fatalf("empty %s preview must carry arrays: %+v", tc.format, preview)
-		}
+		require.NotNil(t, preview.List.Entries, "empty %s preview must carry entries array", tc.format)
+		require.NotNil(t, preview.Issues, "empty %s preview must carry issues array", tc.format)
 		data, losses, err := Encode(tc.format, List{})
-		if err != nil || len(losses) != 0 {
-			t.Fatalf("encode empty %s: losses %v, error %v", tc.format, losses, err)
-		}
+		require.NoError(t, err, "encode empty %s", tc.format)
+		require.Empty(t, losses, "encode empty %s", tc.format)
 		assertExchangeList(t, Decode(tc.format, data), List{})
 	}
 }
@@ -112,18 +115,19 @@ func TestExchangeStrictInput(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			preview := Decode(tc.format, []byte(tc.data))
-			if preview.Valid || len(preview.Issues) != 1 || preview.Issues[0].Kind != "error" || preview.Issues[0].Location != tc.location {
-				t.Fatalf("got %+v, want error at %q", preview, tc.location)
-			}
+			require.False(t, preview.Valid)
+			require.Len(t, preview.Issues, 1)
+			require.Equal(t, "error", preview.Issues[0].Kind)
+			require.Equal(t, tc.location, preview.Issues[0].Location)
 		})
 	}
 }
 
 func TestExchangeExportRejectsKindChangingSuffix(t *testing.T) {
 	list := List{Entries: []Entry{{Type: DomainSuffix, Value: "*.192.0.2.1"}}}
-	if data, _, err := Encode(JSON, list); len(data) != 0 || err == nil {
-		t.Fatalf("expected export to reject kind-changing suffix, got %q (%v)", data, err)
-	}
+	data, _, err := Encode(JSON, list)
+	require.Empty(t, data)
+	require.Error(t, err, "expected export to reject kind-changing suffix")
 }
 
 func TestExchangeKeepsNumericSuffixDistinctFromIP(t *testing.T) {
@@ -139,21 +143,19 @@ func TestExchangeDuplicatesAndActivation(t *testing.T) {
 	assertExchangeList(t, preview, List{Entries: []Entry{
 		{Type: DomainSuffix, Value: "example.com"}, {Type: IPCIDR, Value: "192.0.2.1/32"}, {Type: DomainSuffix, Value: "example.net"},
 	}})
-	if preview.Duplicates != 2 {
-		t.Fatalf("got %d duplicates, want 2", preview.Duplicates)
-	}
+	require.Equal(t, 2, preview.Duplicates)
 
 	for _, firstDisabled := range []bool{false, true} {
 		data := fmt.Appendf(nil, `{"version":1,"entries":[{"type":"domain_suffix","value":"Example.COM","disabled":%t},{"type":"domain_suffix","value":".example.com","disabled":%t}]}`, firstDisabled, !firstDisabled)
 		preview = Decode(JSON, data)
-		if preview.Valid || preview.Duplicates != 1 || len(preview.Issues) != 1 || preview.Issues[0].Location != "entries[1]" {
-			t.Fatalf("conflicting activation was not rejected: %+v", preview)
-		}
-		if _, _, err := Encode(Text, List{Entries: []Entry{
+		require.False(t, preview.Valid, "conflicting activation was not rejected")
+		require.Equal(t, 1, preview.Duplicates)
+		require.Len(t, preview.Issues, 1)
+		require.Equal(t, "entries[1]", preview.Issues[0].Location)
+		_, _, err := Encode(Text, List{Entries: []Entry{
 			{Type: DomainSuffix, Value: "Example.COM", Disabled: firstDisabled}, {Type: DomainSuffix, Value: ".example.com", Disabled: !firstDisabled},
-		}}); err == nil {
-			t.Fatal("conflicting activation hidden by lossy export")
-		}
+		}})
+		require.Error(t, err, "conflicting activation hidden by lossy export")
 	}
 }
 
@@ -163,9 +165,8 @@ func TestExchangeLossyFormatsOmitDisabledEntries(t *testing.T) {
 	}}
 	for _, format := range []Format{Text, CSV} {
 		data, losses, err := Encode(format, list)
-		if err != nil || len(losses) != 2 {
-			t.Fatalf("encode %s: losses %v, error %v", format, losses, err)
-		}
+		require.NoError(t, err, "encode %s", format)
+		require.Len(t, losses, 2, "encode %s", format)
 		assertExchangeList(t, Decode(format, data), List{Entries: list.Entries[:1]})
 	}
 }
@@ -173,49 +174,48 @@ func TestExchangeLossyFormatsOmitDisabledEntries(t *testing.T) {
 func TestExchangeLimits(t *testing.T) {
 	t.Run("file bytes", func(t *testing.T) {
 		preview := Decode(Text, bytes.Repeat([]byte{' '}, MaxFileBytes+1))
-		if preview.Valid || len(preview.Issues) != 1 {
-			t.Fatalf("oversized file accepted: %+v", preview)
-		}
+		require.False(t, preview.Valid, "oversized file accepted")
+		require.Len(t, preview.Issues, 1)
 	})
 	t.Run("raw rows include duplicates", func(t *testing.T) {
 		data := bytes.Repeat([]byte("example.com\n"), MaxEntries+1)
 		preview := Decode(Text, data[:len(data)-len("example.com\n")])
 		assertExchangeList(t, preview, List{Entries: []Entry{{Type: DomainSuffix, Value: "example.com"}}})
 		preview = Decode(Text, data)
-		if preview.Valid || len(preview.Issues) != 1 || preview.Duplicates != MaxEntries-1 {
-			t.Fatalf("oversized row count accepted: %+v", preview)
-		}
+		require.False(t, preview.Valid, "oversized row count accepted")
+		require.Len(t, preview.Issues, 1)
+		require.Equal(t, MaxEntries-1, preview.Duplicates)
 	})
 	t.Run("JSON rows are limited before parsing excess", func(t *testing.T) {
 		data := []byte(`{"version":1,"entries":[` + strings.Repeat(`{"type":"domain_suffix","value":"example.com"},`, MaxEntries) + `{}]}`)
 		preview := Decode(JSON, data)
-		if preview.Valid || preview.Duplicates != MaxEntries-1 || len(preview.Issues) != 1 || !strings.Contains(preview.Issues[0].Message, "20000") {
-			t.Fatalf("oversized JSON row count accepted: %+v", preview)
-		}
+		require.False(t, preview.Valid, "oversized JSON row count accepted")
+		require.Equal(t, MaxEntries-1, preview.Duplicates)
+		require.Len(t, preview.Issues, 1)
+		require.Contains(t, preview.Issues[0].Message, "20000")
 	})
 	t.Run("CSV row width", func(t *testing.T) {
 		data := []byte("type,value\n" + strings.Repeat(",", MaxFileBytes/2))
 		preview := Decode(CSV, data)
-		if preview.Valid || len(preview.Issues) != 1 || preview.Issues[0].Location != "line 2" ||
-			!strings.Contains(preview.Issues[0].Message, "CSV row exceeds") {
-			t.Fatalf("unbounded CSV row accepted: %+v", preview)
-		}
+		require.False(t, preview.Valid, "unbounded CSV row accepted")
+		require.Len(t, preview.Issues, 1)
+		require.Equal(t, "line 2", preview.Issues[0].Location)
+		require.Contains(t, preview.Issues[0].Message, "CSV row exceeds")
 	})
 	t.Run("diagnostics", func(t *testing.T) {
 		preview := Decode(Text, bytes.Repeat([]byte("*invalid\n"), 2*maxIssues))
-		if preview.Valid || len(preview.Issues) != maxIssues || preview.OmittedIssues != maxIssues {
-			t.Fatalf("diagnostics not bounded: issues=%d, omitted=%d, valid=%t", len(preview.Issues), preview.OmittedIssues, preview.Valid)
-		}
+		require.False(t, preview.Valid)
+		require.Len(t, preview.Issues, maxIssues)
+		require.Equal(t, maxIssues, preview.OmittedIssues)
 	})
 	t.Run("oversized name or value", func(t *testing.T) {
 		value := strings.Repeat("x", maxValueBytes+1)
 		preview := Decode(Text, []byte(value))
-		if preview.Valid || len(preview.Issues) != 1 || strings.Contains(preview.Issues[0].Message, value) {
-			t.Fatalf("oversized value not rejected safely: %+v", preview)
-		}
+		require.False(t, preview.Valid)
+		require.Len(t, preview.Issues, 1)
+		require.NotContains(t, preview.Issues[0].Message, value, "oversized value echoed in issue")
 		preview = Decode(JSON, []byte(fmt.Sprintf(`{"version":1,"entries":[],"name":%q}`, strings.Repeat("x", maxNameBytes+1))))
-		if preview.Valid || len(preview.Issues) != 1 {
-			t.Fatalf("oversized name accepted: %+v", preview)
-		}
+		require.False(t, preview.Valid, "oversized name accepted")
+		require.Len(t, preview.Issues, 1)
 	})
 }

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const modulePrefix = "github.com/ordo-systems/keen-proxy/"
@@ -26,9 +28,7 @@ var domainProtocolAllowlist = map[string]map[string]bool{
 
 func TestArchitectureBoundaries(t *testing.T) {
 	graph, err := scanInternalImports(".")
-	if err != nil {
-		t.Fatalf("scan internal imports: %v", err)
-	}
+	require.NoError(t, err, "scan internal imports")
 
 	// Ensure the walker discovered the real package tree rather than passing vacuously.
 	requiredPackages := []string{
@@ -42,13 +42,9 @@ func TestArchitectureBoundaries(t *testing.T) {
 		"internal/runtime/compile",
 	}
 	for _, pkg := range requiredPackages {
-		if _, ok := graph[pkg]; !ok {
-			t.Fatalf("import graph missing expected package %q", pkg)
-		}
+		require.Contains(t, graph, pkg, "import graph missing expected package %q", pkg)
 	}
-	if _, ok := graph["internal/domain/journal"]["internal/domain/ruletags"]; !ok {
-		t.Fatalf("import graph missing expected edge internal/domain/journal -> internal/domain/ruletags (scanner or modulePrefix mismatch)")
-	}
+	require.Contains(t, graph["internal/domain/journal"], "internal/domain/ruletags", "import graph missing expected edge internal/domain/journal -> internal/domain/ruletags (scanner or modulePrefix mismatch)")
 
 	violations := checkArchitectureBoundaries(graph)
 	for _, v := range violations {
@@ -179,9 +175,7 @@ func TestArchitectureBoundaryRulesRejectViolations(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			violations := checkArchitectureBoundaries(tc.graph)
-			if len(violations) == 0 {
-				t.Fatalf("expected violation containing %q, got none", tc.wantMatch)
-			}
+			require.NotEmpty(t, violations, "expected violation containing %q, got none", tc.wantMatch)
 			matched := false
 			for _, v := range violations {
 				if strings.Contains(v, tc.wantMatch) {
@@ -189,9 +183,7 @@ func TestArchitectureBoundaryRulesRejectViolations(t *testing.T) {
 					break
 				}
 			}
-			if !matched {
-				t.Fatalf("violations %v do not contain %q", violations, tc.wantMatch)
-			}
+			require.True(t, matched, "violations %v do not contain %q", violations, tc.wantMatch)
 		})
 	}
 
@@ -212,9 +204,7 @@ func TestArchitectureBoundaryRulesRejectViolations(t *testing.T) {
 				"internal/protocols/trusttunnel": {"protocols/links/links.go"},
 			},
 		}
-		if violations := checkArchitectureBoundaries(graph); len(violations) != 0 {
-			t.Fatalf("unexpected violations for allowlisted graph: %v", violations)
-		}
+		require.Empty(t, checkArchitectureBoundaries(graph), "unexpected violations for allowlisted graph")
 	})
 }
 

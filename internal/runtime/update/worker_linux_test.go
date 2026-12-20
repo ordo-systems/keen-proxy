@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/tools"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -49,41 +51,34 @@ func TestStatusPackageTransactionPending(t *testing.T) {
 			}
 			if tc.locked {
 				lock, err := m.lock(unix.LOCK_EX)
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				defer lock.Close()
 			}
 			status := m.Status()
-			if status.Available != (tc.blocked == nil) || status.PackageManaged != tc.managed || status.PackageMigrationAvailable {
-				t.Fatalf("wrong update availability: %+v", status)
-			}
+			require.Equal(t, tc.blocked == nil, status.Available, "wrong update availability: %+v", status)
+			require.Equal(t, tc.managed, status.PackageManaged, "wrong update availability: %+v", status)
+			require.False(t, status.PackageMigrationAvailable, "wrong update availability: %+v", status)
 			if tc.wantJob == "" {
-				if status.Job != nil {
-					t.Fatalf("unexpected job: %+v", status.Job)
-				}
-			} else if status.Job == nil || *status.Job != (Job{State: tc.wantJob, Target: "v0.5.0"}) {
-				t.Fatalf("got job %+v, want %s v0.5.0", status.Job, tc.wantJob)
+				require.Nil(t, status.Job, "unexpected job")
+			} else {
+				require.NotNil(t, status.Job, "want %s v0.5.0", tc.wantJob)
+				require.Equal(t, Job{State: tc.wantJob, Target: "v0.5.0"}, *status.Job)
 			}
 			wire, err := json.Marshal(status)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(wire, &fields); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal(wire, &fields))
 			field, present := fields["package_transaction_pending"]
-			if present != tc.pending || (present && string(field) != "true") {
-				t.Errorf("want package_transaction_pending true=%t (omitted otherwise), got %s", tc.pending, wire)
+			assert.Equal(t, tc.pending, present, "want package_transaction_pending true=%t (omitted otherwise), got %s", tc.pending, wire)
+			if present {
+				assert.Equal(t, "true", string(field), "want package_transaction_pending true=%t (omitted otherwise), got %s", tc.pending, wire)
 			}
-			if strings.Contains(string(wire), privateDetail) || (tc.marker != "" && strings.Contains(string(wire), tc.marker)) {
-				t.Errorf("update status leaked installer details: %s", wire)
+			assert.NotContains(t, string(wire), privateDetail, "update status leaked installer details")
+			if tc.marker != "" {
+				assert.NotContains(t, string(wire), tc.marker, "update status leaked installer details")
 			}
 			if tc.blocked != nil {
-				if err := m.SetPreferences(Preferences{Time: "08:00"}); !errors.Is(err, tc.blocked) {
-					t.Errorf("schedule change got %v, want %v", err, tc.blocked)
-				}
+				assert.ErrorIs(t, m.SetPreferences(Preferences{Time: "08:00"}), tc.blocked, "schedule change")
 			}
 		})
 	}
@@ -94,34 +89,17 @@ func TestEntwareUpdaterRequiresSupportedManagedPaths(t *testing.T) {
 	exe := filepath.Join(root, "bin/keenproxy")
 	config := filepath.Join(root, "etc/keenproxy/config.yaml")
 	service := filepath.Join(root, "etc/init.d/S99keenproxy")
-	if err := os.MkdirAll(filepath.Dir(service), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(exe), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(exe, nil, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if NewManaged(config, slog.Default()) != nil {
-		t.Fatal("unmanaged binary exposed the Entware updater")
-	}
-	if newEntware(root, exe, config, "arm64", slog.Default()) != nil {
-		t.Fatal("unmanaged installation exposed the updater")
-	}
-	if err := os.WriteFile(service, nil, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if newEntware(root, exe, config, "amd64", slog.Default()) == nil {
-		t.Fatal("amd64 managed installation was rejected")
-	}
-	if newEntware(root, exe, config, "riscv64", slog.Default()) != nil {
-		t.Fatal("unsupported architecture exposed the updater")
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(service), 0700))
+	require.NoError(t, os.MkdirAll(filepath.Dir(exe), 0700))
+	require.NoError(t, os.WriteFile(exe, nil, 0700))
+	require.Nil(t, NewManaged(config, slog.Default()), "unmanaged binary exposed the Entware updater")
+	require.Nil(t, newEntware(root, exe, config, "arm64", slog.Default()), "unmanaged installation exposed the updater")
+	require.NoError(t, os.WriteFile(service, nil, 0700))
+	require.NotNil(t, newEntware(root, exe, config, "amd64", slog.Default()), "amd64 managed installation was rejected")
+	require.Nil(t, newEntware(root, exe, config, "riscv64", slog.Default()), "unsupported architecture exposed the updater")
 	m := newEntware(root, exe, config, "mipsle", slog.Default())
-	if m == nil || m.Status().Available {
-		t.Fatal("managed updater should wait for a release record")
-	}
+	require.NotNil(t, m, "managed updater should wait for a release record")
+	require.False(t, m.Status().Available, "managed updater should wait for a release record")
 }
 
 func TestDetachedInstallerKeepsLockAndPublishesResult(t *testing.T) {
@@ -141,30 +119,21 @@ exit 1
 `)
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "lite"}
-	if err := m.startWorker(current, target, script, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, m.startWorker(current, target, script, false))
 	restarted := &Manager{dir: m.dir}
-	if job := restarted.job(); job == nil || job.State != "running" {
-		t.Fatalf("restarted API lost the active job: %+v", job)
-	}
-	if err := m.startWorker(current, target, script, false); !errors.Is(err, ErrBusy) {
-		t.Fatalf("second install should be blocked, got %v", err)
-	}
-	if err := restarted.WithoutInstall(func() error {
-		t.Error("maintenance action ran concurrently with detached installer")
+	job := restarted.job()
+	require.NotNil(t, job, "restarted API lost the active job")
+	require.Equal(t, "running", job.State, "restarted API lost the active job: %+v", job)
+	require.ErrorIs(t, m.startWorker(current, target, script, false), ErrBusy, "second install should be blocked")
+	err := restarted.WithoutInstall(func() error {
+		assert.Fail(t, "maintenance action ran concurrently with detached installer")
 		return nil
-	}); !errors.Is(err, ErrBusy) {
-		t.Fatalf("maintenance action should be blocked, got %v", err)
-	}
-	if err := os.WriteFile(gate, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	})
+	require.ErrorIs(t, err, ErrBusy, "maintenance action should be blocked")
+	require.NoError(t, os.WriteFile(gate, nil, 0600))
 	awaitWorkerResult(t, restarted, "success", "v0.4.0")
 
-	if err := m.startWorker(current, releaseIdentity{tag: "v0.5.0", variant: "lite"}, []byte("exit 1\n"), false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, m.startWorker(current, releaseIdentity{tag: "v0.5.0", variant: "lite"}, []byte("exit 1\n"), false))
 	awaitWorkerResult(t, restarted, "failed", "v0.5.0")
 }
 
@@ -173,23 +142,17 @@ func TestMaintenanceReservationExcludesWorkerAndReleasesOnError(t *testing.T) {
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "lite"}
 	failed := errors.New("maintenance failed")
-	if err := os.WriteFile(filepath.Join(m.dir, "job"), []byte("running v0.4.0\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.WithoutInstall(func() error {
-		if job := m.job(); job == nil || job.State != "failed" {
-			t.Errorf("interrupted update appeared active while maintenance held the lock: %+v", job)
+	require.NoError(t, os.WriteFile(filepath.Join(m.dir, "job"), []byte("running v0.4.0\n"), 0600))
+	err := m.WithoutInstall(func() error {
+		job := m.job()
+		if assert.NotNil(t, job, "interrupted update appeared active while maintenance held the lock") {
+			assert.Equal(t, "failed", job.State, "interrupted update appeared active while maintenance held the lock: %+v", job)
 		}
-		if err := m.startWorker(current, target, []byte("exit 0\n"), false); !errors.Is(err, ErrBusy) {
-			t.Errorf("installer should be blocked during maintenance, got %v", err)
-		}
+		assert.ErrorIs(t, m.startWorker(current, target, []byte("exit 0\n"), false), ErrBusy, "installer should be blocked during maintenance")
 		return failed
-	}); !errors.Is(err, failed) {
-		t.Fatalf("expected maintenance error, got %v", err)
-	}
-	if err := m.startWorker(current, target, []byte("exit 0\n"), false); err != nil {
-		t.Fatalf("maintenance reservation leaked: %v", err)
-	}
+	})
+	require.ErrorIs(t, err, failed, "expected maintenance error")
+	require.NoError(t, m.startWorker(current, target, []byte("exit 0\n"), false), "maintenance reservation leaked")
 	awaitWorkerResult(t, m, "success", "v0.4.0")
 }
 
@@ -208,50 +171,37 @@ func awaitWorkerResult(t *testing.T, m *Manager, want, target string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	log, _ := os.ReadFile(filepath.Join(m.dir, "installer.log"))
-	t.Fatalf("worker result = %+v, want %s for %s; installer log: %s", m.job(), want, target, log)
+	require.FailNowf(t, "worker result timeout", "worker result = %+v, want %s for %s; installer log: %s", m.job(), want, target, log)
 }
 
 func TestEntwareWorkerReplacesInheritedNativeEnvironment(t *testing.T) {
 	t.Setenv("KEENPROXY_PLATFORM", "openwrt")
 	t.Setenv("KEENPROXY_PREFIX", "/")
 	root, exe, config := entwareTree(t)
-	if err := os.Symlink("/bin/sh", filepath.Join(root, "bin/sh")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("/bin/sh", filepath.Join(root, "bin/sh")))
 	m := newEntware(root, exe, config, "arm64", slog.Default())
-	if m == nil || m.platform != "entware" || m.prefix != root ||
-		m.dir != filepath.Join(root, "var/lib/keenproxy/updates") ||
-		m.shell != filepath.Join(root, "bin/sh") {
-		t.Fatalf("Entware manager did not keep its own platform and paths: %+v", m)
-	}
+	require.NotNil(t, m, "Entware manager did not keep its own platform and paths")
+	require.Equal(t, "entware", m.platform, "Entware manager did not keep its own platform and paths: %+v", m)
+	require.Equal(t, root, m.prefix, "Entware manager did not keep its own platform and paths: %+v", m)
+	require.Equal(t, filepath.Join(root, "var/lib/keenproxy/updates"), m.dir, "Entware manager did not keep its own platform and paths: %+v", m)
+	require.Equal(t, filepath.Join(root, "bin/sh"), m.shell, "Entware manager did not keep its own platform and paths: %+v", m)
 	// Bake the output path so a wrong inherited prefix cannot write to /.
 	seen := filepath.Join(m.dir, "seen-env")
 	script := []byte(fmt.Sprintf("printf '%%s %%s\\n' \"$KEENPROXY_PLATFORM\" \"$KEENPROXY_PREFIX\" > '%s'\n", seen))
-	if err := m.startWorker(installState{Current: "v0.3.0", Variant: "full"}, releaseIdentity{tag: "v0.4.0", variant: "full"}, script, false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, m.startWorker(installState{Current: "v0.3.0", Variant: "full"}, releaseIdentity{tag: "v0.4.0", variant: "full"}, script, false))
 	awaitWorkerResult(t, m, "success", "v0.4.0")
 	body, err := os.ReadFile(seen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := string(body); got != "entware "+root+"\n" {
-		t.Fatalf("worker environment = %q, want entware prefix %s", got, root)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "entware "+root+"\n", string(body), "worker environment")
 }
 
 func TestMappedArchitectureSelectsPublishedAsset(t *testing.T) {
 	root, exe, config := entwareTree(t)
 	m := newEntware(root, exe, config, "arm", slog.Default())
-	if m == nil || m.arch != "armv5" {
-		t.Fatalf("Go arm was not published as armv5: %+v", m)
-	}
-	if err := os.MkdirAll(filepath.Dir(m.metadata), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(m.metadata, []byte("current v0.4.0\nvariant full\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NotNil(t, m, "Go arm was not published as armv5")
+	require.Equal(t, "armv5", m.arch, "Go arm was not published as armv5: %+v", m)
+	require.NoError(t, os.MkdirAll(filepath.Dir(m.metadata), 0700))
+	require.NoError(t, os.WriteFile(m.metadata, []byte("current v0.4.0\nvariant full\n"), 0600))
 	serve := func(names ...string) {
 		t.Helper()
 		m.checked = time.Time{}
@@ -262,69 +212,63 @@ func TestMappedArchitectureSelectsPublishedAsset(t *testing.T) {
 	}
 	serve("keenproxy-linux-arm", "S99keenproxy", "install.sh", "SHA256SUMS")
 	m.Check(context.Background(), true)
-	if m.Status().Latest != "" || !m.Status().CheckFailed {
-		t.Fatalf("Go arm asset was accepted: %+v", m.Status())
-	}
+	status := m.Status()
+	require.Empty(t, status.Latest, "Go arm asset was accepted: %+v", status)
+	require.True(t, status.CheckFailed, "Go arm asset was accepted: %+v", status)
 	serve("keenproxy-linux-armv5", "S99keenproxy", "install.sh", "SHA256SUMS")
 	m.Check(context.Background(), true)
-	if status := m.Status(); status.Latest != "v0.5.0" || status.CheckFailed {
-		t.Fatalf("published armv5 release was not advertised: %+v", status)
-	}
+	status = m.Status()
+	require.Equal(t, "v0.5.0", status.Latest, "published armv5 release was not advertised: %+v", status)
+	require.False(t, status.CheckFailed, "published armv5 release was not advertised: %+v", status)
 
 	nativeRoot, nativeExe, nativeConfig := openWrtTree(t)
 	native := newOpenWrt(nativeRoot, nativeExe, nativeConfig, "mips", slog.Default())
-	if native == nil || native.arch != "mipsbe" || native.platform != "openwrt" {
-		t.Fatalf("Go mips was not published as mipsbe: %+v", native)
-	}
-	if err := os.WriteFile(native.metadata, []byte("current v0.4.0\nvariant lite\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NotNil(t, native, "Go mips was not published as mipsbe")
+	require.Equal(t, "mipsbe", native.arch, "Go mips was not published as mipsbe: %+v", native)
+	require.Equal(t, "openwrt", native.platform, "Go mips was not published as mipsbe: %+v", native)
+	require.NoError(t, os.WriteFile(native.metadata, []byte("current v0.4.0\nvariant lite\n"), 0600))
 	native.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
 		body := releaseAssetBody("v0.5.0", "keenproxy-lite-linux-mips", "SHA256SUMS", "keenproxy.openwrt")
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	native.Check(context.Background(), true)
-	if native.Status().Latest != "" {
-		t.Fatal("Go mips asset was accepted instead of mipsbe")
-	}
+	require.Empty(t, native.Status().Latest, "Go mips asset was accepted instead of mipsbe")
 	native.checked = time.Time{}
 	native.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
 		body := releaseAssetBody("v0.5.0", "keenproxy-lite-linux-mipsbe", "SHA256SUMS", "keenproxy.openwrt")
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	native.Check(context.Background(), true)
-	if status := native.Status(); status.Latest != "v0.5.0" || status.CheckFailed {
-		t.Fatalf("published mipsbe release was not advertised: %+v", status)
-	}
+	status = native.Status()
+	require.Equal(t, "v0.5.0", status.Latest, "published mipsbe release was not advertised: %+v", status)
+	require.False(t, status.CheckFailed, "published mipsbe release was not advertised: %+v", status)
 }
 
 func TestOpenWrtUpdaterRequiresOwnedPaths(t *testing.T) {
 	root, exe, config := openWrtTree(t)
 	m := newOpenWrt(root, exe, config, "amd64", slog.Default())
-	if m == nil || m.platform != "openwrt" || m.arch != "amd64" || m.prefix != root ||
-		m.dir != filepath.Join(root, "usr/share/keenproxy/updates") ||
-		m.metadata != filepath.Join(root, "usr/share/keenproxy/release") ||
-		m.shell != filepath.Join(root, "bin/sh") {
-		t.Fatalf("owned native installation was not recognized: %+v", m)
-	}
-	if _, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates")); !os.IsNotExist(err) {
-		t.Fatal("native constructor created var/lib updater state")
-	}
+	require.NotNil(t, m, "owned native installation was not recognized")
+	require.Equal(t, "openwrt", m.platform, "owned native installation was not recognized: %+v", m)
+	require.Equal(t, "amd64", m.arch, "owned native installation was not recognized: %+v", m)
+	require.Equal(t, root, m.prefix, "owned native installation was not recognized: %+v", m)
+	require.Equal(t, filepath.Join(root, "usr/share/keenproxy/updates"), m.dir, "owned native installation was not recognized: %+v", m)
+	require.Equal(t, filepath.Join(root, "usr/share/keenproxy/release"), m.metadata, "owned native installation was not recognized: %+v", m)
+	require.Equal(t, filepath.Join(root, "bin/sh"), m.shell, "owned native installation was not recognized: %+v", m)
+	_, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates"))
+	require.ErrorIs(t, err, os.ErrNotExist, "native constructor created var/lib updater state")
 	for _, arch := range []string{"386", "arm64", "mipsle"} {
-		if got := newOpenWrt(root, exe, config, arch, slog.Default()); got == nil || got.arch != arch {
-			t.Fatalf("published Go arch %s was rejected: %+v", arch, got)
-		}
+		got := newOpenWrt(root, exe, config, arch, slog.Default())
+		require.NotNil(t, got, "published Go arch %s was rejected", arch)
+		require.Equal(t, arch, got.arch, "published Go arch %s was rejected: %+v", arch, got)
 	}
-	if got := newOpenWrt(root, exe, config, "arm", slog.Default()); got == nil || got.arch != "armv5" {
-		t.Fatalf("Go arm was not published as armv5: %+v", got)
-	}
-	if got := newOpenWrt(root, exe, config, "mips", slog.Default()); got == nil || got.arch != "mipsbe" {
-		t.Fatalf("Go mips was not published as mipsbe: %+v", got)
-	}
+	got := newOpenWrt(root, exe, config, "arm", slog.Default())
+	require.NotNil(t, got, "Go arm was not published as armv5")
+	require.Equal(t, "armv5", got.arch, "Go arm was not published as armv5: %+v", got)
+	got = newOpenWrt(root, exe, config, "mips", slog.Default())
+	require.NotNil(t, got, "Go mips was not published as mipsbe")
+	require.Equal(t, "mipsbe", got.arch, "Go mips was not published as mipsbe: %+v", got)
 	for _, arch := range []string{"armv5", "armv7", "mips64le", "mipsbe", "riscv64"} {
-		if newOpenWrt(root, exe, config, arch, slog.Default()) != nil {
-			t.Fatalf("unsupported or unmapped architecture %s exposed the native updater", arch)
-		}
+		require.Nil(t, newOpenWrt(root, exe, config, arch, slog.Default()), "unsupported or unmapped architecture %s exposed the native updater", arch)
 	}
 
 	reject := func(name string, breakTree func(t *testing.T, root string)) {
@@ -332,9 +276,7 @@ func TestOpenWrtUpdaterRequiresOwnedPaths(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root, exe, config := openWrtTree(t)
 			breakTree(t, root)
-			if newOpenWrt(root, exe, config, "arm64", slog.Default()) != nil {
-				t.Fatal("unsafe native installation exposed the updater")
-			}
+			require.Nil(t, newOpenWrt(root, exe, config, "arm64", slog.Default()), "unsafe native installation exposed the updater")
 		})
 	}
 	reject("missing marker", func(t *testing.T, root string) {
@@ -350,32 +292,22 @@ func TestOpenWrtUpdaterRequiresOwnedPaths(t *testing.T) {
 		replaceWithSymlink(t, filepath.Join(root, "etc/init.d/keenproxy"), "# KeenProxy OpenWrt service\n", 0755)
 	})
 	reject("service not executable", func(t *testing.T, root string) {
-		if err := os.Chmod(filepath.Join(root, "etc/init.d/keenproxy"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chmod(filepath.Join(root, "etc/init.d/keenproxy"), 0644))
 	})
 	t.Run("wrong config", func(t *testing.T) {
 		root, exe, config := openWrtTree(t)
-		if newOpenWrt(root, exe, config+".bak", "arm64", slog.Default()) != nil {
-			t.Fatal("unmanaged config exposed the native updater")
-		}
+		require.Nil(t, newOpenWrt(root, exe, config+".bak", "arm64", slog.Default()), "unmanaged config exposed the native updater")
 	})
 	t.Run("wrong executable", func(t *testing.T) {
 		root, _, config := openWrtTree(t)
 		other := filepath.Join(root, "usr/bin/other")
 		writeTreeFile(t, other, "", 0755)
 		resolved, err := filepath.EvalSymlinks(other)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if newOpenWrt(root, resolved, config, "arm64", slog.Default()) != nil {
-			t.Fatal("unmanaged executable exposed the native updater")
-		}
+		require.NoError(t, err)
+		require.Nil(t, newOpenWrt(root, resolved, config, "arm64", slog.Default()), "unmanaged executable exposed the native updater")
 	})
 	reject("missing openwrt release", func(t *testing.T, root string) {
-		if err := os.Remove(filepath.Join(root, "etc/openwrt_release")); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(filepath.Join(root, "etc/openwrt_release")))
 	})
 	reject("openwrt release without id", func(t *testing.T, root string) {
 		writeTreeFile(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='Keenetic'\n", 0644)
@@ -384,27 +316,19 @@ func TestOpenWrtUpdaterRequiresOwnedPaths(t *testing.T) {
 		replaceWithSymlink(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\n", 0644)
 	})
 	reject("missing procd", func(t *testing.T, root string) {
-		if err := os.Remove(filepath.Join(root, "sbin/procd")); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(filepath.Join(root, "sbin/procd")))
 	})
 	reject("procd not executable", func(t *testing.T, root string) {
-		if err := os.Chmod(filepath.Join(root, "sbin/procd"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chmod(filepath.Join(root, "sbin/procd"), 0644))
 	})
 	reject("procd symlink", func(t *testing.T, root string) {
 		replaceWithSymlink(t, filepath.Join(root, "sbin/procd"), "", 0755)
 	})
 	reject("missing rc.common", func(t *testing.T, root string) {
-		if err := os.Remove(filepath.Join(root, "etc/rc.common")); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(filepath.Join(root, "etc/rc.common")))
 	})
 	reject("rc.common not executable", func(t *testing.T, root string) {
-		if err := os.Chmod(filepath.Join(root, "etc/rc.common"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chmod(filepath.Join(root, "etc/rc.common"), 0644))
 	})
 	reject("rc.common symlink", func(t *testing.T, root string) {
 		replaceWithSymlink(t, filepath.Join(root, "etc/rc.common"), "#!/bin/sh\n", 0644)
@@ -415,47 +339,34 @@ func TestManagedSelectionPrefersExistingEntware(t *testing.T) {
 	entware, entwareExe, entwareConfig := entwareTree(t)
 	native, nativeExe, nativeConfig := openWrtTree(t)
 	got := newManagedAt(entware, native, entwareExe, entwareConfig, "amd64", slog.Default())
-	if got == nil || got.platform != "entware" || got.prefix != entware ||
-		got.dir != filepath.Join(entware, "var/lib/keenproxy/updates") {
-		t.Fatalf("existing Entware installation was not selected: %+v", got)
-	}
+	require.NotNil(t, got, "existing Entware installation was not selected")
+	require.Equal(t, "entware", got.platform, "existing Entware installation was not selected: %+v", got)
+	require.Equal(t, entware, got.prefix, "existing Entware installation was not selected: %+v", got)
+	require.Equal(t, filepath.Join(entware, "var/lib/keenproxy/updates"), got.dir, "existing Entware installation was not selected: %+v", got)
 	got = newManagedAt(entware, native, nativeExe, nativeConfig, "mips", slog.Default())
-	if got == nil || got.platform != "openwrt" || got.prefix != native || got.arch != "mipsbe" ||
-		got.dir != filepath.Join(native, "usr/share/keenproxy/updates") {
-		t.Fatalf("native installation was not selected: %+v", got)
-	}
-	if newManagedAt(entware, native, entwareExe, nativeConfig, "arm64", slog.Default()) != nil {
-		t.Fatal("mixed Entware executable and native config was accepted")
-	}
+	require.NotNil(t, got, "native installation was not selected")
+	require.Equal(t, "openwrt", got.platform, "native installation was not selected: %+v", got)
+	require.Equal(t, native, got.prefix, "native installation was not selected: %+v", got)
+	require.Equal(t, "mipsbe", got.arch, "native installation was not selected: %+v", got)
+	require.Equal(t, filepath.Join(native, "usr/share/keenproxy/updates"), got.dir, "native installation was not selected: %+v", got)
+	require.Nil(t, newManagedAt(entware, native, entwareExe, nativeConfig, "arm64", slog.Default()), "mixed Entware executable and native config was accepted")
 }
 
 func TestNativeUpdaterLifecyclePersistsJobAndPlatform(t *testing.T) {
 	root, exe, config := openWrtTree(t)
-	if err := os.Symlink("/bin/sh", filepath.Join(root, "bin/sh")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("/bin/sh", filepath.Join(root, "bin/sh")))
 	m := newOpenWrt(root, exe, config, "arm64", slog.Default())
-	if m == nil {
-		t.Fatal("owned native installation was rejected")
-	}
-	if m.dir != filepath.Join(root, "usr/share/keenproxy/updates") ||
-		m.metadata != filepath.Join(root, "usr/share/keenproxy/release") ||
-		m.shell != filepath.Join(root, "bin/sh") {
-		t.Fatalf("native persistent paths were not used: %+v", m)
-	}
-	if _, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates")); !os.IsNotExist(err) {
-		t.Fatal("native lifecycle used var/lib updater state")
-	}
-	if err := os.WriteFile(m.metadata, []byte("current v0.3.0\nvariant lite\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:15"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NotNil(t, m, "owned native installation was rejected")
+	require.Equal(t, filepath.Join(root, "usr/share/keenproxy/updates"), m.dir, "native persistent paths were not used: %+v", m)
+	require.Equal(t, filepath.Join(root, "usr/share/keenproxy/release"), m.metadata, "native persistent paths were not used: %+v", m)
+	require.Equal(t, filepath.Join(root, "bin/sh"), m.shell, "native persistent paths were not used: %+v", m)
+	_, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates"))
+	require.ErrorIs(t, err, os.ErrNotExist, "native lifecycle used var/lib updater state")
+	require.NoError(t, os.WriteFile(m.metadata, []byte("current v0.3.0\nvariant lite\n"), 0600))
+	require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:15"}))
 	prefs, err := os.ReadFile(filepath.Join(m.dir, "preferences.json"))
-	if err != nil || !strings.Contains(string(prefs), `"time":"04:15"`) {
-		t.Fatalf("scheduler preferences were not persisted under usr/share: %v %s", err, prefs)
-	}
+	require.NoError(t, err, "scheduler preferences were not persisted under usr/share")
+	require.Contains(t, string(prefs), `"time":"04:15"`, "scheduler preferences were not persisted under usr/share")
 
 	seen := filepath.Join(m.dir, "seen-env")
 	argsPath := filepath.Join(m.dir, "seen-args")
@@ -475,12 +386,9 @@ exit 1
 `, seen, seen, seen, argsPath, gate))
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "full"}
-	if err := m.startWorker(current, target, script, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(m.dir, "installer.log")); err != nil {
-		t.Fatalf("installer log was not created in the persistent updates directory: %v", err)
-	}
+	require.NoError(t, m.startWorker(current, target, script, false))
+	_, err = os.Stat(filepath.Join(m.dir, "installer.log"))
+	require.NoError(t, err, "installer log was not created in the persistent updates directory")
 	deadline := time.Now().Add(4 * time.Second)
 	var envBody []byte
 	for time.Now().Before(deadline) {
@@ -492,32 +400,22 @@ exit 1
 	}
 	if err != nil {
 		log, _ := os.ReadFile(filepath.Join(m.dir, "installer.log"))
-		t.Fatalf("worker did not publish its environment: %v; log: %s", err, log)
+		require.NoError(t, err, "worker did not publish its environment; log: %s", log)
 	}
-	if got := string(envBody); got != "openwrt "+root+"\n" {
-		t.Fatalf("native worker environment = %q, want openwrt prefix %s", got, root)
-	}
+	require.Equal(t, "openwrt "+root+"\n", string(envBody), "native worker environment")
 	restarted := &Manager{dir: m.dir}
-	if job := restarted.job(); job == nil || job.State != "running" || job.Target != "v0.4.0" {
-		t.Fatalf("restarted API lost the active native job: %+v", job)
-	}
-	if err := m.startWorker(current, target, script, false); !errors.Is(err, ErrBusy) {
-		t.Fatalf("second native install should be blocked, got %v", err)
-	}
-	if err := os.WriteFile(gate, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	job := restarted.job()
+	require.NotNil(t, job, "restarted API lost the active native job")
+	require.Equal(t, "running", job.State, "restarted API lost the active native job: %+v", job)
+	require.Equal(t, "v0.4.0", job.Target, "restarted API lost the active native job: %+v", job)
+	require.ErrorIs(t, m.startWorker(current, target, script, false), ErrBusy, "second native install should be blocked")
+	require.NoError(t, os.WriteFile(gate, nil, 0600))
 	awaitWorkerResult(t, restarted, "success", "v0.4.0")
 	args, err := os.ReadFile(argsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(args) != "--version v0.4.0 --expect-current v0.3.0 --expect-variant lite --no-pkg-install\n" {
-		t.Fatalf("installer arguments = %q", args)
-	}
-	if _, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates/job")); !os.IsNotExist(err) {
-		t.Fatal("native job state was written under var/lib")
-	}
+	require.NoError(t, err)
+	require.Equal(t, "--version v0.4.0 --expect-current v0.3.0 --expect-variant lite --no-pkg-install\n", string(args), "installer arguments")
+	_, err = os.Stat(filepath.Join(root, "var/lib/keenproxy/updates/job"))
+	require.ErrorIs(t, err, os.ErrNotExist, "native job state was written under var/lib")
 }
 
 func TestPackageMigrationChecksReleasePlatformAndConfig(t *testing.T) {
@@ -557,17 +455,11 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				}
 				assets = []string{binary, "keenproxy.openwrt", "SHA256SUMS"}
 			}
-			if m == nil {
-				t.Fatal("standard install was not recognized")
-			}
+			require.NotNil(t, m, "standard install was not recognized")
 			for _, dir := range []string{filepath.Dir(config), filepath.Dir(m.metadata), filepath.Dir(filepath.Join(root, tc.managerPath))} {
-				if err := os.MkdirAll(dir, 0755); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(dir, 0755))
 			}
-			if err := os.Symlink("/bin/sh", m.shell); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Symlink("/bin/sh", m.shell))
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+tc.variant+"\n", 0644)
 			if tc.platform == "openwrt" {
 				firmware := "24.10.5"
@@ -576,9 +468,7 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				}
 				writeTreeFile(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='"+firmware+"'\n", 0644)
 			}
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
-				t.Fatalf("migration accepted an unchecked target: %v", err)
-			}
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrTarget, "migration accepted an unchecked target")
 			bootstrapStarts := 0
 			m.start = func(installState, releaseIdentity) error {
 				bootstrapStarts++
@@ -595,19 +485,14 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			}
 			assertUnavailable := func() {
 				t.Helper()
-				if got := m.Status(); got.Latest != "v0.5.0" || got.PackageMigrationAvailable || got.PackageMigrationUnsupported {
-					t.Fatalf("unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
-				}
-				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
-					t.Fatalf("migration accepted without eligible assets or local prerequisites: %v", err)
-				}
+				got := m.Status()
+				require.Equal(t, "v0.5.0", got.Latest, "unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
+				require.False(t, got.PackageMigrationAvailable, "unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
+				require.False(t, got.PackageMigrationUnsupported, "unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
+				require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable, "migration accepted without eligible assets or local prerequisites")
 				before := bootstrapStarts
-				if err := m.Start("v0.5.0", false); !errors.Is(err, ErrMigrationUnavailable) {
-					t.Fatalf("default update fell back to raw without eligible migration: %v", err)
-				}
-				if bootstrapStarts != before {
-					t.Fatal("default update launched raw bootstrap without eligible migration")
-				}
+				require.ErrorIs(t, m.Start("v0.5.0", false), ErrMigrationUnavailable, "default update fell back to raw without eligible migration")
+				require.Equal(t, before, bootstrapStarts, "default update launched raw bootstrap without eligible migration")
 			}
 			const cfg = "mode: redirect\n"
 			writeTreeFile(t, config, cfg, 0600)
@@ -623,130 +508,80 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			checkRelease(tc.signingAsset)
 			assertUnavailable()
 			checkRelease("package-install.sh", tc.signingAsset)
-			if err := os.Remove(config); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Remove(config))
 			assertUnavailable()
 			writeTreeFile(t, config+".elsewhere", cfg, 0600)
-			if err := os.Symlink(config+".elsewhere", config); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Symlink(config+".elsewhere", config))
 			assertUnavailable()
-			if err := os.Remove(config); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Remove(config))
 			writeTreeFile(t, config, cfg, 0600)
 			if tc.managerPath == "sbin/apk" {
 				// Neither the executable nor its parent may redirect the fallback.
 				path := filepath.Join(root, tc.managerPath)
 				replaceWithSymlink(t, path, "", 0755)
 				assertUnavailable()
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Remove(path))
 				writeTreeFile(t, path, "", 0755)
 				dir := filepath.Dir(path)
-				if err := os.Rename(dir, dir+".foreign"); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(dir+".foreign", dir); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Rename(dir, dir+".foreign"))
+				require.NoError(t, os.Symlink(dir+".foreign", dir))
 				assertUnavailable()
-				if err := os.Remove(dir); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(dir+".foreign", dir); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Remove(dir))
+				require.NoError(t, os.Rename(dir+".foreign", dir))
 			}
-			if got := m.Status(); !got.PackageMigrationAvailable {
-				t.Fatalf("not offering checked, eligible package migration: %+v", got)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30", MigrateToPackage: preferenceBool(false)}); err != nil {
-				t.Fatal(err)
-			}
-			if got := m.Status(); !got.PackageMigrationAvailable || got.Preferences.MigrateToPackage == nil ||
-				*got.Preferences.MigrateToPackage {
-				t.Fatalf("saved opt-out changed eligibility or preference: %+v", got)
-			}
-			if err := m.Start("v0.5.0", false); err != nil {
-				t.Fatal(err)
-			}
+			got := m.Status()
+			require.True(t, got.PackageMigrationAvailable, "not offering checked, eligible package migration: %+v", got)
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30", MigrateToPackage: preferenceBool(false)}))
+			got = m.Status()
+			require.True(t, got.PackageMigrationAvailable, "saved opt-out changed eligibility or preference: %+v", got)
+			require.NotNil(t, got.Preferences.MigrateToPackage, "saved opt-out changed eligibility or preference: %+v", got)
+			require.False(t, *got.Preferences.MigrateToPackage, "saved opt-out changed eligibility or preference: %+v", got)
+			require.NoError(t, m.Start("v0.5.0", false))
 			now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
 			m.scheduled(context.Background(), func() time.Time { return now })
-			if bootstrapStarts != 2 {
-				t.Fatalf("raw opt-out did not keep regular and scheduled updates raw: %d", bootstrapStarts)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:31", MigrateToPackage: preferenceBool(true)}); err != nil {
-				t.Fatal(err)
-			}
-			if err := m.Start("v0.5.0", false); err != nil {
-				t.Fatal(err)
-			}
+			require.Equal(t, 2, bootstrapStarts, "raw opt-out did not keep regular and scheduled updates raw")
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:31", MigrateToPackage: preferenceBool(true)}))
+			require.NoError(t, m.Start("v0.5.0", false))
 			awaitWorkerResult(t, m, "success", "v0.5.0")
 			args, err := os.ReadFile(filepath.Join(root, "migration-arguments"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want := tc.platform + "\n--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\n" + tc.variant + "\n"
 			if tc.variant == "lite" {
 				want += "--lite\n"
 			}
-			if string(args) != want {
-				t.Fatalf("default saved migration arguments = %q, want %q", args, want)
-			}
+			require.Equal(t, want, string(args), "default saved migration arguments")
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant other\n", 0644)
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrUnavailable) {
-				t.Fatalf("migration accepted an unsupported installed variant: %v", err)
-			}
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrUnavailable, "migration accepted an unsupported installed variant")
 			otherVariant := "full"
 			if otherVariant == tc.variant {
 				otherVariant = "lite"
 			}
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+otherVariant+"\n", 0644)
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
-				t.Fatalf("migration accepted a release checked for a different variant: %v", err)
-			}
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrTarget, "migration accepted a release checked for a different variant")
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+tc.variant+"\n", 0644)
 			for _, target := range []string{"v0.4.0", "v0.6.0", "https://other.invalid/release"} {
-				if err := m.MigrateToPackage(target); !errors.Is(err, ErrTarget) {
-					t.Fatalf("migration accepted a stale or untrusted target %q: %v", target, err)
-				}
+				require.ErrorIs(t, m.MigrateToPackage(target), ErrTarget, "migration accepted a stale or untrusted target %q", target)
 			}
 			for _, name := range []string{"migration-in-progress", "package-install-in-progress"} {
 				marker := filepath.Join(filepath.Dir(m.metadata), name)
-				if err := os.Symlink(marker+".missing", marker); err != nil {
-					t.Fatal(err)
-				}
-				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrBusy) {
-					t.Fatalf("migration accepted despite %s: %v", name, err)
-				}
-				if err := m.WithoutInstall(func() error {
-					t.Fatalf("maintenance ran despite %s", name)
+				require.NoError(t, os.Symlink(marker+".missing", marker))
+				require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrBusy, "migration accepted despite %s", name)
+				err := m.WithoutInstall(func() error {
+					require.FailNowf(t, "maintenance ran unexpectedly", "maintenance ran despite %s", name)
 					return nil
-				}); !errors.Is(err, ErrBusy) {
-					t.Fatalf("maintenance should be blocked by %s: %v", name, err)
-				}
-				if err := os.Remove(marker); err != nil {
-					t.Fatal(err)
-				}
+				})
+				require.ErrorIs(t, err, ErrBusy, "maintenance should be blocked by %s", name)
+				require.NoError(t, os.Remove(marker))
 			}
 
-			if err := m.MigrateToPackage("v0.5.0"); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, m.MigrateToPackage("v0.5.0"))
 			awaitWorkerResult(t, m, "success", "v0.5.0")
 			args, err = os.ReadFile(filepath.Join(root, "migration-arguments"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(args) != want {
-				t.Fatalf("package installer arguments = %q, want %q", args, want)
-			}
-			if saved, err := os.ReadFile(config); err != nil || string(saved) != cfg {
-				t.Fatalf("detached launch changed the retained configuration: %q, %v", saved, err)
-			}
+			require.NoError(t, err)
+			require.Equal(t, want, string(args), "package installer arguments")
+			saved, err := os.ReadFile(config)
+			require.NoError(t, err, "detached launch changed the retained configuration")
+			require.Equal(t, cfg, string(saved), "detached launch changed the retained configuration")
 		})
 	}
 }
@@ -757,18 +592,12 @@ func entwareTree(t *testing.T) (root, exe, config string) {
 	exe = filepath.Join(root, "bin/keenproxy")
 	config = filepath.Join(root, "etc/keenproxy/config.yaml")
 	service := filepath.Join(root, "etc/init.d/S99keenproxy")
-	if err := os.MkdirAll(filepath.Dir(exe), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(service), 0755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(exe), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(service), 0755))
 	writeTreeFile(t, exe, "", 0755)
 	writeTreeFile(t, service, "", 0755)
 	resolved, err := filepath.EvalSymlinks(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return root, resolved, config
 }
 
@@ -781,9 +610,7 @@ func openWrtTree(t *testing.T) (root, exe, config string) {
 		filepath.Dir(exe), filepath.Dir(config), filepath.Join(root, "etc/init.d"),
 		filepath.Join(root, "sbin"), filepath.Join(root, "bin"),
 	} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(dir, 0755))
 	}
 	writeTreeFile(t, exe, "", 0755)
 	writeTreeFile(t, filepath.Join(root, "etc/init.d/keenproxy"), "#!/bin/sh /etc/rc.common\n# KeenProxy OpenWrt service\nUSE_PROCD=1\n", 0755)
@@ -791,27 +618,19 @@ func openWrtTree(t *testing.T) (root, exe, config string) {
 	writeTreeFile(t, filepath.Join(root, "sbin/procd"), "", 0755)
 	writeTreeFile(t, filepath.Join(root, "etc/rc.common"), "#!/bin/sh\n", 0755)
 	resolved, err := filepath.EvalSymlinks(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return root, resolved, config
 }
 
 func writeTreeFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(body), mode); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(body), mode))
 }
 
 func replaceWithSymlink(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 	other := path + ".foreign"
 	writeTreeFile(t, other, body, mode)
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(other, path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Symlink(other, path))
 }

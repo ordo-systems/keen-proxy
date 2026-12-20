@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPackageMarkerStateRegression(t *testing.T) {
@@ -35,22 +37,16 @@ func TestPackageMarkerStateRegression(t *testing.T) {
 			dir := t.TempDir()
 			write := func(name, contents string) {
 				t.Helper()
-				if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600))
 			}
 			write("release", "current v1.2.3\nvariant full\n")
 			const owner = "package-owner"
 			switch tt.ownerMode {
 			case os.ModeDir:
-				if err := os.Mkdir(filepath.Join(dir, owner), 0700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Mkdir(filepath.Join(dir, owner), 0700))
 			case os.ModeSymlink:
 				write("owner-target", tt.owner)
-				if err := os.Symlink("owner-target", filepath.Join(dir, owner)); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Symlink("owner-target", filepath.Join(dir, owner)))
 			default:
 				if tt.owner != "" {
 					write(owner, tt.owner)
@@ -63,17 +59,15 @@ func TestPackageMarkerStateRegression(t *testing.T) {
 			if tt.lookupError {
 				// A self-referential link in the parent path fails lookup
 				// without depending on the test process's permissions.
-				if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Symlink("loop", filepath.Join(dir, "loop")))
 				metadata = filepath.Join(dir, "loop", "release")
 			}
 			m := &Manager{prefix: dir, dir: dir, metadata: metadata}
 			managed, pending, blocked := m.packageState()
 			wantPending := tt.transaction != "" || tt.lookupError
-			if managed != tt.managed || pending != wantPending || blocked != tt.blocked {
-				t.Fatalf("package state = (%t, %t, %v), want (%t, %t, %v)", managed, pending, blocked, tt.managed, wantPending, tt.blocked)
-			}
+			require.Equal(t, tt.managed, managed, "package state managed")
+			require.Equal(t, wantPending, pending, "package state pending")
+			require.Equal(t, tt.blocked, blocked, "package state blocked")
 		})
 	}
 }
@@ -82,12 +76,10 @@ func TestPackageMarkerStateWithoutMetadataRegression(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	// A marker in the working directory is unrelated to an unconfigured manager.
-	if err := os.WriteFile("package-owner", []byte("keenproxy\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile("package-owner", []byte("keenproxy\n"), 0600))
 	m := &Manager{prefix: dir, dir: dir}
 	managed, pending, blocked := m.packageState()
-	if managed || pending || blocked != nil {
-		t.Fatalf("package state without metadata = (%t, %t, %v), want (false, false, nil)", managed, pending, blocked)
-	}
+	require.False(t, managed, "package state without metadata managed")
+	require.False(t, pending, "package state without metadata pending")
+	require.NoError(t, blocked, "package state without metadata blocked")
 }

@@ -1,10 +1,10 @@
 package compile
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGroupRuleSetsPreserveDeclarationAndRoutingOrder(t *testing.T) {
@@ -93,9 +93,7 @@ func TestGroupRuleSetsPreserveDeclarationAndRoutingOrder(t *testing.T) {
 	assertGroupRuleSetOutput(t, "global block matches", block, wantBlock)
 	assertGroupRuleSetOutput(t, "split-route matches", routed, wantRouted)
 	assertGroupRuleSetOutput(t, "geo request lists", geo, wantGeo)
-	if !reflect.DeepEqual(cfg, input()) {
-		t.Fatal("group compilation changed the input")
-	}
+	require.Equal(t, input(), cfg, "group compilation changed the input")
 
 	// Both compilation and downstream consumers may reorder the output they
 	// own without changing persisted selectors or another group's matches.
@@ -107,9 +105,7 @@ func TestGroupRuleSetsPreserveDeclarationAndRoutingOrder(t *testing.T) {
 	geo.categories[0] = "EDITED"
 	assertGroupRuleSetOutput(t, "duplicate group's DNS match after output edit", routed[4], wantRouted[4])
 	assertGroupRuleSetOutput(t, "duplicate group's native match after output edit", routed[8], wantRouted[8])
-	if !reflect.DeepEqual(cfg, input()) {
-		t.Fatal("editing compiled selectors changed the input")
-	}
+	require.Equal(t, input(), cfg, "editing compiled selectors changed the input")
 }
 
 func TestGroupRuleSetsCompileOnlyEligibleCompleteUDPSelectors(t *testing.T) {
@@ -141,7 +137,5 @@ func TestGroupRuleSetsCompileOnlyEligibleCompleteUDPSelectors(t *testing.T) {
 
 func assertGroupRuleSetOutput(t *testing.T, what string, got, want any) {
 	t.Helper()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("%s = %#v\nwant %#v", what, got, want)
-	}
+	require.Equal(t, want, got, "%s", what)
 }

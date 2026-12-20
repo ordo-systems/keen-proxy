@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"reflect"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -14,18 +13,14 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDownloadRouteAndChangeDetection(t *testing.T) {
-	if got := DownloadRouteID(nil); got != "" {
-		t.Fatalf("DownloadRouteID(nil) = %q; want empty", got)
-	}
-	if got := DownloadRouteID(&model.Config{GeoIP: model.GeoIP{DownloadVia: model.TargetDirect}}); got != "" {
-		t.Fatalf("DownloadRouteID(direct) = %q; want empty", got)
-	}
-	if got := DownloadRouteID(&model.Config{GeoIP: model.GeoIP{DownloadVia: "wg0"}}); got != "wg0" {
-		t.Fatalf("DownloadRouteID(wg0) = %q; want wg0", got)
-	}
+	require.Empty(t, DownloadRouteID(nil), "DownloadRouteID(nil)")
+	require.Empty(t, DownloadRouteID(&model.Config{GeoIP: model.GeoIP{DownloadVia: model.TargetDirect}}), "DownloadRouteID(direct)")
+	require.Equal(t, "wg0", DownloadRouteID(&model.Config{GeoIP: model.GeoIP{DownloadVia: "wg0"}}), "DownloadRouteID(wg0)")
 
 	base := func(name, key string) *model.Config {
 		return &model.Config{
@@ -53,26 +48,18 @@ func TestDownloadRouteAndChangeDetection(t *testing.T) {
 	renamed := base("Renamed", "secret-1")
 	renamed.GeoIP.Databases[0], renamed.GeoIP.Databases[1] = renamed.GeoIP.Databases[1], renamed.GeoIP.Databases[0]
 	renamed.GeoIP.Databases[0].Enabled = true
-	if DownloadChanged(prev, renamed) {
-		t.Fatal("display rename and database order/enablement should not trigger download change")
-	}
+	require.False(t, DownloadChanged(prev, renamed), "display rename and database order/enablement should not trigger download change")
 
 	rotated := base("Primary", "secret-2")
-	if !DownloadChanged(prev, rotated) {
-		t.Fatal("connection credential change was not detected")
-	}
+	require.True(t, DownloadChanged(prev, rotated), "connection credential change was not detected")
 
 	bootstrapChanged := base("Primary", "secret-1")
 	bootstrapChanged.DNS.Bootstrap["dns.example"] = "192.0.2.54"
-	if !DownloadChanged(prev, bootstrapChanged) {
-		t.Fatal("DNS bootstrap change was not detected")
-	}
+	require.True(t, DownloadChanged(prev, bootstrapChanged), "DNS bootstrap change was not detected")
 
 	urlChanged := base("Primary", "secret-1")
 	urlChanged.GeoIP.Databases[0].URL = "https://geo.example/two.mmdb"
-	if !DownloadChanged(prev, urlChanged) {
-		t.Fatal("database URL change was not detected")
-	}
+	require.True(t, DownloadChanged(prev, urlChanged), "database URL change was not detected")
 }
 
 func TestDownloadChangedSubscription(t *testing.T) {
@@ -214,27 +201,17 @@ func TestDownloadChangedSubscription(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prev, next := subCfg(), subCfg()
 			tc.edit(next)
-			if got := DownloadChanged(prev, next); got != tc.want {
-				t.Fatalf("DownloadChanged = %t; want %t", got, tc.want)
-			}
+			require.Equal(t, tc.want, DownloadChanged(prev, next), "DownloadChanged")
 		})
 	}
 }
 
 func TestDialableIPAndDNSConfig(t *testing.T) {
-	if !DialableIP(netip.MustParseAddr("192.0.2.1"), true) {
-		t.Fatal("global IPv4 should be dialable when bound")
-	}
-	if !DialableIP(netip.MustParseAddr("127.0.0.1"), false) {
-		t.Fatal("loopback should be dialable when unbound")
-	}
-	if DialableIP(netip.MustParseAddr("127.0.0.1"), true) {
-		t.Fatal("loopback must be rejected when bound")
-	}
+	require.True(t, DialableIP(netip.MustParseAddr("192.0.2.1"), true), "global IPv4 should be dialable when bound")
+	require.True(t, DialableIP(netip.MustParseAddr("127.0.0.1"), false), "loopback should be dialable when unbound")
+	require.False(t, DialableIP(netip.MustParseAddr("127.0.0.1"), true), "loopback must be rejected when bound")
 	for _, raw := range []string{"0.0.0.0", "::", "224.0.0.1", "ff02::1", "fe80::1%eth0"} {
-		if DialableIP(netip.MustParseAddr(raw), false) {
-			t.Errorf("non-unicast or zoned address %s should be rejected", raw)
-		}
+		assert.False(t, DialableIP(netip.MustParseAddr(raw), false), "non-unicast or zoned address %s should be rejected", raw)
 	}
 
 	cfg := DNSConfig(model.DNS{
@@ -250,9 +227,10 @@ func TestDialableIPAndDNSConfig(t *testing.T) {
 			"loopback.example": "127.0.0.1",
 		},
 	}, true)
-	if len(cfg.Upstreams) != 2 || cfg.Upstreams[0].Host != "pinned.example" || cfg.Upstreams[1].Host != "2001:db8::1" || !cfg.RequireBootstrap {
-		t.Fatalf("unexpected filtered DNS upstreams: %+v", cfg.Upstreams)
-	}
+	require.Len(t, cfg.Upstreams, 2, "unexpected filtered DNS upstreams: %+v", cfg.Upstreams)
+	require.Equal(t, "pinned.example", cfg.Upstreams[0].Host, "unexpected filtered DNS upstreams: %+v", cfg.Upstreams)
+	require.Equal(t, "2001:db8::1", cfg.Upstreams[1].Host, "unexpected filtered DNS upstreams: %+v", cfg.Upstreams)
+	require.True(t, cfg.RequireBootstrap, "unexpected filtered DNS upstreams: %+v", cfg.Upstreams)
 }
 
 func TestUsableDNSAnswerAndAnswerIPs(t *testing.T) {
@@ -261,19 +239,13 @@ func TestUsableDNSAnswerAndAnswerIPs(t *testing.T) {
 		MsgHdr:   dns.MsgHdr{Rcode: dns.RcodeSuccess},
 		Question: []dns.Question{q},
 	}
-	if !UsableDNSAnswer(q, okMsg) {
-		t.Fatal("valid DNS response rejected")
-	}
+	require.True(t, UsableDNSAnswer(q, okMsg), "valid DNS response rejected")
 	trunc := okMsg.Copy()
 	trunc.Truncated = true
-	if UsableDNSAnswer(q, trunc) {
-		t.Fatal("truncated DNS response accepted")
-	}
+	require.False(t, UsableDNSAnswer(q, trunc), "truncated DNS response accepted")
 	servfail := okMsg.Copy()
 	servfail.Rcode = dns.RcodeServerFailure
-	if UsableDNSAnswer(q, servfail) {
-		t.Fatal("SERVFAIL DNS response accepted")
-	}
+	require.False(t, UsableDNSAnswer(q, servfail), "SERVFAIL DNS response accepted")
 
 	answer := []dns.RR{
 		&dns.CNAME{Hdr: dns.RR_Header{Name: "geo.example.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: "cdn.example."},
@@ -283,9 +255,7 @@ func TestUsableDNSAnswerAndAnswerIPs(t *testing.T) {
 		&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.", Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP("192.0.2.2").To4()},
 	}
 	want := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
-	if got := AnswerIPs(q, answer); !reflect.DeepEqual(got, want) {
-		t.Fatalf("AnswerIPs = %v; want %v", got, want)
-	}
+	require.Equal(t, want, AnswerIPs(q, answer))
 }
 
 type stubRoundTripper struct{}
@@ -297,9 +267,8 @@ func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 func TestNewDirectClientAndDialIP(t *testing.T) {
 	custom := &http.Client{Transport: stubRoundTripper{}}
 	got, closeFn := NewDirectClient(t.Context(), custom)
-	if got != custom || closeFn != nil {
-		t.Fatalf("nonstandard transport should pass through unchanged: got=%p closeFnNonNil=%t", got, closeFn != nil)
-	}
+	require.Same(t, custom, got, "nonstandard transport should pass through unchanged")
+	require.Nil(t, closeFn, "nonstandard transport should pass through unchanged")
 
 	lifetime, cancelLifetime := context.WithCancelCause(t.Context())
 	cause := errors.New("route superseded")
@@ -308,19 +277,15 @@ func TestNewDirectClientAndDialIP(t *testing.T) {
 	scoped, closeScoped := NewDirectClient(lifetime, std)
 	defer closeScoped()
 	tr := scoped.Transport.(*http.Transport)
-	if _, err := tr.DialContext(t.Context(), "tcp", "192.0.2.1:443"); !errors.Is(err, cause) {
-		t.Fatalf("canceled lifetime dial = %v; want %v", err, cause)
-	}
+	_, err := tr.DialContext(t.Context(), "tcp", "192.0.2.1:443")
+	require.ErrorIs(t, err, cause, "canceled lifetime dial")
 
-	if _, err := DialIP(t.Context(), t.Context(), t.Context(), stubOutbound{}, false, netip.MustParseAddr("192.0.2.1"), 0); !errors.Is(err, geoip.ErrRouteDestination) {
-		t.Fatalf("port 0 dial = %v; want ErrRouteDestination", err)
-	}
-	if _, err := DialIP(t.Context(), t.Context(), t.Context(), stubOutbound{}, true, netip.MustParseAddr("127.0.0.1"), 443); !errors.Is(err, geoip.ErrRouteDestination) {
-		t.Fatalf("bound loopback dial = %v; want ErrRouteDestination", err)
-	}
-	if _, err := DialIP(t.Context(), lifetime, t.Context(), stubOutbound{}, false, netip.MustParseAddr("192.0.2.1"), 443); !errors.Is(err, cause) {
-		t.Fatalf("canceled lifetime DialIP = %v; want %v", err, cause)
-	}
+	_, err = DialIP(t.Context(), t.Context(), t.Context(), stubOutbound{}, false, netip.MustParseAddr("192.0.2.1"), 0)
+	require.ErrorIs(t, err, geoip.ErrRouteDestination, "port 0 dial")
+	_, err = DialIP(t.Context(), t.Context(), t.Context(), stubOutbound{}, true, netip.MustParseAddr("127.0.0.1"), 443)
+	require.ErrorIs(t, err, geoip.ErrRouteDestination, "bound loopback dial")
+	_, err = DialIP(t.Context(), lifetime, t.Context(), stubOutbound{}, false, netip.MustParseAddr("192.0.2.1"), 443)
+	require.ErrorIs(t, err, cause, "canceled lifetime DialIP")
 }
 
 type stubOutbound struct {

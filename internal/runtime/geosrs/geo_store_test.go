@@ -11,41 +11,28 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGeoSourceKindAndOpenError(t *testing.T) {
 	urlDB := model.GeoIPDatabase{ID: "custom", URL: "https://geo.example/db.mmdb"}
-	if src := GeoSource(urlDB); src == nil {
-		t.Fatal("URL database should have a source")
-	}
+	require.NotNil(t, GeoSource(urlDB), "URL database should have a source")
 	localDB := model.GeoIPDatabase{ID: "local", File: "/synthetic/local.mmdb"}
-	if src := GeoSource(localDB); src != nil {
-		t.Fatalf("local database source = %v; want nil", src)
-	}
-	if got := GeoKind(model.GeoIPDatabase{}); got != geoip.KindCountry {
-		t.Fatalf("GeoKind(default) = %q; want %q", got, geoip.KindCountry)
-	}
-	if got := GeoKind(model.GeoIPDatabase{Kind: model.GeoIPKindCategory}); got != geoip.KindCategory {
-		t.Fatalf("GeoKind(category) = %q; want %q", got, geoip.KindCategory)
-	}
-	if got := GeoOpenError(urlDB, fs.ErrNotExist); got != "database not downloaded yet" {
-		t.Fatalf("GeoOpenError(missing remote) = %q", got)
-	}
-	if got := GeoOpenError(localDB, geoip.ErrInvalidTree); !strings.HasPrefix(got, "database failed validation: ") {
-		t.Fatalf("GeoOpenError(invalid tree) = %q", got)
-	}
-	if got := GeoOpenError(localDB, errors.New("boom")); got != "database failed to open: boom" {
-		t.Fatalf("GeoOpenError(generic) = %q", got)
-	}
+	require.Nil(t, GeoSource(localDB), "local database source")
+	require.Equal(t, geoip.KindCountry, GeoKind(model.GeoIPDatabase{}), "GeoKind(default)")
+	require.Equal(t, geoip.KindCategory, GeoKind(model.GeoIPDatabase{Kind: model.GeoIPKindCategory}), "GeoKind(category)")
+	require.Equal(t, "database not downloaded yet", GeoOpenError(urlDB, fs.ErrNotExist), "GeoOpenError(missing remote)")
+	got := GeoOpenError(localDB, geoip.ErrInvalidTree)
+	require.True(t, strings.HasPrefix(got, "database failed validation: "), "GeoOpenError(invalid tree) = %q", got)
+	require.Equal(t, "database failed to open: boom", GeoOpenError(localDB, errors.New("boom")), "GeoOpenError(generic)")
 }
 
 func TestAdoptLegacyGeoAndPruneGeo(t *testing.T) {
 	dir := t.TempDir()
 	store := &geoip.Store{Dir: dir}
 	legacy := LegacyGeoPath(dir)
-	if err := geoiptest.WriteTestDB(legacy, map[string]string{"192.0.2.0/24": "FI"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(legacy, map[string]string{"192.0.2.0/24": "FI"}))
 
 	dbs := []model.GeoIPDatabase{
 		{ID: "disabled", URL: "https://geo.example/a.mmdb", Enabled: false},
@@ -53,44 +40,31 @@ func TestAdoptLegacyGeoAndPruneGeo(t *testing.T) {
 		{ID: "primary", URL: "https://geo.example/p.mmdb", Enabled: true},
 	}
 	id, err := AdoptLegacyGeo(store, dbs)
-	if err != nil || id != "primary" {
-		t.Fatalf("AdoptLegacyGeo = (%q, %v); want (primary, nil)", id, err)
-	}
-	if _, err := os.Stat(store.Path("primary")); err != nil {
-		t.Fatalf("migrated file missing: %v", err)
-	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy file still present after migration: %v", err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "primary", id)
+	_, err = os.Stat(store.Path("primary"))
+	require.NoError(t, err, "migrated file missing")
+	_, err = os.Stat(legacy)
+	require.ErrorIs(t, err, os.ErrNotExist, "legacy file still present after migration")
 
 	// PruneGeo retains configured IDs and any local file pointing inside store.Dir, while deleting managed orphans and unused legacy.
 	for _, id := range []string{"orphan", "shared"} {
-		if err := os.WriteFile(store.Path(id), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(store.Path(id), []byte("x"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, id+".json"), []byte("{}"), 0o600))
 	}
-	if err := os.WriteFile(legacy, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(legacy, []byte("x"), 0o600))
 	PruneGeo(store, []model.GeoIPDatabase{
 		{ID: "primary", URL: "https://geo.example/p.mmdb", Enabled: true},
 		{ID: "local-ref", File: filepath.Join(dir, "shared.mmdb"), Enabled: true},
 	})
-	if _, err := os.Stat(store.Path("orphan")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("orphan database was not pruned: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "orphan.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("orphan state file was not pruned: %v", err)
-	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("unreferenced legacy database was not pruned: %v", err)
-	}
+	_, err = os.Stat(store.Path("orphan"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "orphan database was not pruned")
+	_, err = os.Stat(filepath.Join(dir, "orphan.json"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "orphan state file was not pruned")
+	_, err = os.Stat(legacy)
+	assert.ErrorIs(t, err, os.ErrNotExist, "unreferenced legacy database was not pruned")
 	for _, keep := range []string{"primary", "shared"} {
-		if _, err := os.Stat(store.Path(keep)); err != nil {
-			t.Errorf("expected %s to remain after prune: %v", keep, err)
-		}
+		_, err := os.Stat(store.Path(keep))
+		assert.NoError(t, err, "expected %s to remain after prune", keep)
 	}
 }

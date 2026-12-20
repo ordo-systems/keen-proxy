@@ -5,7 +5,6 @@ package update
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/tools"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,9 +58,7 @@ func TestPackageDefaultPostLockRevalidation(t *testing.T) {
 			}
 			m := &Manager{dir: dir, prefix: dir, metadata: metadata}
 			current := m.installed()
-			if current != (installState{Current: "v0.4.0", Variant: "full"}) {
-				t.Fatalf("installed fixture = %+v", current)
-			}
+			require.Equal(t, installState{Current: "v0.4.0", Variant: "full"}, current, "installed fixture")
 			if tc.newMetadata != "" {
 				writeTreeFile(t, metadata, tc.newMetadata, 0644)
 			}
@@ -72,17 +70,13 @@ func TestPackageDefaultPostLockRevalidation(t *testing.T) {
 				target.variant = tc.targetVariant
 			}
 			err := m.startWorkerMode(current, target, nil, tc.mode)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("startWorkerMode(%d) = %v, want %v", tc.mode, err, tc.want)
-			}
-			if raw, readErr := os.ReadFile(job); readErr != nil || string(raw) != "success v0.4.0\n" {
-				t.Fatalf("job changed after rejection: %q, %v", raw, readErr)
-			}
-			if f, lockErr := m.lock(unix.LOCK_SH); lockErr != nil {
-				t.Fatalf("worker lock was not released: %v", lockErr)
-			} else {
-				f.Close()
-			}
+			require.ErrorIs(t, err, tc.want, "startWorkerMode(%d)", tc.mode)
+			raw, readErr := os.ReadFile(job)
+			require.NoError(t, readErr, "job changed after rejection")
+			require.Equal(t, "success v0.4.0\n", string(raw), "job changed after rejection")
+			f, lockErr := m.lock(unix.LOCK_SH)
+			require.NoError(t, lockErr, "worker lock was not released")
+			f.Close()
 		})
 	}
 }
@@ -94,17 +88,11 @@ func setupPackageDefaultWorkerFixture(t *testing.T, variant string, optOut bool)
 	writeTreeFile(t, filepath.Join(root, "etc/init.d/S99keenproxy"),
 		"# KeenProxy Entware service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
 	m := newEntware(root, exe, config, "arm64", slog.Default())
-	if m == nil {
-		t.Fatal("standard Entware installation was not recognized")
-	}
+	require.NotNil(t, m, "standard Entware installation was not recognized")
 	for _, dir := range []string{filepath.Dir(config), filepath.Dir(m.metadata), filepath.Join(root, "bin")} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(dir, 0755))
 	}
-	if err := os.Symlink("/bin/sh", m.shell); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink("/bin/sh", m.shell))
 	writeTreeFile(t, config, "mode: redirect\n", 0600)
 	writeTreeFile(t, m.metadata, "current v0.4.0\nprevious v0.3.0\nvariant "+variant+"\n", 0644)
 	writeTreeFile(t, filepath.Join(root, "bin/opkg"), "", 0755)
@@ -148,29 +136,22 @@ func mockPackageDefaultRelease(m *Manager, body string) {
 func readPackageDefaultWorkerArgs(t *testing.T, root, name string) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(root, name))
-	if err != nil {
-		t.Fatalf("read %s: %v", name, err)
-	}
+	require.NoError(t, err, "read %s", name)
 	return string(raw)
 }
 
 func assertPackageDefaultWorkerAbsent(t *testing.T, root, name string) {
 	t.Helper()
-	if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("%s exists unexpectedly: %v", name, err)
-	}
+	_, err := os.Stat(filepath.Join(root, name))
+	require.ErrorIs(t, err, os.ErrNotExist, "%s exists unexpectedly", name)
 }
 
 func readPackageDefaultPreferencesJSON(t *testing.T, m *Manager) (map[string]any, string) {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(m.dir, "preferences.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		t.Fatalf("decode preferences %q: %v", raw, err)
-	}
+	require.NoError(t, json.Unmarshal(raw, &fields), "decode preferences %q", raw)
 	return fields, string(raw)
 }
 
@@ -180,39 +161,25 @@ func TestPackageDefaultWorkerChoiceDispatch(t *testing.T) {
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
 		m.Check(context.Background(), true)
-		if status := m.Status(); !status.PackageMigrationAvailable {
-			t.Fatalf("eligible package migration was not offered: %+v", status)
-		}
-		if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.Start("v0.5.0", false); err != nil {
-			t.Fatalf("saved opt-out manual raw update: %v", err)
-		}
+		status := m.Status()
+		require.True(t, status.PackageMigrationAvailable, "eligible package migration was not offered: %+v", status)
+		require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
+		require.NoError(t, m.Start("v0.5.0", false), "saved opt-out manual raw update")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const rawArgs = "--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n--no-pkg-install\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != rawArgs {
-			t.Fatalf("manual raw args = %q, want %q", got, rawArgs)
-		}
+		require.Equal(t, rawArgs, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "manual raw args")
 		assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
-		if err := os.Remove(filepath.Join(m.dir, "job")); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(filepath.Join(m.dir, "job")))
 		now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-		if m.scheduled(context.Background(), func() time.Time { return now }) {
-			t.Fatal("saved opt-out scheduled raw update requested busy retry")
-		}
+		require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "saved opt-out scheduled raw update requested busy retry")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
-		if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != rawArgs {
-			t.Fatalf("scheduled raw args = %q, want %q", got, rawArgs)
-		}
-		if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-			t.Fatalf("raw updates changed opt-out marker: %q %t %v", marker, exists, err)
-		}
+		require.Equal(t, rawArgs, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "scheduled raw args")
+		marker, exists, err := markerContents(t, m)
+		require.NoError(t, err, "raw updates changed opt-out marker")
+		require.True(t, exists, "raw updates changed opt-out marker")
+		require.Equal(t, "1\n", marker, "raw updates changed opt-out marker")
 		fields, rawPrefs := readPackageDefaultPreferencesJSON(t, m)
-		if fields["attempt_date"] != now.Format(time.DateOnly) {
-			t.Fatalf("scheduled raw attempt_date = %v in %s", fields["attempt_date"], rawPrefs)
-		}
+		require.Equal(t, now.Format(time.DateOnly), fields["attempt_date"], "scheduled raw attempt_date in %s", rawPrefs)
 	})
 
 	t.Run("explicit_true_override_with_saved_opt_out", func(t *testing.T) {
@@ -220,18 +187,15 @@ func TestPackageDefaultWorkerChoiceDispatch(t *testing.T) {
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("lite", "package-install.sh", "keenproxy.pem"))
 		m.Check(context.Background(), true)
-		if err := m.Install("v0.5.0", false, preferenceBool(true)); err != nil {
-			t.Fatalf("explicit migration override: %v", err)
-		}
+		require.NoError(t, m.Install("v0.5.0", false, preferenceBool(true)), "explicit migration override")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const want = "--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nlite\n--lite\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "package-arguments"); got != want {
-			t.Fatalf("explicit migration args = %q, want %q", got, want)
-		}
+		require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "package-arguments"), "explicit migration args")
 		assertPackageDefaultWorkerAbsent(t, root, "raw-arguments")
-		if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-			t.Fatalf("explicit migration changed saved opt-out: %q %t %v", marker, exists, err)
-		}
+		marker, exists, err := markerContents(t, m)
+		require.NoError(t, err, "explicit migration changed saved opt-out")
+		require.True(t, exists, "explicit migration changed saved opt-out")
+		require.Equal(t, "1\n", marker, "explicit migration changed saved opt-out")
 	})
 
 	t.Run("explicit_false_with_eligible_assets", func(t *testing.T) {
@@ -239,18 +203,14 @@ func TestPackageDefaultWorkerChoiceDispatch(t *testing.T) {
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
 		m.Check(context.Background(), true)
-		if err := m.Install("v0.5.0", false, preferenceBool(false)); err != nil {
-			t.Fatalf("explicit raw choice with eligible assets: %v", err)
-		}
+		require.NoError(t, m.Install("v0.5.0", false, preferenceBool(false)), "explicit raw choice with eligible assets")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const want = "--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n--no-pkg-install\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != want {
-			t.Fatalf("explicit raw args = %q, want %q", got, want)
-		}
+		require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "explicit raw args")
 		assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
-		if _, exists, err := markerContents(t, m); err != nil || exists {
-			t.Fatalf("explicit raw choice persisted marker: %t %v", exists, err)
-		}
+		_, exists, err := markerContents(t, m)
+		require.NoError(t, err, "explicit raw choice persisted marker")
+		require.False(t, exists, "explicit raw choice persisted marker")
 	})
 
 	t.Run("default_preference_migrates_without_marker", func(t *testing.T) {
@@ -258,108 +218,79 @@ func TestPackageDefaultWorkerChoiceDispatch(t *testing.T) {
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
 		m.Check(context.Background(), true)
-		if err := m.Start("v0.5.0", false); err != nil {
-			t.Fatalf("default migration update: %v", err)
-		}
+		require.NoError(t, m.Start("v0.5.0", false), "default migration update")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const want = "--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "package-arguments"); got != want {
-			t.Fatalf("default migration args = %q, want %q", got, want)
-		}
+		require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "package-arguments"), "default migration args")
 		assertPackageDefaultWorkerAbsent(t, root, "raw-arguments")
-		if _, exists, err := markerContents(t, m); err != nil || exists {
-			t.Fatalf("default migration created marker: %t %v", exists, err)
-		}
+		_, exists, err := markerContents(t, m)
+		require.NoError(t, err, "default migration created marker")
+		require.False(t, exists, "default migration created marker")
 	})
 
 	t.Run("scheduled_default_migration_without_panel", func(t *testing.T) {
 		m, root := setupPackageDefaultWorkerFixture(t, "full", false)
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
-		if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
 		now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-		if m.scheduled(context.Background(), func() time.Time { return now }) {
-			t.Fatal("scheduled default migration requested busy retry")
-		}
+		require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "scheduled default migration requested busy retry")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const want = "--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "package-arguments"); got != want {
-			t.Fatalf("scheduled migration args = %q, want %q", got, want)
-		}
+		require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "package-arguments"), "scheduled migration args")
 		assertPackageDefaultWorkerAbsent(t, root, "raw-arguments")
-		if _, exists, err := markerContents(t, m); err != nil || exists {
-			t.Fatalf("scheduled migration changed marker: %t %v", exists, err)
-		}
+		_, exists, err := markerContents(t, m)
+		require.NoError(t, err, "scheduled migration changed marker")
+		require.False(t, exists, "scheduled migration changed marker")
 		fields, rawPrefs := readPackageDefaultPreferencesJSON(t, m)
-		if fields["attempt_date"] != now.Format(time.DateOnly) {
-			t.Fatalf("scheduled migration attempt_date = %v in %s", fields["attempt_date"], rawPrefs)
-		}
-		if _, duplicated := fields["migrate_to_package"]; duplicated {
-			t.Fatalf("preferences duplicated migration state: %s", rawPrefs)
-		}
+		require.Equal(t, now.Format(time.DateOnly), fields["attempt_date"], "scheduled migration attempt_date in %s", rawPrefs)
+		require.NotContains(t, fields, "migrate_to_package", "preferences duplicated migration state: %s", rawPrefs)
 	})
 
 	t.Run("scheduled_saved_opt_out_raw_args", func(t *testing.T) {
 		m, root := setupPackageDefaultWorkerFixture(t, "lite", true)
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("lite", "package-install.sh", "keenproxy.pem"))
-		if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
 		now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-		if m.scheduled(context.Background(), func() time.Time { return now }) {
-			t.Fatal("scheduled opt-out raw update requested busy retry")
-		}
+		require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "scheduled opt-out raw update requested busy retry")
 		awaitWorkerResult(t, m, "success", "v0.5.0")
 		const want = "--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nlite\n--no-pkg-install\n--lite\n"
-		if got := readPackageDefaultWorkerArgs(t, root, "raw-arguments"); got != want {
-			t.Fatalf("scheduled opt-out raw args = %q, want %q", got, want)
-		}
+		require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "raw-arguments"), "scheduled opt-out raw args")
 		assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
-		if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-			t.Fatalf("scheduled raw changed marker: %q %t %v", marker, exists, err)
-		}
+		marker, exists, err := markerContents(t, m)
+		require.NoError(t, err, "scheduled raw changed marker")
+		require.True(t, exists, "scheduled raw changed marker")
+		require.Equal(t, "1\n", marker, "scheduled raw changed marker")
 		fields, rawPrefs := readPackageDefaultPreferencesJSON(t, m)
-		if fields["attempt_date"] != now.Format(time.DateOnly) {
-			t.Fatalf("scheduled raw attempt_date = %v in %s", fields["attempt_date"], rawPrefs)
-		}
+		require.Equal(t, now.Format(time.DateOnly), fields["attempt_date"], "scheduled raw attempt_date in %s", rawPrefs)
 	})
 
 	t.Run("scheduled_ineligible_no_worker", func(t *testing.T) {
 		m, root := setupPackageDefaultWorkerFixture(t, "full", false)
 		stubPackageDefaultInstallers(t)
 		mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full"))
-		if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}))
 		now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-		if m.scheduled(context.Background(), func() time.Time { return now }) {
-			t.Fatal("ineligible scheduled update requested busy retry")
-		}
+		require.False(t, m.scheduled(context.Background(), func() time.Time { return now }), "ineligible scheduled update requested busy retry")
 		assertPackageDefaultWorkerAbsent(t, root, "raw-arguments")
 		assertPackageDefaultWorkerAbsent(t, root, "package-arguments")
 		assertPackageDefaultWorkerAbsent(t, m.dir, "job")
-		if status := m.Status(); status.Latest != "v0.5.0" || status.PackageMigrationAvailable {
-			t.Fatalf("scheduled check did not prove ineligible release: %+v", status)
-		}
-		if _, exists, err := markerContents(t, m); err != nil || exists {
-			t.Fatalf("ineligible scheduled update changed marker: %t %v", exists, err)
-		}
+		status := m.Status()
+		require.Equal(t, "v0.5.0", status.Latest, "scheduled check did not prove ineligible release: %+v", status)
+		require.False(t, status.PackageMigrationAvailable, "scheduled check did not prove ineligible release: %+v", status)
+		_, exists, err := markerContents(t, m)
+		require.NoError(t, err, "ineligible scheduled update changed marker")
+		require.False(t, exists, "ineligible scheduled update changed marker")
 		fields, rawPrefs := readPackageDefaultPreferencesJSON(t, m)
-		if fields["attempt_date"] != now.Format(time.DateOnly) {
-			t.Fatalf("ineligible scheduled attempt_date = %v in %s", fields["attempt_date"], rawPrefs)
-		}
+		require.Equal(t, now.Format(time.DateOnly), fields["attempt_date"], "ineligible scheduled attempt_date in %s", rawPrefs)
 	})
 }
 
 func TestPackageDefaultSetPreferencesBlockedDuringWorkerPreflight(t *testing.T) {
 	m, root := setupPackageDefaultWorkerFixture(t, "full", true)
 	gate := filepath.Join(root, "preflight-gate")
-	if err := unix.Mkfifo(gate, 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, unix.Mkfifo(gate, 0600))
 	oldInstaller := tools.PackageInstall
 	tools.PackageInstall = []byte(`
 read release < "$KEENPROXY_PREFIX/preflight-gate" || exit 1
@@ -371,59 +302,48 @@ printf '%s\n' "$@" > "$KEENPROXY_PREFIX/migration-arguments"
 
 	mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
 	m.Check(context.Background(), true)
-	if status := m.Status(); !status.PackageMigrationAvailable {
-		t.Fatalf("eligible package migration is not offered: %+v", status)
-	}
-	if err := m.Install("v0.5.0", false, preferenceBool(true)); err != nil {
-		t.Fatalf("explicit migration did not start: %v", err)
-	}
+	status := m.Status()
+	require.True(t, status.PackageMigrationAvailable, "eligible package migration is not offered: %+v", status)
+	require.NoError(t, m.Install("v0.5.0", false, preferenceBool(true)), "explicit migration did not start")
 	// The worker holds job.lock throughout preflight, before any package transaction marker exists.
 	managed, pending, blocked := m.packageState()
-	if managed || pending || blocked != nil {
-		t.Fatalf("preflight package state = (%t, %t, %v), want no marker block", managed, pending, blocked)
-	}
+	require.False(t, managed, "preflight package state want no marker block")
+	require.False(t, pending, "preflight package state want no marker block")
+	require.NoError(t, blocked, "preflight package state want no marker block")
 	for _, migrate := range []bool{true, false} {
 		err := m.SetPreferences(Preferences{
 			Enabled: !migrate, Time: "05:15", MigrateToPackage: preferenceBool(migrate),
 		})
-		if !errors.Is(err, ErrBusy) {
-			t.Fatalf("SetPreferences(%t) during worker preflight = %v, want ErrBusy", migrate, err)
-		}
+		require.ErrorIs(t, err, ErrBusy, "SetPreferences(%t) during worker preflight", migrate)
 	}
-	if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-		t.Fatalf("preflight preference attempts changed marker: %q %t %v", marker, exists, err)
-	}
-	if saved, err := m.settings(); err != nil || saved.Preferences.Enabled ||
-		saved.Preferences.Time != defaultTime || saved.AttemptDate != "" {
-		t.Fatalf("preflight preference attempts changed schedule: %+v, %v", saved, err)
-	}
-	if _, err := os.Stat(filepath.Join(m.dir, "preferences.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("preflight preference attempts created preferences.json: %v", err)
-	}
+	marker, exists, err := markerContents(t, m)
+	require.NoError(t, err, "preflight preference attempts changed marker")
+	require.True(t, exists, "preflight preference attempts changed marker")
+	require.Equal(t, "1\n", marker, "preflight preference attempts changed marker")
+	saved, err := m.settings()
+	require.NoError(t, err, "preflight preference attempts changed schedule")
+	require.False(t, saved.Preferences.Enabled, "preflight preference attempts changed schedule: %+v", saved)
+	require.Equal(t, defaultTime, saved.Preferences.Time, "preflight preference attempts changed schedule: %+v", saved)
+	require.Empty(t, saved.AttemptDate, "preflight preference attempts changed schedule: %+v", saved)
+	_, err = os.Stat(filepath.Join(m.dir, "preferences.json"))
+	require.ErrorIs(t, err, os.ErrNotExist, "preflight preference attempts created preferences.json")
 
 	// Releasing the FIFO lets the already accepted explicit override finish unchanged.
 	gateFile, err := os.OpenFile(gate, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if _, err := gateFile.WriteString("go\n"); err != nil {
 		gateFile.Close()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
-	if err := gateFile.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, gateFile.Close())
 	awaitWorkerResult(t, m, "success", "v0.5.0")
 	const want = "--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\nfull\n"
-	if got := readPackageDefaultWorkerArgs(t, root, "migration-arguments"); got != want {
-		t.Fatalf("accepted explicit override args = %q, want %q", got, want)
-	}
-	if marker, exists, err := markerContents(t, m); err != nil || !exists || marker != "1\n" {
-		t.Fatalf("completed explicit override changed marker: %q %t %v", marker, exists, err)
-	}
-	if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-		t.Fatalf("preferences remained blocked after worker completion: %v", err)
-	}
+	require.Equal(t, want, readPackageDefaultWorkerArgs(t, root, "migration-arguments"), "accepted explicit override args")
+	marker, exists, err = markerContents(t, m)
+	require.NoError(t, err, "completed explicit override changed marker")
+	require.True(t, exists, "completed explicit override changed marker")
+	require.Equal(t, "1\n", marker, "completed explicit override changed marker")
+	require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}), "preferences remained blocked after worker completion")
 }
 
 func TestPackageDefaultPostLockMigrationTargetRejects(t *testing.T) {
@@ -453,18 +373,12 @@ func TestPackageDefaultPostLockMigrationTargetRejects(t *testing.T) {
 				Variant:  "full",
 				Previous: releaseIdentity{tag: "v0.3.0", variant: "full"},
 			}
-			if current != wantCurrent {
-				t.Fatalf("installed fixture = %+v, want %+v", current, wantCurrent)
-			}
-			if err := m.startWorkerMode(current, tc.target, nil, tc.mode); !errors.Is(err, ErrTarget) {
-				t.Fatalf("startWorkerMode(%d, %+v) = %v, want ErrTarget", tc.mode, tc.target, err)
-			}
+			require.Equal(t, wantCurrent, current, "installed fixture")
+			require.ErrorIs(t, m.startWorkerMode(current, tc.target, nil, tc.mode), ErrTarget, "startWorkerMode(%d, %+v)", tc.mode, tc.target)
 			assertPackageDefaultWorkerAbsent(t, m.dir, "job")
-			if f, lockErr := m.lock(unix.LOCK_SH); lockErr != nil {
-				t.Fatalf("worker lock was not released: %v", lockErr)
-			} else {
-				f.Close()
-			}
+			f, lockErr := m.lock(unix.LOCK_SH)
+			require.NoError(t, lockErr, "worker lock was not released")
+			f.Close()
 		})
 	}
 }
@@ -510,17 +424,11 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/upgrade-arguments"
 				}
 				assets = []string{binary, "keenproxy.openwrt", "SHA256SUMS"}
 			}
-			if m == nil {
-				t.Fatal("standard install was not recognized")
-			}
+			require.NotNil(t, m, "standard install was not recognized")
 			for _, dir := range []string{filepath.Dir(config), filepath.Dir(m.metadata), filepath.Dir(filepath.Join(root, tc.managerPath))} {
-				if err := os.MkdirAll(dir, 0755); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(dir, 0755))
 			}
-			if err := os.Symlink("/bin/sh", m.shell); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Symlink("/bin/sh", m.shell))
 			const cfg = "mode: redirect\n"
 			writeTreeFile(t, config, cfg, 0600)
 			writeTreeFile(t, m.metadata, "current v0.4.0\nprevious v0.3.0\nvariant "+tc.variant+"\n", 0644)
@@ -539,76 +447,54 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/upgrade-arguments"
 			})}
 			m.Check(context.Background(), true)
 			status := m.Status()
-			if !status.Available || !status.PackageManaged || status.Previous != "" ||
-				status.Latest != "v0.5.0" || status.PackageMigrationAvailable {
-				t.Fatalf("package-managed status is wrong: %+v", status)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-				t.Fatalf("schedule save failed on package-managed install: %v", err)
-			}
+			require.True(t, status.Available, "package-managed status is wrong: %+v", status)
+			require.True(t, status.PackageManaged, "package-managed status is wrong: %+v", status)
+			require.Empty(t, status.Previous, "package-managed status is wrong: %+v", status)
+			require.Equal(t, "v0.5.0", status.Latest, "package-managed status is wrong: %+v", status)
+			require.False(t, status.PackageMigrationAvailable, "package-managed status is wrong: %+v", status)
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}), "schedule save failed on package-managed install")
 			marker := filepath.Join(filepath.Dir(m.metadata), "raw-only")
 			beforeMarker, beforeExists, err := markerContents(t, m)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			for _, migrate := range []bool{true, false} {
 				err := m.SetPreferences(Preferences{
 					Enabled: false, Time: "05:15", MigrateToPackage: preferenceBool(migrate),
 				})
-				if !errors.Is(err, ErrPackageManaged) {
-					t.Fatalf("migration preference %t on package-managed install = %v", migrate, err)
-				}
+				require.ErrorIs(t, err, ErrPackageManaged, "migration preference %t on package-managed install", migrate)
 				after := m.Status().Preferences
-				if !after.Enabled || after.Time != "04:30" {
-					t.Fatalf("rejected migration preference %t changed schedule: %+v", migrate, after)
-				}
+				require.True(t, after.Enabled, "rejected migration preference %t changed schedule: %+v", migrate, after)
+				require.Equal(t, "04:30", after.Time, "rejected migration preference %t changed schedule: %+v", migrate, after)
 				afterMarker, afterExists, err := markerContents(t, m)
-				if err != nil || afterExists != beforeExists || afterMarker != beforeMarker {
-					t.Fatalf("rejected migration preference %t changed marker %s: %q %t %v",
-						migrate, marker, afterMarker, afterExists, err)
-				}
+				require.NoError(t, err, "rejected migration preference %t changed marker %s", migrate, marker)
+				require.Equal(t, beforeExists, afterExists, "rejected migration preference %t changed marker %s", migrate, marker)
+				require.Equal(t, beforeMarker, afterMarker, "rejected migration preference %t changed marker %s", migrate, marker)
 			}
-			if err := m.Start("v0.3.0", true); !errors.Is(err, ErrTarget) {
-				t.Fatalf("package-managed rollback = %v", err)
-			}
-			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
-				t.Fatalf("package-managed migration = %v", err)
-			}
-			if err := m.Start("v0.5.0", false); err != nil {
-				t.Fatalf("package-managed upgrade did not start: %v", err)
-			}
+			require.ErrorIs(t, m.Start("v0.3.0", true), ErrTarget, "package-managed rollback")
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable, "package-managed migration")
+			require.NoError(t, m.Start("v0.5.0", false), "package-managed upgrade did not start")
 			awaitWorkerResult(t, m, "success", "v0.5.0")
 			args, err := os.ReadFile(filepath.Join(root, "upgrade-arguments"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			want := tc.platform + "\n--upgrade\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\n" + tc.variant + "\n"
 			if tc.variant == "lite" {
 				want += "--lite\n"
 			}
-			if string(args) != want {
-				t.Fatalf("package upgrade arguments = %q, want %q", args, want)
-			}
-			if saved, err := os.ReadFile(config); err != nil || string(saved) != cfg {
-				t.Fatalf("package upgrade changed the retained configuration: %q, %v", saved, err)
-			}
+			require.Equal(t, want, string(args), "package upgrade arguments")
+			saved, err := os.ReadFile(config)
+			require.NoError(t, err, "package upgrade changed the retained configuration")
+			require.Equal(t, cfg, string(saved), "package upgrade changed the retained configuration")
 
 			// The saved schedule uses the same package upgrade path.
-			if err := os.Remove(filepath.Join(m.dir, "job")); err != nil {
-				t.Fatal(err)
-			}
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:31"}); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Remove(filepath.Join(m.dir, "job")))
+			require.NoError(t, m.SetPreferences(Preferences{Enabled: true, Time: "04:31"}))
 			now := time.Date(2026, 12, 14, 4, 31, 0, 0, time.Local)
 			m.scheduled(context.Background(), func() time.Time { return now })
 			awaitWorkerResult(t, m, "success", "v0.5.0")
-			if _, err := os.Stat(filepath.Join(m.dir, "job")); err != nil {
-				t.Fatalf("scheduled package upgrade did not run: %v", err)
-			}
-			if scheduledArgs, err := os.ReadFile(filepath.Join(root, "upgrade-arguments")); err != nil || string(scheduledArgs) != want {
-				t.Fatalf("scheduled package upgrade arguments = %q, %v, want %q", scheduledArgs, err, want)
-			}
+			_, err = os.Stat(filepath.Join(m.dir, "job"))
+			require.NoError(t, err, "scheduled package upgrade did not run")
+			scheduledArgs, err := os.ReadFile(filepath.Join(root, "upgrade-arguments"))
+			require.NoError(t, err, "scheduled package upgrade arguments")
+			require.Equal(t, want, string(scheduledArgs), "scheduled package upgrade arguments")
 		})
 	}
 }

@@ -1,11 +1,11 @@
 package compile
 
 import (
-	"errors"
 	"net/netip"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFakeIPFenceAndPoolConflictRequireActiveNames(t *testing.T) {
@@ -16,24 +16,20 @@ func TestFakeIPFenceAndPoolConflictRequireActiveNames(t *testing.T) {
 	cfg.Defaults()
 	in := Input{Config: cfg, RuleSetDir: t.TempDir()}
 	out, err := Compile(in)
-	if err != nil || !out.Plan.FakeIP {
-		t.Fatalf("active group did not reserve the pool: %v", err)
-	}
+	require.NoError(t, err, "active group did not reserve the pool")
+	require.True(t, out.Plan.FakeIP, "active group did not reserve the pool")
 	cfg.InterceptionBypass = []model.InterceptionBypass{{
 		Name: "Overlap", Enabled: true, Sources: []string{"192.168.7.10"},
 		Destinations: []string{"198.18.25.0/24"}, Protocols: []string{"tcp"},
 	}}
-	if _, err := Compile(in); !errors.Is(err, ErrFakeIPPoolConflict) {
-		t.Fatalf("active group accepted a bypass into the synthetic pool: %v", err)
-	}
+	_, err = Compile(in)
+	require.ErrorIs(t, err, ErrFakeIPPoolConflict, "active group accepted a bypass into the synthetic pool")
 	cfg.InterceptionBypass = nil
 	in.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("198.18.25.0/24")}
-	if _, err := Compile(in); !errors.Is(err, ErrFakeIPPoolConflict) {
-		t.Fatalf("active group accepted protected range overlap: %v", err)
-	}
+	_, err = Compile(in)
+	require.ErrorIs(t, err, ErrFakeIPPoolConflict, "active group accepted protected range overlap")
 	cfg.Groups[0].DisabledEntries = []string{"example.test"}
 	out, err = Compile(in)
-	if err != nil || out.Plan.FakeIP {
-		t.Fatalf("IP-only active entries reserved the pool: %v", err)
-	}
+	require.NoError(t, err, "IP-only active entries reserved the pool")
+	require.False(t, out.Plan.FakeIP, "IP-only active entries reserved the pool")
 }

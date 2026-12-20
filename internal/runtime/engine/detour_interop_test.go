@@ -23,6 +23,8 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeDetourTraffic(t *testing.T) {
@@ -78,58 +80,41 @@ func TestNativeDetourTraffic(t *testing.T) {
 
 				child := childAt(endpoint, target.Addr())
 				child.Detour = outer.ID
-				if err := interopRoundTrip(t, target, 8*time.Second, child, outer); err != nil {
-					t.Fatalf("echo through %s: %v", t.Name(), err)
-				}
-				if err := interopRoundTrip(t, target, 750*time.Millisecond, childAt(endpoint, target.Addr())); err == nil {
-					t.Fatal("the same inner peer was reachable without its carrier")
-				}
-				if err := interopRoundTrip(t, target, 8*time.Second, child, outer); err != nil {
-					t.Fatalf("echo after the negative control: %v", err)
-				}
+				require.NoError(t, interopRoundTrip(t, target, 8*time.Second, child, outer), "echo through %s", t.Name())
+				require.Error(t, interopRoundTrip(t, target, 750*time.Millisecond, childAt(endpoint, target.Addr())), "the same inner peer was reachable without its carrier")
+				require.NoError(t, interopRoundTrip(t, target, 8*time.Second, child, outer), "echo after the negative control")
 				t.Run("disabled-carrier-with-direct-fallback", func(t *testing.T) {
 					// Use reachable host sockets so a carrier fallback or bypass cannot
 					// appear to fail only because the real peer is on a private stack.
 					tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-					if err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, err)
 					defer tcp.Close()
 					directTarget := tcp.Addr().(*net.TCPAddr).AddrPort()
 					directPeer := directTarget
 					var udp *net.UDPConn
 					if inner == "WG" || inner == "AWG31" {
 						udp, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-						if err != nil {
-							t.Fatal(err)
-						}
+						require.NoError(t, err)
 						defer udp.Close()
 						directPeer = udp.LocalAddr().(*net.UDPAddr).AddrPort()
 					}
 					child := childAt(directPeer, directTarget.Addr())
 					child.Detour = outer.ID
 					outer.Disabled = true
-					if err := interopRoundTrip(t, directTarget, 750*time.Millisecond, child, outer); err == nil {
-						t.Fatal("child routed traffic despite its disabled carrier")
-					}
+					require.Error(t, interopRoundTrip(t, directTarget, 750*time.Millisecond, child, outer), "child routed traffic despite its disabled carrier")
 					deadline := time.Now().Add(25 * time.Millisecond)
-					if err := tcp.SetDeadline(deadline); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, tcp.SetDeadline(deadline))
 					if c, err := tcp.AcceptTCP(); err == nil {
 						_ = c.Close()
-						t.Error("disabled carrier leaked a direct TCP connection")
-					} else if !errors.Is(err, os.ErrDeadlineExceeded) {
-						t.Fatal(err)
+						assert.Fail(t, "disabled carrier leaked a direct TCP connection")
+					} else {
+						require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 					}
 					if udp != nil {
-						if err := udp.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
-							t.Fatal(err)
-						}
+						require.NoError(t, udp.SetReadDeadline(time.Now().Add(25*time.Millisecond)))
 						var buf [1]byte
-						if _, _, err := udp.ReadFrom(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
-							t.Fatalf("expected no direct UDP packet with the carrier disabled; read error: %v", err)
-						}
+						_, _, err := udp.ReadFrom(buf[:])
+						require.ErrorIs(t, err, os.ErrDeadlineExceeded, "expected no direct UDP packet with the carrier disabled")
 					}
 				})
 			})
@@ -150,9 +135,7 @@ func interopTunnel(id string, version int, clientIP, endpoint, allowed, serverPu
 func serveInteropTCP(t *testing.T, stack *netstack.Net, address string, serve func(net.Conn)) netip.AddrPort {
 	t.Helper()
 	ln, err := stack.ListenTCPAddrPort(netip.AddrPortFrom(netip.MustParseAddr(address), 0))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
@@ -172,42 +155,30 @@ func interopRoundTrip(t *testing.T, target netip.AddrPort, timeout time.Duration
 	t.Helper()
 	cfg := &model.Config{Connections: profiles}
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	plan, err := compile.Compile(compile.Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Use the runtime connection graph, without requiring router intercept listeners or LAN rule sets.
 	var graph struct {
 		Log       json.RawMessage `json:"log"`
 		Outbounds json.RawMessage `json:"outbounds"`
 		Endpoints json.RawMessage `json:"endpoints,omitempty"`
 	}
-	if err := json.Unmarshal(plan.SingBox, &graph); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(plan.SingBox, &graph))
 	graph.Log = json.RawMessage(`{"disabled":true}`)
 	raw, err := json.Marshal(graph)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var e engine.Engine
 	defer e.Close()
-	if _, err := e.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	_, err = e.Apply(raw)
+	require.NoError(t, err)
 	for _, profile := range profiles {
-		if profile.Fallback == model.TargetDirect && !profile.Disabled &&
-			!e.Select(compile.FailoverTagPrefix+profile.ID, model.TargetDirect) {
-			t.Fatalf("cannot select carrier %q's direct fallback", profile.ID)
+		if profile.Fallback == model.TargetDirect && !profile.Disabled {
+			require.True(t, e.Select(compile.FailoverTagPrefix+profile.ID, model.TargetDirect), "cannot select carrier %q's direct fallback", profile.ID)
 		}
 	}
 	out, base, ok := e.Outbound("child")
-	if !ok {
-		t.Fatal("runtime child outbound not found")
-	}
+	require.True(t, ok, "runtime child outbound not found")
 	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 	c, err := out.DialContext(ctx, "tcp", M.SocksaddrFromNetIP(target))
@@ -216,9 +187,7 @@ func interopRoundTrip(t *testing.T, target netip.AddrPort, timeout time.Duration
 	}
 	defer c.Close()
 	deadline, _ := ctx.Deadline()
-	if err := c.SetDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.SetDeadline(deadline))
 	const payload = "nested transport echo\x00"
 	if _, err := io.WriteString(c, payload); err != nil {
 		return err
@@ -227,9 +196,7 @@ func interopRoundTrip(t *testing.T, target netip.AddrPort, timeout time.Duration
 	if _, err := io.ReadFull(c, reply[:]); err != nil {
 		return err
 	}
-	if string(reply[:]) != payload {
-		t.Fatalf("unexpected echo reply: %q", reply[:])
-	}
+	require.Equal(t, payload, string(reply[:]), "unexpected echo reply")
 	return nil
 }
 

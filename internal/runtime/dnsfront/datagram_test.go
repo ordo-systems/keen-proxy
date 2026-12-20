@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -22,7 +24,5 @@ func TestWrappedUDPResolverUsesDatagramFraming(t *testing.T) {
 	})
 	defer s.CloseIdle()
 	r, _ := s.ResolveRaw(t.Context(), new(dns.Msg).SetQuestion("work.example.", dns.TypeA))
-	if got := firstA(r); got != "192.0.2.34" {
-		t.Fatalf("wrapped UDP query returned %v", r)
-	}
+	require.Equal(t, "192.0.2.34", firstA(r), "wrapped UDP query returned %v", r)
 }

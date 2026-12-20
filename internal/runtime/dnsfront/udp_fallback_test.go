@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -37,8 +38,10 @@ func (l *fallbackTraffic) check(t *testing.T, want ...string) {
 	t.Helper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !slices.Equal(l.events, want) {
-		t.Errorf("traffic = %v, want %v", l.events, want)
+	if len(want) == 0 {
+		assert.Empty(t, l.events, "traffic")
+	} else {
+		assert.Equal(t, want, l.events, "traffic")
 	}
 	l.events = nil
 }
@@ -53,7 +56,7 @@ func udpFallbackFixture(t *testing.T, traffic *fallbackTraffic, encrypted func(s
 			raw, err := io.ReadAll(r.Body)
 			q := new(dns.Msg)
 			if err != nil || q.Unpack(raw) != nil {
-				t.Error("encrypted resolver did not receive a DNS question")
+				assert.Fail(t, "encrypted resolver did not receive a DNS question")
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
@@ -64,8 +67,7 @@ func udpFallbackFixture(t *testing.T, traffic *fallbackTraffic, encrypted func(s
 				return
 			}
 			wire, err := resp.Pack()
-			if err != nil {
-				t.Error(err)
+			if !assert.NoError(t, err) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/dns-message")
@@ -79,13 +81,9 @@ func udpFallbackFixture(t *testing.T, traffic *fallbackTraffic, encrypted func(s
 	}
 	tunnel, direct := startTLS("tunnel"), startTLS("direct")
 	_, port, err := net.SplitHostPort(direct.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	upstream, err := model.ParseUpstream("https://" + net.JoinHostPort(direct.Certificate().DNSNames[0], port) + "/dns-query")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	fallback := startUDPTCPUpstream(t, func(network string, q *dns.Msg) *dns.Msg {
 		traffic.record(network)
 		return udp(q)
@@ -116,12 +114,14 @@ func fallbackQuestion(name string) *dns.Msg {
 
 func checkFallbackIP(t *testing.T, resp *dns.Msg, want string) {
 	t.Helper()
-	if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) == 1 {
-		if a, ok := resp.Answer[0].(*dns.A); ok && a.A.String() == want {
-			return
+	if assert.NotNil(t, resp, "want A %s", want) &&
+		assert.Equal(t, dns.RcodeSuccess, resp.Rcode, "want A %s, got %v", want, resp) &&
+		assert.Len(t, resp.Answer, 1, "want A %s, got %v", want, resp) {
+		a, ok := resp.Answer[0].(*dns.A)
+		if assert.True(t, ok, "want A %s, got %v", want, resp) {
+			assert.Equal(t, want, a.A.String(), "want A %s, got %v", want, resp)
 		}
 	}
-	t.Errorf("want A %s, got %v", want, resp)
 }
 
 func TestUDPFallbackSequenceAndRecovery(t *testing.T) {
@@ -145,9 +145,7 @@ func TestUDPFallbackSequenceAndRecovery(t *testing.T) {
 	q := fallbackQuestion("recover")
 	resp := s.Resolve(t.Context(), q)
 	checkFallbackIP(t, resp, "192.0.2.33")
-	if resp.Id != q.Id {
-		t.Errorf("UDP answer ID = %d, want client ID %d", resp.Id, q.Id)
-	}
+	assert.Equal(t, q.Id, resp.Id, "UDP answer ID")
 	traffic.check(t, "tunnel", "tunnel:failed", "direct", "direct:failed", "attempt", "udp", "route:udp-fallback")
 
 	checkFallbackIP(t, s.Resolve(t.Context(), fallbackQuestion("direct")), "192.0.2.22")
@@ -193,28 +191,26 @@ func TestUDPFallbackWaitsForEachEncryptedFailure(t *testing.T) {
 	for _, stage := range []string{"tunnel", "direct"} {
 		select {
 		case got := <-started:
-			if got != stage {
-				t.Fatalf("first stage = %s, want %s", got, stage)
-			}
+			require.Equal(t, stage, got, "first stage")
 		case <-ctx.Done():
-			t.Fatalf("stage %s never started", stage)
+			require.Failf(t, "timeout", "stage %s never started", stage)
 		}
 		select {
 		case got := <-started:
-			t.Fatalf("%s started while %s was still pending", got, stage)
+			require.Failf(t, "stage overlapped", "%s started while %s was still pending", got, stage)
 		case <-time.After(25 * time.Millisecond):
 		}
 		select {
 		case release <- struct{}{}:
 		case <-ctx.Done():
-			t.Fatalf("stage %s not released", stage)
+			require.Failf(t, "timeout", "stage %s not released", stage)
 		}
 	}
 	select {
 	case resp := <-result:
 		checkFallbackIP(t, resp, "192.0.2.33")
 	case <-ctx.Done():
-		t.Fatal("query did not finish")
+		require.Fail(t, "query did not finish")
 	}
 	traffic.check(t, "tunnel", "direct", "attempt", "udp", "route:udp-fallback")
 }
@@ -246,9 +242,9 @@ func TestUDPFallbackEncryptedRepliesAreTerminal(t *testing.T) {
 				s := New(cfg)
 				t.Cleanup(s.CloseIdle)
 				resp := s.Resolve(t.Context(), fallbackQuestion(tc.name))
-				if resp.Rcode != tc.rcode || resp.Truncated != tc.tc || len(resp.Answer) != 0 {
-					t.Errorf("expected an empty encrypted DNS reply, got %v", resp)
-				}
+				assert.Equal(t, tc.rcode, resp.Rcode, "expected an empty encrypted DNS reply, got %v", resp)
+				assert.Equal(t, tc.tc, resp.Truncated, "expected an empty encrypted DNS reply, got %v", resp)
+				assert.Empty(t, resp.Answer, "expected an empty encrypted DNS reply, got %v", resp)
 				if stage == "tunnel" {
 					traffic.check(t, "tunnel", "route:connection:fixture")
 				} else {
@@ -272,18 +268,14 @@ func TestUDPFallbackDoHMediaAndEscapedPath(t *testing.T) {
 				return m
 			}, func(q *dns.Msg) *dns.Msg { return makeAReply(q, "192.0.2.33") }, func(r *http.Request, w http.ResponseWriter) {
 				if mode == "escaped-path" {
-					if r.RequestURI != "/profile%25v1%3Fpart%23hash" {
-						t.Errorf("DoH request URI = %q", r.RequestURI)
-					}
+					assert.Equal(t, "/profile%25v1%3Fpart%23hash", r.RequestURI, "DoH request URI")
 				} else {
 					w.Header().Set("Content-Type", "Application/DNS-Message; charset=binary")
 				}
 			})
 			if mode == "escaped-path" {
 				up, err := model.ParseUpstream("https://" + cfg.Upstreams[0].Addr() + "/profile%25v1%3Fpart%23hash")
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				cfg.Upstreams[0] = up
 			}
 			if mode == "off" {
@@ -311,9 +303,8 @@ func TestUDPFallbackDoHMediaAndEscapedPath(t *testing.T) {
 			default:
 				traffic.check(t, "tunnel", "route:connection:fixture")
 			}
-			if resp.Rcode != want || len(resp.Answer) != 0 {
-				t.Errorf("expected empty DNS response with rcode %d, got %v", want, resp)
-			}
+			assert.Equal(t, want, resp.Rcode, "expected empty DNS response with rcode %d, got %v", want, resp)
+			assert.Empty(t, resp.Answer, "expected empty DNS response with rcode %d, got %v", want, resp)
 		})
 	}
 }
@@ -340,14 +331,11 @@ func TestUDPFallbackDoHSuccessClass(t *testing.T) {
 			resp := s.Resolve(t.Context(), fallbackQuestion("negative"))
 			switch mode {
 			case "terminal-negative":
-				if resp.Rcode != dns.RcodeNameError || len(resp.Answer) != 0 {
-					t.Errorf("want terminal NXDOMAIN, got %v", resp)
-				}
+				assert.Equal(t, dns.RcodeNameError, resp.Rcode, "want terminal NXDOMAIN, got %v", resp)
+				assert.Empty(t, resp.Answer, "want terminal NXDOMAIN, got %v", resp)
 				traffic.check(t, "tunnel", "route:connection:fixture")
 			case "off":
-				if resp.Rcode != dns.RcodeServerFailure {
-					t.Errorf("want legacy SERVFAIL, got %v", resp)
-				}
+				assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want legacy SERVFAIL, got %v", resp)
 				traffic.check(t, "tunnel", "direct")
 			case "mismatched-question":
 				checkFallbackIP(t, resp, "192.0.2.33")
@@ -380,18 +368,13 @@ func TestUDPFallbackDoHResponseSizeBoundary(t *testing.T) {
 			opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
 			reply.Extra = []dns.RR{opt}
 			wire, err := reply.Pack()
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			pad := tc.size - len(wire) - 4 // EDNS0 padding option header
-			if pad < 0 {
-				t.Fatalf("DoH reply base = %d bytes, want %d", len(wire), tc.size)
-			}
+			require.GreaterOrEqual(t, pad, 0, "DoH reply base = %d bytes, want %d", len(wire), tc.size)
 			opt.Option = []dns.EDNS0{&dns.EDNS0_PADDING{Padding: make([]byte, pad)}}
 			wire, err = reply.Pack()
-			if err != nil || len(wire) != tc.size {
-				t.Fatalf("padded DoH reply = %d bytes, err %v; want %d", len(wire), err, tc.size)
-			}
+			require.NoError(t, err)
+			require.Len(t, wire, tc.size, "padded DoH reply size")
 			cfg := udpFallbackFixture(t, traffic,
 				func(string, *dns.Msg) *dns.Msg { return reply.Copy() },
 				func(q *dns.Msg) *dns.Msg { return makeAReply(q, fallbackAnswer) },
@@ -449,9 +432,7 @@ func TestUDPFallbackLocalSetupDoesNotAuthorizePlaintext(t *testing.T) {
 				checkFallbackIP(t, resp, "192.0.2.33")
 				traffic.check(t, "failed-tunnel", "direct", "attempt", "udp", "route:udp-fallback")
 			} else {
-				if resp.Rcode != dns.RcodeServerFailure {
-					t.Errorf("expected SERVFAIL after local setup error, got %v", resp)
-				}
+				assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "expected SERVFAIL after local setup error, got %v", resp)
 				traffic.check(t)
 			}
 		})
@@ -484,9 +465,8 @@ func TestUDPFallbackWildcardUsesLocalDelivery(t *testing.T) {
 			}
 			s := New(cfg)
 			t.Cleanup(s.CloseIdle)
-			if resp := s.Resolve(ctx, fallbackQuestion("local")); resp.Rcode != dns.RcodeServerFailure {
-				t.Errorf("want SERVFAIL without attempting the wildcard listener: %v", resp)
-			}
+			resp := s.Resolve(ctx, fallbackQuestion("local"))
+			assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL without attempting the wildcard listener: %v", resp)
 			traffic.check(t, "tunnel", "direct", "classify")
 		})
 	}
@@ -503,9 +483,7 @@ func TestUDPFallbackClassifiesWildcardOncePerRequest(t *testing.T) {
 	local := false
 	cfg.UDPFallbackLocal = func(addr netip.Addr) bool {
 		traffic.record("classify")
-		if addr != target {
-			t.Errorf("classify %v, want %v", addr, target)
-		}
+		assert.Equal(t, target, addr, "classify addr")
 		return local
 	}
 	var cancel context.CancelFunc
@@ -523,9 +501,7 @@ func TestUDPFallbackClassifiesWildcardOncePerRequest(t *testing.T) {
 		ctx, cancel = context.WithCancel(t.Context())
 		resp := s.Resolve(ctx, fallbackQuestion("local"))
 		cancel()
-		if resp.Rcode != dns.RcodeServerFailure {
-			t.Errorf("want SERVFAIL without sending a datagram, got %v", resp)
-		}
+		assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL without sending a datagram, got %v", resp)
 		if local {
 			traffic.check(t, "tunnel", "direct", "classify")
 		} else {
@@ -547,9 +523,8 @@ func TestUDPFallbackDoesNotEscalateTCP(t *testing.T) {
 	cfg.Admission = &admission
 	s := startServer(t, cfg)
 	resp := query(t, s.Addr(), "udp", "truncated.test", dns.TypeA)
-	if !resp.Truncated || resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("want the valid truncated UDP reply, got %v", resp)
-	}
+	assert.True(t, resp.Truncated, "want the valid truncated UDP reply, got %v", resp)
+	assert.Equal(t, dns.RcodeSuccess, resp.Rcode, "want the valid truncated UDP reply, got %v", resp)
 	traffic.check(t, "tunnel", "direct", "attempt", "udp", "route:udp-fallback")
 }
 
@@ -601,19 +576,14 @@ func TestUDPFallbackFailedReplyStillAuditsAttempt(t *testing.T) {
 	t.Cleanup(s.CloseIdle)
 	for range 2 {
 		resp := s.Resolve(t.Context(), fallbackQuestion("mismatch"))
-		if resp.Rcode != dns.RcodeServerFailure {
-			t.Errorf("want synthetic SERVFAIL after the rejected reply, got %v", resp)
-		}
+		assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want synthetic SERVFAIL after the rejected reply, got %v", resp)
 		traffic.check(t, "tunnel", "direct", "attempt", "udp")
 	}
 	got := logs.String()
-	if !strings.Contains(got, "level=WARN") || strings.Count(got, "reason=response-mismatch") != 1 {
-		t.Errorf("missing or repeated bounded warning: %s", got)
-	}
+	assert.Contains(t, got, "level=WARN", "missing bounded warning")
+	assert.Equal(t, 1, strings.Count(got, "reason=response-mismatch"), "missing or repeated bounded warning: %s", got)
 	for _, private := range []string{"mismatch.test.", "not-requested.test.", cfg.UDPFallback.String(), cfg.Upstreams[0].Addr(), "DNS response mismatch"} {
-		if strings.Contains(got, private) {
-			t.Errorf("fallback diagnostic disclosed %q: %s", private, got)
-		}
+		assert.NotContains(t, got, private, "fallback diagnostic disclosed %q", private)
 	}
 }
 
@@ -653,29 +623,27 @@ func TestUDPFallbackPolicyGuards(t *testing.T) {
 			switch name {
 			case "raw":
 				resp, received := s.ResolveRaw(t.Context(), q)
-				if resp.Rcode != dns.RcodeServerFailure || !received.IsZero() {
-					t.Errorf("raw returned %v at %v", resp, received)
-				}
+				assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "raw returned %v at %v", resp, received)
+				assert.True(t, received.IsZero(), "raw returned %v at %v", resp, received)
 			case "protected":
 				resp, received := s.ResolveProtected(t.Context(), q)
-				if resp.Rcode != dns.RcodeServerFailure || !received.IsZero() {
-					t.Errorf("protected returned %v at %v", resp, received)
-				}
+				assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "protected returned %v at %v", resp, received)
+				assert.True(t, received.IsZero(), "protected returned %v at %v", resp, received)
 			default:
 				resp := s.Resolve(t.Context(), q)
 				if name == "blocked" {
 					checkFallbackIP(t, resp, "0.0.0.0")
-				} else if resp.Rcode != dns.RcodeServerFailure {
-					t.Errorf("want SERVFAIL without plaintext, got %v", resp)
+				} else {
+					assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL without plaintext, got %v", resp)
 				}
 			}
 			traffic.check(t, wantEvents...)
 			if name == "self" {
 				got := logs.String()
-				if !strings.Contains(got, "level=WARN") || !strings.Contains(got, "reason=self-listener") ||
-					strings.Contains(got, cfg.Listen) || strings.Contains(got, q.Question[0].Name) {
-					t.Errorf("missing or unredacted self-listener diagnostic: %s", got)
-				}
+				assert.Contains(t, got, "level=WARN", "missing self-listener diagnostic")
+				assert.Contains(t, got, "reason=self-listener", "missing self-listener diagnostic")
+				assert.NotContains(t, got, cfg.Listen, "unredacted self-listener diagnostic")
+				assert.NotContains(t, got, q.Question[0].Name, "unredacted self-listener diagnostic")
 			}
 		})
 	}
@@ -707,12 +675,8 @@ func TestUDPFallbackCancellation(t *testing.T) {
 				s.CloseIdle()
 			}
 			resp := s.Resolve(ctx, fallbackQuestion("canceled"))
-			if resp.Rcode != dns.RcodeServerFailure {
-				t.Errorf("want SERVFAIL after cancellation, got %v", resp)
-			}
-			if logs.Len() != 0 {
-				t.Errorf("unexpected warning after cancellation: %s", &logs)
-			}
+			assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL after cancellation, got %v", resp)
+			assert.Zero(t, logs.Len(), "unexpected warning after cancellation: %s", &logs)
 			switch stage {
 			case "tunnel":
 				traffic.check(t, "tunnel")
@@ -769,12 +733,8 @@ func TestUDPFallbackPolicyRetirementSuppressesPackets(t *testing.T) {
 				t.Cleanup(s.CloseIdle)
 				resp = s.Resolve(t.Context(), fallbackQuestion("retired"))
 			}
-			if resp.Rcode != dns.RcodeServerFailure {
-				t.Errorf("want SERVFAIL after retirement, got %v", resp)
-			}
-			if logs.Len() != 0 {
-				t.Errorf("unexpected warning after retirement: %s", &logs)
-			}
+			assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL after retirement, got %v", resp)
+			assert.Zero(t, logs.Len(), "unexpected warning after retirement: %s", &logs)
 			switch mode {
 			case "policy-retired-during-audit", "explicit-admission-retired-during-audit":
 				traffic.check(t, "tunnel", "direct", "attempt")
@@ -789,49 +749,38 @@ func TestUDPFallbackPolicyRetirementSuppressesPackets(t *testing.T) {
 
 func TestUDPFallbackDatagramCannotWriteAfterSuspension(t *testing.T) {
 	receiver, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer receiver.Close()
 	sender, err := net.DialUDP("udp", nil, receiver.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer sender.Close()
 	var gate Admission
 	gate.Resume()
 	_, gen := gate.begin(t.Context(), nil)
 	socket := connectedDatagram{admittedDatagram{sender, udpAdmission{&gate, gen}, func() bool { return true }}}
-	if err := socket.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, socket.SetWriteDeadline(time.Now().Add(time.Second)))
 	wire, err := fallbackQuestion("late").Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := socket.Write(wire); err != nil {
-		t.Fatalf("admitted packet: %v", err)
-	}
-	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = socket.Write(wire)
+	require.NoError(t, err, "admitted packet")
+	require.NoError(t, receiver.SetReadDeadline(time.Now().Add(time.Second)))
 	packet := make([]byte, 512)
-	if n, _, err := receiver.ReadFrom(packet); err != nil || !bytes.Equal(packet[:n], wire) {
-		t.Fatalf("admitted packet not received: %v", err)
-	}
+	n, _, err := receiver.ReadFrom(packet)
+	require.NoError(t, err, "admitted packet not received")
+	require.Equal(t, wire, packet[:n], "admitted packet not received")
 
 	// The UDP socket is connected and writable, but the retired query must
 	// not publish even if the gate is open again for a different generation.
 	gate.Suspend()
 	gate.Resume()
-	if n, err := socket.Write(wire); n != 0 || !errors.Is(err, context.Canceled) {
-		t.Errorf("retired generation wrote %d bytes, err %v", n, err)
-	}
-	if err := receiver.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
+	n, err = socket.Write(wire)
+	assert.Zero(t, n, "retired generation wrote bytes")
+	assert.ErrorIs(t, err, context.Canceled, "retired generation write error")
+	require.NoError(t, receiver.SetReadDeadline(time.Now().Add(25*time.Millisecond)))
 	var timeout net.Error
-	if n, _, err := receiver.ReadFrom(packet); n != 0 || !errors.As(err, &timeout) || !timeout.Timeout() {
-		t.Errorf("unexpected packet after suspension: n=%d err=%v", n, err)
+	n, _, err = receiver.ReadFrom(packet)
+	assert.Zero(t, n, "unexpected packet after suspension")
+	if assert.ErrorAs(t, err, &timeout, "unexpected packet after suspension") {
+		assert.True(t, timeout.Timeout(), "unexpected packet after suspension: err=%v", err)
 	}
 }

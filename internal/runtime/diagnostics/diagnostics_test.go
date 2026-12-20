@@ -13,6 +13,7 @@ import (
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -36,15 +37,14 @@ func TestRunnerBoundsAndFailures(t *testing.T) {
 		}, nil
 	})}
 	results := runner.RunChecks(context.Background(), client)
-	if len(results) != 3 || results[0].OK || !results[1].OK || !results[2].OK || results[2].Bytes != 65536 {
-		t.Fatalf("unexpected results: %+v", results)
-	}
-	if strings.Contains(results[0].Error, "private-password") {
-		t.Fatal("secret in diagnostic error")
-	}
-	if results[1].Error != "" || results[2].Error != "" {
-		t.Fatal("successful diagnostic contains an error")
-	}
+	require.Len(t, results, 3)
+	require.False(t, results[0].OK, "unexpected results: %+v", results)
+	require.True(t, results[1].OK, "unexpected results: %+v", results)
+	require.True(t, results[2].OK, "unexpected results: %+v", results)
+	require.Equal(t, int64(65536), results[2].Bytes, "unexpected results: %+v", results)
+	require.NotContains(t, results[0].Error, "private-password", "secret in diagnostic error")
+	require.Empty(t, results[1].Error, "successful diagnostic contains an error")
+	require.Empty(t, results[2].Error, "successful diagnostic contains an error")
 }
 
 func TestRunnerShortDownloadHTTPFailureAndNoRedirect(t *testing.T) {
@@ -53,17 +53,14 @@ func TestRunnerShortDownloadHTTPFailureAndNoRedirect(t *testing.T) {
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("error")), Header: make(http.Header)}, nil
 	})}
 	for _, r := range runner.RunChecks(context.Background(), client) {
-		if r.OK || r.Error != "HTTP 503" {
-			t.Fatalf("HTTP 503 accepted or misreported: %+v", r)
-		}
+		require.False(t, r.OK, "HTTP 503 accepted or misreported: %+v", r)
+		require.Equal(t, "HTTP 503", r.Error, "HTTP 503 accepted or misreported: %+v", r)
 	}
 
 	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("short")), Header: make(http.Header)}, nil
 	})
-	if runner.RunChecks(context.Background(), client)[2].OK {
-		t.Fatal("short download accepted")
-	}
+	require.False(t, runner.RunChecks(context.Background(), client)[2].OK, "short download accepted")
 
 	redirects := 0
 	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -75,13 +72,10 @@ func TestRunnerShortDownloadHTTPFailureAndNoRedirect(t *testing.T) {
 		}, nil
 	})
 	results := runner.RunChecks(context.Background(), client)
-	if redirects != len(results) {
-		t.Fatalf("redirects followed: got %d requests, want %d", redirects, len(results))
-	}
+	require.Equal(t, len(results), redirects, "redirects followed")
 	for _, r := range results {
-		if r.OK || r.Error != "HTTP 302" {
-			t.Fatalf("redirect accepted or misreported: %+v", r)
-		}
+		require.False(t, r.OK, "redirect accepted or misreported: %+v", r)
+		require.Equal(t, "HTTP 302", r.Error, "redirect accepted or misreported: %+v", r)
 	}
 }
 
@@ -93,9 +87,8 @@ func TestRunnerCancellation(t *testing.T) {
 		return nil, r.Context().Err()
 	})}
 	for _, r := range runner.RunChecks(ctx, client) {
-		if r.OK || r.Error != "check cancelled" {
-			t.Fatalf("cancelled check result: %+v", r)
-		}
+		require.False(t, r.OK, "cancelled check result: %+v", r)
+		require.Equal(t, "check cancelled", r.Error, "cancelled check result: %+v", r)
 	}
 }
 
@@ -105,38 +98,28 @@ func TestDialerAndCancellation(t *testing.T) {
 	defer peer.Close()
 	dial := Dialer(context.Background(), func(ctx context.Context, network string, target M.Socksaddr) (net.Conn, error) {
 		profileContext = ctx
-		if network != "tcp" || target.Port != 443 || target.Addr.String() != "127.0.0.1" {
-			t.Fatalf("wrong profile destination: %s %v", network, target)
-		}
+		require.Equal(t, "tcp", network, "wrong profile destination: %s %v", network, target)
+		require.Equal(t, uint16(443), target.Port, "wrong profile destination: %s %v", network, target)
+		require.Equal(t, "127.0.0.1", target.Addr.String(), "wrong profile destination: %s %v", network, target)
 		return client, nil
 	})
 	conn, err := dial(context.Background(), "tcp", "127.0.0.1:443")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if profileContext.Err() != context.Canceled {
-		t.Fatal("profile dial context leaked")
-	}
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	require.Equal(t, context.Canceled, profileContext.Err(), "profile dial context leaked")
 
 	var failedCtx context.Context
 	failDial := Dialer(context.Background(), func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
 		failedCtx = ctx
 		return nil, errors.New("dial failed")
 	})
-	if _, err := failDial(context.Background(), "tcp", "127.0.0.1:443"); err == nil {
-		t.Fatal("expected dial failure")
-	}
-	if failedCtx.Err() != context.Canceled {
-		t.Fatal("failed dial context leaked")
-	}
+	_, err = failDial(context.Background(), "tcp", "127.0.0.1:443")
+	require.Error(t, err, "expected dial failure")
+	require.Equal(t, context.Canceled, failedCtx.Err(), "failed dial context leaked")
 
 	for _, address := range []string{"invalid", "127.0.0.1:bad"} {
-		if _, err := dial(context.Background(), "tcp", address); err == nil {
-			t.Fatalf("accepted %q", address)
-		}
+		_, err := dial(context.Background(), "tcp", address)
+		require.Error(t, err, "accepted %q", address)
 	}
 }
 
@@ -145,29 +128,25 @@ func TestRunnerSlotLimitingAndCancellation(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if release, err := runner.Acquire(cancelled); err != context.Canceled || release != nil {
-		t.Fatalf("cancelled check acquired a slot: release=%v err=%v", release != nil, err)
-	}
+	release, err := runner.Acquire(cancelled)
+	require.Equal(t, context.Canceled, err, "cancelled check acquired a slot")
+	require.Nil(t, release, "cancelled check acquired a slot")
 
 	release1, err := runner.Acquire(context.Background())
-	if err != nil {
-		t.Fatalf("first acquire failed: %v", err)
-	}
+	require.NoError(t, err, "first acquire failed")
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer waitCancel()
-	if release2, err := runner.Acquire(waitCtx); !errors.Is(err, context.DeadlineExceeded) || release2 != nil {
-		t.Fatalf("second acquire while saturated: release=%v err=%v", release2 != nil, err)
-	}
+	release2, err := runner.Acquire(waitCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "second acquire while saturated")
+	require.Nil(t, release2, "second acquire while saturated")
 
 	// Releasing twice must be idempotent and leave capacity at 1.
 	release1()
 	release1()
 
 	release3, err := runner.Acquire(context.Background())
-	if err != nil {
-		t.Fatalf("acquire after release failed: %v", err)
-	}
+	require.NoError(t, err, "acquire after release failed")
 	release3()
 }
 
@@ -194,9 +173,8 @@ func TestRunnerRunLifecycle(t *testing.T) {
 	report, err := runner.Run(context.Background(), "missing", func() (context.Context, ProfileDial, bool) {
 		return nil, nil, false
 	})
-	if !errors.Is(err, ErrConnection) || report.Connection != "missing" {
-		t.Fatalf("missing outbound: report=%+v err=%v", report, err)
-	}
+	require.ErrorIs(t, err, ErrConnection, "missing outbound: report=%+v", report)
+	require.Equal(t, "missing", report.Connection)
 
 	// Cancelled context fails before invoking lookup.
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -206,9 +184,8 @@ func TestRunnerRunLifecycle(t *testing.T) {
 		lookupCalled = true
 		return context.Background(), nil, true
 	})
-	if !errors.Is(err, context.Canceled) || lookupCalled {
-		t.Fatalf("cancelled run: err=%v lookupCalled=%v", err, lookupCalled)
-	}
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, lookupCalled, "cancelled run invoked lookup")
 
 	// Successful run executes all probes through the profile dialer.
 	var dialed int
@@ -218,59 +195,57 @@ func TestRunnerRunLifecycle(t *testing.T) {
 			return (&net.Dialer{}).DialContext(ctx, network, target.String())
 		}, true
 	})
-	if err != nil {
-		t.Fatalf("run failed: %v", err)
-	}
-	if report.Connection != "one" || len(report.Results) != 2 || !report.Results[0].OK || !report.Results[1].OK || report.Results[1].Bytes != 10 {
-		t.Fatalf("unexpected report: %+v", report)
-	}
-	if dialed != 2 {
-		t.Fatalf("expected 2 profile dials, got %d", dialed)
-	}
+	require.NoError(t, err, "run failed")
+	require.Equal(t, "one", report.Connection)
+	require.Len(t, report.Results, 2)
+	require.True(t, report.Results[0].OK, "unexpected report: %+v", report)
+	require.True(t, report.Results[1].OK, "unexpected report: %+v", report)
+	require.Equal(t, int64(10), report.Results[1].Bytes, "unexpected report: %+v", report)
+	require.Equal(t, 2, dialed, "expected 2 profile dials")
 }
 
 func TestEvaluateResponseBoundaries(t *testing.T) {
 	for _, status := range []int{199, 200, 299, 300} {
 		r := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("status response"))}
 		count, _, err := evaluateResponse(r, 0)
-		if count != 0 || (err == nil) != (status >= 200 && status < 300) {
-			t.Fatalf("status %d: %v", status, err)
+		require.Equal(t, int64(0), count, "status %d", status)
+		if status >= 200 && status < 300 {
+			require.NoError(t, err, "status %d", status)
+		} else {
+			require.Error(t, err, "status %d", status)
 		}
 	}
 	for _, size := range []int{0, 1, 65535, 65536, 65537, 70000} {
 		r := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat("x", size)))}
 		count, _, err := evaluateResponse(r, 65536)
-		if (err == nil) != (size == 65536) || count > 65537 {
-			t.Fatalf("size %d: count %d, %v", size, count, err)
+		if size == 65536 {
+			require.NoError(t, err, "size %d: count %d", size, count)
+		} else {
+			require.Error(t, err, "size %d: count %d", size, count)
 		}
+		require.LessOrEqual(t, count, int64(65537), "size %d", size)
 	}
 }
 
 func TestNetworkErrorsAreSanitized(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if networkError(ctx) != "check cancelled" {
-		t.Fatal("cancellation lost")
-	}
+	require.Equal(t, "check cancelled", networkError(ctx), "cancellation lost")
 	ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if networkError(ctx) != "check timed out" {
-		t.Fatal("deadline lost")
-	}
+	require.Equal(t, "check timed out", networkError(ctx), "deadline lost")
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("secret")
 	})}
 	r := runCheck(context.Background(), client, Check{Kind: "https", URL: "https://example.test"}, DefaultTimeout)
-	if r.OK || r.Error != "network, DNS or TLS check failed" {
-		t.Fatalf("unsafe result: %+v", r)
-	}
+	require.False(t, r.OK, "unsafe result: %+v", r)
+	require.Equal(t, "network, DNS or TLS check failed", r.Error, "unsafe result: %+v", r)
 	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	r = runCheck(context.Background(), client, Check{Kind: "https", URL: "https://example.test"}, DefaultTimeout)
-	if r.OK || r.Error != "HTTP 503" {
-		t.Fatalf("HTTP status lost: %+v", r)
-	}
+	require.False(t, r.OK, "HTTP status lost: %+v", r)
+	require.Equal(t, "HTTP 503", r.Error, "HTTP status lost: %+v", r)
 }
 
 func TestReportJSONContract(t *testing.T) {
@@ -284,44 +259,29 @@ func TestReportJSONContract(t *testing.T) {
 		},
 	}
 	raw, err := json.Marshal(report)
-	if err != nil {
-		t.Fatalf("marshal report: %v", err)
-	}
+	require.NoError(t, err, "marshal report")
 	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-	if decoded["connection"] != "vpn-1" || decoded["demo"] != true {
-		t.Fatalf("unexpected report fields: %v", decoded)
-	}
+	require.NoError(t, json.Unmarshal(raw, &decoded), "unmarshal report")
+	require.Equal(t, "vpn-1", decoded["connection"], "unexpected report fields: %v", decoded)
+	require.Equal(t, true, decoded["demo"], "unexpected report fields: %v", decoded)
 	results, ok := decoded["results"].([]any)
-	if !ok || len(results) != 2 {
-		t.Fatalf("unexpected results field: %v", decoded["results"])
-	}
+	require.True(t, ok, "unexpected results field: %v", decoded["results"])
+	require.Len(t, results, 2, "unexpected results field: %v", decoded["results"])
 	first := results[0].(map[string]any)
-	if first["kind"] != "transfer" || first["ok"] != true || first["latency_ms"] != float64(42) || first["bytes"] != float64(65536) {
-		t.Fatalf("unexpected first result JSON: %v", first)
-	}
-	if _, hasErr := first["error"]; hasErr {
-		t.Fatalf("empty error should be omitted: %v", first)
-	}
+	require.Equal(t, "transfer", first["kind"], "unexpected first result JSON: %v", first)
+	require.Equal(t, true, first["ok"], "unexpected first result JSON: %v", first)
+	require.Equal(t, float64(42), first["latency_ms"], "unexpected first result JSON: %v", first)
+	require.Equal(t, float64(65536), first["bytes"], "unexpected first result JSON: %v", first)
+	require.NotContains(t, first, "error", "empty error should be omitted")
 	second := results[1].(map[string]any)
-	if second["error"] != "HTTP 503" {
-		t.Fatalf("unexpected second result JSON: %v", second)
-	}
-	if _, hasBytes := second["bytes"]; hasBytes {
-		t.Fatalf("zero bytes should be omitted: %v", second)
-	}
+	require.Equal(t, "HTTP 503", second["error"], "unexpected second result JSON: %v", second)
+	require.NotContains(t, second, "bytes", "zero bytes should be omitted")
 }
 
 func TestDefaultChecksReturnsCopy(t *testing.T) {
 	a := DefaultChecks()
-	if len(a) != 3 {
-		t.Fatalf("expected 3 default checks, got %d", len(a))
-	}
+	require.Len(t, a, 3, "expected 3 default checks")
 	a[0].Kind = "mutated"
 	b := DefaultChecks()
-	if b[0].Kind != "http" {
-		t.Fatalf("DefaultChecks returned shared backing slice: %+v", b)
-	}
+	require.Equal(t, "http", b[0].Kind, "DefaultChecks returned shared backing slice: %+v", b)
 }

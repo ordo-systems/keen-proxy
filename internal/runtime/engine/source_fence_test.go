@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -17,6 +16,8 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type fixedPeerConn struct {
@@ -53,45 +54,34 @@ func TestSourceQuarantineClosesOnlyTargetedTCP(t *testing.T) {
 		t.Helper()
 		server, peer := net.Pipe()
 		t.Cleanup(func() { server.Close(); peer.Close() })
-		if err := peer.SetDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, peer.SetDeadline(time.Now().Add(time.Second)))
 		l.routeTCP(fixedPeerConn{server, ip}, l.barrier.admitTCP())
 		return peer
 	}
 	assertTransfer := func(ip netip.Addr, peer net.Conn) {
 		t.Helper()
 		conn := routed[ip].server
-		if conn == nil {
-			t.Fatal("expected admitted stream")
-		}
+		require.NotNil(t, conn, "expected admitted stream")
 		wrote := make(chan error, 1)
 		go func() { _, err := peer.Write([]byte("ping")); wrote <- err }()
-		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
 		payload := make([]byte, 4)
-		if _, err := io.ReadFull(conn, payload); err != nil || string(payload) != "ping" {
-			t.Fatalf("stream payload = %q, err=%v", payload, err)
-		}
-		if err := <-wrote; err != nil {
-			t.Fatal(err)
-		}
+		_, err := io.ReadFull(conn, payload)
+		require.NoError(t, err, "stream payload")
+		require.Equal(t, "ping", string(payload), "stream payload")
+		require.NoError(t, <-wrote)
 	}
 	stalePeer, otherPeer := connect(stale), connect(other)
 	assertTransfer(stale, stalePeer)
 	assertTransfer(other, otherPeer)
-	if err := e.QuarantineSources(map[netip.Addr]struct{}{stale: {}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stalePeer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("established stale stream remained open: %v", err)
-	}
+	require.NoError(t, e.QuarantineSources(map[netip.Addr]struct{}{stale: {}}))
+	_, err := stalePeer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "established stale stream remained open")
 	assertTransfer(other, otherPeer)
 	delete(routed, stale)
-	if _, err := connect(stale).Read(make([]byte, 1)); !errors.Is(err, io.EOF) || routed[stale].server != nil {
-		t.Fatalf("new connection reached the router while quarantined: %v", err)
-	}
+	_, err = connect(stale).Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF, "new connection reached the router while quarantined")
+	require.Nil(t, routed[stale].server, "new connection reached the router while quarantined")
 	e.ClearSourceQuarantine()
 	assertTransfer(stale, connect(stale))
 	assertTransfer(other, otherPeer)
@@ -106,9 +96,7 @@ func TestSourceQuarantineDropsDatagramsBeforeExistingNAT(t *testing.T) {
 	routes := make(chan packetRoute, 2)
 	in := &gatedTProxy{ctx: t.Context(), state: state, udpTimeout: time.Minute, logger: log.NewNOPFactory().Logger(), router: packetRouter{routes: routes}}
 	in.udpNat = tun.NewUDPNat(tun.UDPNatOptions{Handler: in, Prepare: in.preparePacketConnection, Timeout: in.udpTimeout, MaxSize: 8})
-	if err := in.udpNat.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, in.udpNat.Start())
 	t.Cleanup(func() { in.udpNat.Close() })
 	socket := listener.New(listener.Options{})
 	connect := func(source M.Socksaddr) packetRoute {
@@ -119,7 +107,7 @@ func TestSourceQuarantineDropsDatagramsBeforeExistingNAT(t *testing.T) {
 			t.Cleanup(func() { route.conn.Close(); route.onClose(nil) })
 			return route
 		case <-time.After(time.Second):
-			t.Fatal("UDP mapping not established")
+			require.FailNow(t, "UDP mapping not established")
 			return packetRoute{}
 		}
 	}
@@ -127,19 +115,16 @@ func TestSourceQuarantineDropsDatagramsBeforeExistingNAT(t *testing.T) {
 		t.Helper()
 		buffer := buf.NewSize(64)
 		defer buffer.Release()
-		if err := route.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if gotDst, err := route.conn.ReadPacket(buffer); err != nil || gotDst != dst || string(buffer.Bytes()) != want {
-			t.Fatalf("mapped datagram = %s %q (%v), want %s %q", gotDst, buffer.Bytes(), err, dst, want)
-		}
+		require.NoError(t, route.conn.SetReadDeadline(time.Now().Add(time.Second)))
+		gotDst, err := route.conn.ReadPacket(buffer)
+		require.NoError(t, err, "mapped datagram")
+		require.Equal(t, dst, gotDst, "mapped datagram")
+		require.Equal(t, want, string(buffer.Bytes()), "mapped datagram")
 	}
 	staleRoute, otherRoute := connect(stale), connect(other)
 	assertDatagram(staleRoute, "before")
 	assertDatagram(otherRoute, "before")
-	if err := e.QuarantineSources(map[netip.Addr]struct{}{stale.Addr: {}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, e.QuarantineSources(map[netip.Addr]struct{}{stale.Addr: {}}))
 	in.deliverPacket(socket, []byte("blocked"), stale, dst)
 	in.deliverPacket(socket, []byte("unaffected"), other, dst)
 	assertDatagram(otherRoute, "unaffected")
@@ -156,14 +141,10 @@ func TestSourceQuarantineDropsLateUDPWriteBack(t *testing.T) {
 		t.Helper()
 		listen := &net.UDPAddr{IP: net.ParseIP(ip)}
 		sender, err := net.ListenUDP(network, listen)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { sender.Close() })
 		receiver, err := net.ListenUDP(network, listen)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { receiver.Close() })
 		return &tproxyPacketWriter{
 			source: receiver.LocalAddr().(*net.UDPAddr).AddrPort(), destination: M.ParseSocksaddr("203.0.113.20:20000"),
@@ -179,32 +160,20 @@ func TestSourceQuarantineDropsLateUDPWriteBack(t *testing.T) {
 	}
 	assertRead := func(socket *net.UDPConn, want string) {
 		t.Helper()
-		if err := socket.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, socket.SetReadDeadline(time.Now().Add(time.Second)))
 		buffer := make([]byte, 32)
-		if n, _, err := socket.ReadFromUDP(buffer); err != nil || string(buffer[:n]) != want {
-			t.Fatalf("UDP write-back received %q (%v), want %q", buffer[:n], err, want)
-		}
+		n, _, err := socket.ReadFromUDP(buffer)
+		require.NoError(t, err, "UDP write-back")
+		require.Equal(t, want, string(buffer[:n]), "UDP write-back")
 	}
-	if err := write(stale, "before"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, write(stale, "before"))
 	assertRead(staleSocket, "before")
-	if err := e.QuarantineSources(map[netip.Addr]struct{}{stale.source.Addr(): {}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := write(stale, "late"); !errors.Is(err, errQuarantinedSource) {
-		t.Fatalf("late UDP reply was not rejected by write-back: %v", err)
-	}
-	if err := write(other, "unaffected"); err != nil {
-		t.Fatalf("unaffected UDP reply was rejected: %v", err)
-	}
+	require.NoError(t, e.QuarantineSources(map[netip.Addr]struct{}{stale.source.Addr(): {}}))
+	require.ErrorIs(t, write(stale, "late"), errQuarantinedSource, "late UDP reply was not rejected by write-back")
+	require.NoError(t, write(other, "unaffected"), "unaffected UDP reply was rejected")
 	assertRead(otherSocket, "unaffected")
 	e.ClearSourceQuarantine()
-	if err := write(stale, "recovered"); err != nil {
-		t.Fatalf("UDP reply was rejected after recovery: %v", err)
-	}
+	require.NoError(t, write(stale, "recovered"), "UDP reply was rejected after recovery")
 	assertRead(staleSocket, "recovered")
 }
 
@@ -224,9 +193,7 @@ func TestSourceQuarantineDoesNotWaitForStalledUnrelatedUDPWriter(t *testing.T) {
 	}()
 	defer func() {
 		writer.access.Unlock()
-		if err := <-writeDone; !errors.Is(err, net.ErrClosed) {
-			t.Errorf("stalled write returned %v, want closed fixture socket", err)
-		}
+		assert.ErrorIs(t, <-writeDone, net.ErrClosed, "stalled write want closed fixture socket")
 	}()
 	<-started
 	runtime.Gosched()
@@ -234,10 +201,9 @@ func TestSourceQuarantineDoesNotWaitForStalledUnrelatedUDPWriter(t *testing.T) {
 	go func() { fenced <- e.QuarantineSources(map[netip.Addr]struct{}{victim: {}}) }()
 	select {
 	case err := <-fenced:
-		if err != nil || !e.SourceQuarantined(victim) {
-			t.Fatalf("quarantine did not publish: %v", err)
-		}
+		require.NoError(t, err, "quarantine did not publish")
+		require.True(t, e.SourceQuarantined(victim), "quarantine did not publish")
 	case <-time.After(time.Second):
-		t.Fatal("quarantine blocked behind an unrelated UDP writer")
+		require.FailNow(t, "quarantine blocked behind an unrelated UDP writer")
 	}
 }

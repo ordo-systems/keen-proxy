@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
@@ -37,24 +38,20 @@ networks:
 clients:
   - {name: TV, mac: "aa:bb:cc:dd:ee:01", ip: 192.168.7.20, mode: full, target: fi}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Failover) != 3 || out.Failover[0].Tag != "failover-fi" || strings.Join(out.Failover[0].Chain, ",") != "fi,nl,de,direct" {
-		t.Fatalf("chains: %+v", out.Failover)
-	}
+	require.NoError(t, err)
+	require.Len(t, out.Failover, 3)
+	require.Equal(t, "failover-fi", out.Failover[0].Tag)
+	require.Equal(t, []string{"fi", "nl", "de", "direct"}, out.Failover[0].Chain)
 	var parsed struct {
 		Outbounds []map[string]any `json:"outbounds"`
 		Route     struct {
 			Rules []map[string]any `json:"rules"`
 		} `json:"route"`
 	}
-	json.Unmarshal(out.SingBox, &parsed)
+	require.NoError(t, json.Unmarshal(out.SingBox, &parsed))
 	var outs, rules []string
 	for _, o := range parsed.Outbounds {
 		b, _ := json.Marshal(o)
@@ -73,26 +70,18 @@ clients:
 		`{"outbound":"failover-nl","source_ip_cidr":["10.0.0.0/24"]}`,
 		`{"outbound":"failover-fi","rule_set":["clients-full-fi"]}`,
 	} {
-		if !strings.Contains(all, want) {
-			t.Errorf("missing %s in\n%s", want, all)
-		}
+		assert.Contains(t, all, want)
 	}
-	if strings.Contains(all, `"failover-us"`) {
-		t.Error("connection without fallback must not have a selector")
-	}
+	assert.NotContains(t, all, `"failover-us"`, "connection without fallback must not have a selector")
 
 	for name, raw := range out.RuleSets {
 		os.WriteFile(filepath.Join(dir, name), raw, 0o600)
 	}
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatalf("sing-box rejected configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box rejected configuration")
 	instance.Close()
 }
 
@@ -108,15 +97,11 @@ func TestFailoverTagEligibility(t *testing.T) {
 	}
 	cfg.Defaults()
 	out, err := Compile(Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []FailoverChain{
 		{ID: "fallback", Tag: "failover-fallback", Chain: []string{"fallback", model.TargetDirect}},
 		{ID: "disabled", Tag: "failover-disabled", Chain: []string{model.TargetBlock}},
 		{ID: "feed-off", Tag: "failover-feed-off", Chain: []string{model.TargetBlock}},
 	}
-	if !reflect.DeepEqual(out.Failover, want) {
-		t.Fatalf("failover chains = %+v, want %+v", out.Failover, want)
-	}
+	assert.Equal(t, want, out.Failover)
 }

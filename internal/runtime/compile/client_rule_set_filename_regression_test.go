@@ -3,6 +3,9 @@ package compile_test
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
@@ -18,9 +21,7 @@ func TestPrunableClientRuleSetProfileOrdinals(t *testing.T) {
 		{"legacy_namespace", "clients-full-EU.west-2.json", false},
 	} {
 		t.Run(tt.label, func(t *testing.T) {
-			if got := compile.IsPrunableClientRuleSetFilename(tt.name); got != tt.want {
-				t.Fatalf("prunable = %t, want %t", got, tt.want)
-			}
+			assert.Equal(t, tt.want, compile.IsPrunableClientRuleSetFilename(tt.name))
 		})
 	}
 }
@@ -39,8 +40,9 @@ func TestLegacyFullClientRuleSetDirectChild(t *testing.T) {
 	} {
 		t.Run(tt.label, func(t *testing.T) {
 			id, ok := compile.LegacyFullClientRuleSetID(tt.name)
-			if ok != tt.wantOK || ok && id != tt.wantID {
-				t.Fatalf("legacy = (%q, %t), want id %q if recognized and ok %t", id, ok, tt.wantID, tt.wantOK)
+			require.Equal(t, tt.wantOK, ok)
+			if ok {
+				assert.Equal(t, tt.wantID, id)
 			}
 		})
 	}

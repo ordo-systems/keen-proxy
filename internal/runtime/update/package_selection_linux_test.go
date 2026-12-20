@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestPackageSigningAssetOrdinarySelection(t *testing.T) {
@@ -31,9 +33,7 @@ func TestPackageSigningAssetOrdinarySelection(t *testing.T) {
 			write := func(name, contents string, mode os.FileMode) {
 				t.Helper()
 				path := filepath.Join(root, name)
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 				writeTreeFile(t, path, contents, mode)
 			}
 			m := &Manager{
@@ -60,9 +60,7 @@ func TestPackageSigningAssetOrdinarySelection(t *testing.T) {
 			for _, name := range tt.managers {
 				write(name, "", 0700)
 			}
-			if got := m.packageSigningAsset(); got != tt.want {
-				t.Fatalf("package signing asset = %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, m.packageSigningAsset(), "package signing asset")
 		})
 	}
 }

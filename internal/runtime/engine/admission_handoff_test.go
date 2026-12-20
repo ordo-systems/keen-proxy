@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"net"
 	"os"
 	"testing"
@@ -16,6 +15,8 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type singleAccept struct {
@@ -124,28 +125,19 @@ func TestGatedTCPWaitsForHandoffAndTracker(t *testing.T) {
 		}()
 		<-socket.interrupt
 		synctest.Wait()
-		if checks != 1 {
-			t.Errorf("idle gate ran before the interrupted Accept returned: %d checks", checks)
-		}
+		assert.Equal(t, 1, checks, "idle gate ran before the interrupted Accept returned")
 		close(finishAccept) // The accept succeeds concurrently with the pause.
 		startWorker := <-queued
 		synctest.Wait()
-		if checks != 1 {
-			t.Errorf("idle gate ran with TCP still in the accept handoff: %d checks", checks)
-		}
+		assert.Equal(t, 1, checks, "idle gate ran with TCP still in the accept handoff")
 		go startWorker()
 		<-trackerEntered
 		synctest.Wait()
-		if checks != 1 {
-			t.Errorf("idle gate ran before tracker publication: %d checks", checks)
-		}
+		assert.Equal(t, 1, checks, "idle gate ran before tracker publication")
 		close(trackerPublish)
-		if err := <-result; !errors.Is(err, ErrRestartDeferred) || checks != 2 {
-			t.Errorf("registered TCP flow must defer the swap: %v (%d checks)", err, checks)
-		}
-		if !socket.deadlineCleared {
-			t.Error("deferral did not clear the original listener's accept deadline")
-		}
+		assert.ErrorIs(t, <-result, ErrRestartDeferred, "registered TCP flow must defer the swap")
+		assert.Equal(t, 2, checks, "registered TCP flow must defer the swap")
+		assert.True(t, socket.deadlineCleared, "deferral did not clear the original listener's accept deadline")
 	})
 }
 
@@ -168,14 +160,13 @@ func TestUnresolvedAdmissionDefersGatedSwap(t *testing.T) {
 				if want == context.Canceled {
 					cancel()
 				}
-				if err := <-result; !errors.Is(err, want) || checks != 1 || state.held {
-					t.Errorf("unresolved admission: got %v (%d checks, held=%v), want %v and resumed admission", err, checks, state.held, want)
-				}
+				assert.ErrorIs(t, <-result, want, "unresolved admission")
+				assert.Equal(t, 1, checks, "unresolved admission")
+				assert.False(t, state.held, "unresolved admission: want resumed admission")
 				pending.release()
 				checks = 0
-				if err := core.checkRestartGate(context.Background(), func() bool { checks++; return true }); err != nil || checks != 2 {
-					t.Errorf("a later idle attempt must be allowed: %v (%d checks)", err, checks)
-				}
+				assert.NoError(t, core.checkRestartGate(context.Background(), func() bool { checks++; return true }), "a later idle attempt must be allowed")
+				assert.Equal(t, 2, checks, "a later idle attempt must be allowed")
 			})
 		})
 	}
@@ -217,20 +208,14 @@ func TestGatedUDPPausePreservesExistingMapping(t *testing.T) {
 			Timeout: in.udpTimeout,
 			MaxSize: 8,
 		})
-		if err := nat.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, nat.Start())
 		defer nat.Close()
 		socket := listener.New(listener.Options{})
 		src, dst := M.ParseSocksaddr("127.0.0.1:10000"), M.ParseSocksaddr("127.0.0.1:20000")
 		other := M.ParseSocksaddr("127.0.0.1:10001")
 		nat.NewPacket([][]byte{[]byte("before")}, src, dst, socket)
-		if err := state.pause(); err != nil {
-			t.Fatal(err)
-		}
-		if err := state.barrier.wait(ctx, 0); !errors.Is(err, ErrRestartDeferred) {
-			t.Errorf("new NAT mapping must be counted before its handler starts: %v", err)
-		}
+		require.NoError(t, state.pause())
+		assert.ErrorIs(t, state.barrier.wait(ctx, 0), ErrRestartDeferred, "new NAT mapping must be counted before its handler starts")
 		nat.NewPacket([][]byte{[]byte("during")}, src, dst, socket)
 		nat.NewPacket([][]byte{[]byte("denied")}, other, dst, socket)
 		close(startHandler)
@@ -239,30 +224,23 @@ func TestGatedUDPPausePreservesExistingMapping(t *testing.T) {
 		defer buffer.Release()
 		for _, want := range []string{"before", "during"} {
 			buffer.Reset()
-			if gotDst, err := route.conn.ReadPacket(buffer); err != nil || gotDst != dst || string(buffer.Bytes()) != want {
-				t.Fatalf("UDP mapping read %s %q %v, want %s %q", gotDst, buffer.Bytes(), err, dst, want)
-			}
+			gotDst, err := route.conn.ReadPacket(buffer)
+			require.NoError(t, err, "UDP mapping read")
+			require.Equal(t, dst, gotDst, "UDP mapping read")
+			require.Equal(t, want, string(buffer.Bytes()), "UDP mapping read")
 		}
 		synctest.Wait()
-		if len(routes) != 0 {
-			t.Error("a new UDP mapping started during the pause")
-		}
-		if err := state.resume(); err != nil {
-			t.Fatal(err)
-		}
+		assert.Empty(t, routes, "a new UDP mapping started during the pause")
+		require.NoError(t, state.resume())
 		nat.NewPacket([][]byte{[]byte("resumed")}, other, dst, socket)
 		next := <-routes
 		route.conn.Close()
 		route.onClose(net.ErrClosed)
 		route.onClose(net.ErrClosed)
-		if err := state.barrier.wait(ctx, 0); !errors.Is(err, ErrRestartDeferred) {
-			t.Errorf("closing the first flow must not release another: %v", err)
-		}
+		assert.ErrorIs(t, state.barrier.wait(ctx, 0), ErrRestartDeferred, "closing the first flow must not release another")
 		next.conn.Close()
 		next.onClose(net.ErrClosed)
-		if err := state.barrier.wait(ctx, 0); err != nil {
-			t.Errorf("failed routes must release admissions: %v", err)
-		}
+		assert.NoError(t, state.barrier.wait(ctx, 0), "failed routes must release admissions")
 	})
 }
 
@@ -283,19 +261,12 @@ func TestUDPHandoffExpiryRejectsLateHandler(t *testing.T) {
 		in := &gatedTProxy{ctx: context.Background(), state: state, udpTimeout: time.Second, logger: log.NewNOPFactory().Logger(), router: packetRouter{routes: routes}}
 		var addr M.Socksaddr
 		ok, ctx, _, onClose := in.preparePacketConnection(addr, addr, listener.New(listener.Options{}))
-		if !ok {
-			t.Fatal("UDP prepare rejected before pause")
-		}
-		if err := state.pause(); err != nil {
-			t.Fatal(err)
-		}
-		if err := state.barrier.wait(context.Background(), 2*time.Second); err != nil {
-			t.Fatalf("unclaimed NAT handoff should expire: %v", err)
-		}
+		require.True(t, ok, "UDP prepare rejected before pause")
+		require.NoError(t, state.pause())
+		require.NoError(t, state.barrier.wait(context.Background(), 2*time.Second), "unclaimed NAT handoff should expire")
 		conn := &closingPacketConn{}
 		in.NewPacketConnectionEx(ctx, conn, addr, addr, onClose)
-		if !conn.closed || len(routes) != 0 {
-			t.Error("expired UDP handoff must close without routing")
-		}
+		assert.True(t, conn.closed, "expired UDP handoff must close without routing")
+		assert.Empty(t, routes, "expired UDP handoff must close without routing")
 	})
 }

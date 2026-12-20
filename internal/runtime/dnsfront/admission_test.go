@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -46,16 +49,13 @@ func TestAdmissionRejectsLateSocketAnswersAndObservations(t *testing.T) {
 	}()
 	assertFailure := func(r *dns.Msg) {
 		t.Helper()
-		if r.Rcode != dns.RcodeServerFailure || len(r.Answer) != 0 {
-			t.Errorf("expected empty SERVFAIL, got %v", r)
-		}
+		assert.Equal(t, dns.RcodeServerFailure, r.Rcode, "expected empty SERVFAIL, got %v", r)
+		assert.Empty(t, r.Answer, "expected empty SERVFAIL, got %v", r)
 	}
 	for _, network := range []string{"udp", "tcp"} {
 		assertFailure(query(t, s.Addr(), network, "app.example.test", dns.TypeA))
 	}
-	if got := exchanges.Load(); got != 0 {
-		t.Fatalf("closed gate sent %d upstream exchanges", got)
-	}
+	require.Zero(t, exchanges.Load(), "closed gate sent upstream exchanges")
 	gate.Resume()
 	type result struct {
 		reply *dns.Msg
@@ -73,7 +73,7 @@ func TestAdmissionRejectsLateSocketAnswersAndObservations(t *testing.T) {
 		select {
 		case <-entered:
 		case <-time.After(2 * time.Second):
-			t.Fatal("both live requests did not reach upstream")
+			require.Fail(t, "both live requests did not reach upstream")
 		}
 	}
 	gate.Suspend()
@@ -82,23 +82,16 @@ func TestAdmissionRejectsLateSocketAnswersAndObservations(t *testing.T) {
 	released = true
 	for range 2 {
 		r := <-results
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
+		require.NoError(t, r.err)
 		assertFailure(r.reply)
 	}
-	if got := observations.Load(); got != 0 {
-		t.Fatalf("retired answers observed: %d", got)
-	}
+	require.Zero(t, observations.Load(), "retired answers observed")
 	for _, network := range []string{"udp", "tcp"} {
 		r := query(t, s.Addr(), network, "app.example.test", dns.TypeA)
-		if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
-			t.Fatalf("new request via %s: %v", network, r)
-		}
+		require.Equal(t, dns.RcodeSuccess, r.Rcode, "new request via %s: %v", network, r)
+		require.Len(t, r.Answer, 1, "new request via %s: %v", network, r)
 	}
-	if got := observations.Load(); got != 2 {
-		t.Fatalf("expected two observations, got %d", got)
-	}
+	require.Equal(t, int32(2), observations.Load(), "expected two observations")
 }
 
 func TestAdmissionSnapshotsScopedQueryBeforeResolverSelection(t *testing.T) {
@@ -148,24 +141,19 @@ func TestAdmissionSnapshotsScopedQueryBeforeResolverSelection(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(time.Second):
-		t.Fatal("request did not reach resolver policy")
+		require.Fail(t, "request did not reach resolver policy")
 	}
 	gate.Suspend()
 	current.Store(2)
 	gate.Resume()
 	unblock()
-	if got := <-late; got != dns.RcodeServerFailure {
-		t.Fatalf("retired response = %d, want SERVFAIL", got)
-	}
-	if got := query(t, s.Addr(), "udp", "scope.test", dns.TypeA); got.Rcode != dns.RcodeSuccess {
-		t.Fatalf("current response: %v", got)
-	}
-	if len(dialed) != 2 {
-		t.Fatalf("expected two dial observations, got %d", len(dialed))
-	}
-	if old, next := <-dialed, <-dialed; old != 1 || next != 2 {
-		t.Fatalf("dial snapshots = %d, %d; want 1, 2", old, next)
-	}
+	require.Equal(t, dns.RcodeServerFailure, <-late, "retired response want SERVFAIL")
+	got := query(t, s.Addr(), "udp", "scope.test", dns.TypeA)
+	require.Equal(t, dns.RcodeSuccess, got.Rcode, "current response: %v", got)
+	require.Len(t, dialed, 2, "expected two dial observations")
+	old, next := <-dialed, <-dialed
+	require.Equal(t, int32(1), old, "dial snapshots")
+	require.Equal(t, int32(2), next, "dial snapshots")
 }
 
 type stalledReply struct {
@@ -196,11 +184,10 @@ func TestAdmissionAllowsUDPWhileTCPWriteStalls(t *testing.T) {
 	select {
 	case <-w.entered:
 	case <-time.After(time.Second):
-		t.Fatal("TCP write did not start")
+		require.Fail(t, "TCP write did not start")
 	}
-	if r := query(t, s.Addr(), "udp", "app.example.test", dns.TypeAAAA); r.Rcode != dns.RcodeSuccess {
-		t.Fatalf("independent UDP request failed: %v", r)
-	}
+	r := query(t, s.Addr(), "udp", "app.example.test", dns.TypeAAAA)
+	require.Equal(t, dns.RcodeSuccess, r.Rcode, "independent UDP request failed: %v", r)
 }
 
 func TestDeadlineClosesPartialDNSStream(t *testing.T) {
@@ -216,24 +203,19 @@ func TestDeadlineClosesPartialDNSStream(t *testing.T) {
 		n, err := (deadlineConn{w}).Write([]byte{1, 2})
 		done <- result{n, err}
 	}()
-	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
 	var b [1]byte
-	if _, err := io.ReadFull(peer, b[:]); err != nil {
-		t.Fatal(err)
-	}
+	_, err := io.ReadFull(peer, b[:])
+	require.NoError(t, err)
 	select {
 	case r := <-done:
-		if r.n != 1 || !errors.Is(r.err, os.ErrDeadlineExceeded) {
-			t.Fatalf("expected partial write with timeout, got %d bytes: %v", r.n, r.err)
-		}
+		require.Equal(t, 1, r.n, "expected partial write with timeout, err=%v", r.err)
+		require.ErrorIs(t, r.err, os.ErrDeadlineExceeded, "expected partial write with timeout")
 	case <-time.After(2 * time.Second):
-		t.Fatal("partial write remained blocked")
+		require.Fail(t, "partial write remained blocked")
 	}
-	if _, err := peer.Read(b[:]); err != io.EOF {
-		t.Fatalf("partial DNS stream not closed: %v", err)
-	}
+	_, err = peer.Read(b[:])
+	require.Equal(t, io.EOF, err, "partial DNS stream not closed")
 }
 
 func TestQueuedUDPReplyRechecksGeneration(t *testing.T) {
@@ -265,20 +247,18 @@ func TestQueuedUDPReplyRechecksGeneration(t *testing.T) {
 	select {
 	case <-ready:
 	case <-time.After(time.Second):
-		t.Fatal("UDP request did not reach resolver")
+		require.Fail(t, "UDP request did not reach resolver")
 	}
 	switched := make(chan struct{})
 	go func() { gate.Suspend(); gate.Resume(); close(switched) }()
 	select {
 	case <-switched:
 	case <-time.After(time.Second):
-		t.Fatal("Apply blocked on a queued UDP reply")
+		require.Fail(t, "Apply blocked on a queued UDP reply")
 	}
 	locked = false
 	s.udpWriteMu.Unlock()
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, <-result)
 }
 
 type pendingUDPReply struct {
@@ -322,17 +302,13 @@ func TestClosingListenerDiscardsQueuedUDPReply(t *testing.T) {
 	case <-w.ready:
 	case <-time.After(time.Second):
 		s.udpWriteMu.Unlock()
-		t.Fatal("UDP response did not enter the writer")
+		require.Fail(t, "UDP response did not enter the writer")
 	}
 	s.CloseIdle()
 	s.udpWriteMu.Unlock()
 	<-done
-	if w.wrote {
-		t.Fatal("queued response wrote after shutdown canceled the listener lifetime")
-	}
-	if strings.Contains(logs.String(), "DNS answer withheld") {
-		t.Fatal("canceled response reported an unavailable route")
-	}
+	require.False(t, w.wrote, "queued response wrote after shutdown canceled the listener lifetime")
+	require.NotContains(t, logs.String(), "DNS answer withheld", "canceled response reported an unavailable route")
 }
 
 func TestLANReplyAwaitsRouteWithoutBlockingUDP(t *testing.T) {
@@ -360,21 +336,21 @@ func TestLANReplyAwaitsRouteWithoutBlockingUDP(t *testing.T) {
 	select {
 	case <-waiting:
 	case <-time.After(time.Second):
-		t.Fatal("routed answer never waited for coverage")
+		require.Fail(t, "routed answer never waited for coverage")
 	}
-	if resp := query(t, s.Addr(), "udp", "unmatched.test", dns.TypeA); resp.Rcode != dns.RcodeSuccess || firstA(resp) != "192.0.2.34" {
-		t.Fatalf("unrelated UDP lookup failed while another reply was waiting: %v", resp)
-	}
+	resp := query(t, s.Addr(), "udp", "unmatched.test", dns.TypeA)
+	require.Equal(t, dns.RcodeSuccess, resp.Rcode, "unrelated UDP lookup failed while another reply was waiting: %v", resp)
+	require.Equal(t, "192.0.2.34", firstA(resp), "unrelated UDP lookup failed while another reply was waiting: %v", resp)
 	select {
 	case got := <-done:
-		t.Fatalf("routed reply completed before its address was covered: %+v", got)
+		require.Failf(t, "routed reply completed early", "routed reply completed before its address was covered: %+v", got)
 	default:
 	}
 	ready.Store(true)
 	got := <-done
-	if got.err != nil || got.msg.Rcode != dns.RcodeSuccess || firstA(got.msg) != "192.0.2.34" {
-		t.Fatalf("loaded route did not release a positive reply: %+v", got)
-	}
+	require.NoError(t, got.err, "loaded route did not release a positive reply: %+v", got)
+	require.Equal(t, dns.RcodeSuccess, got.msg.Rcode, "loaded route did not release a positive reply: %+v", got)
+	require.Equal(t, "192.0.2.34", firstA(got.msg), "loaded route did not release a positive reply: %+v", got)
 }
 
 func TestLANReplyRechecksCoverageAtWrite(t *testing.T) {
@@ -386,9 +362,9 @@ func TestLANReplyRechecksCoverageAtWrite(t *testing.T) {
 			return AnswerRoute{Check: func() bool { return checks.Add(1) == 1 }}
 		},
 	})
-	if resp := query(t, s.Addr(), "udp", "routed.test", dns.TypeA); resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-		t.Fatalf("reply escaped after coverage was lost: %v", resp)
-	}
+	resp := query(t, s.Addr(), "udp", "routed.test", dns.TypeA)
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "reply escaped after coverage was lost: %v", resp)
+	require.Empty(t, resp.Answer, "reply escaped after coverage was lost: %v", resp)
 }
 
 func TestLANReplyWithoutActiveRouteReturnsSERVFAIL(t *testing.T) {
@@ -398,9 +374,9 @@ func TestLANReplyWithoutActiveRouteReturnsSERVFAIL(t *testing.T) {
 			return AnswerRoute{Check: func() bool { return false }, Publish: func() {}}
 		},
 	})
-	if resp := query(t, s.Addr(), "tcp", "routed.test", dns.TypeA); resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-		t.Fatalf("coverage timeout returned a successful answer: %v", resp)
-	}
+	resp := query(t, s.Addr(), "tcp", "routed.test", dns.TypeA)
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "coverage timeout returned a successful answer: %v", resp)
+	require.Empty(t, resp.Answer, "coverage timeout returned a successful answer: %v", resp)
 }
 
 func TestRouteRejectionWarningIsRateLimited(t *testing.T) {
@@ -410,14 +386,14 @@ func TestRouteRejectionWarningIsRateLimited(t *testing.T) {
 		defer s.CloseIdle()
 		s.warnRouteRejection("wait slots full")
 		s.warnRouteRejection("timeout")
-		if got := logs.String(); strings.Count(got, "DNS answer withheld") != 1 || !strings.Contains(got, "wait slots full") {
-			t.Fatalf("unexpected warnings during burst: %s", got)
-		}
+		got := logs.String()
+		require.Equal(t, 1, strings.Count(got, "DNS answer withheld"), "unexpected warnings during burst: %s", got)
+		require.Contains(t, got, "wait slots full", "unexpected warnings during burst: %s", got)
 		time.Sleep(time.Minute)
 		s.warnRouteRejection("timeout")
-		if got := logs.String(); strings.Count(got, "DNS answer withheld") != 2 || !strings.Contains(got, "timeout") {
-			t.Fatalf("missing warning after cooldown: %s", got)
-		}
+		got = logs.String()
+		require.Equal(t, 2, strings.Count(got, "DNS answer withheld"), "missing warning after cooldown: %s", got)
+		require.Contains(t, got, "timeout", "missing warning after cooldown: %s", got)
 	})
 }
 
@@ -445,9 +421,8 @@ func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 					go func() { done <- s.awaitRoute(route, generation) }()
 					<-started
 				}
-				if got := s.awaitRoute(route, generation); got != "wait slots full" || !time.Now().Equal(start) {
-					t.Fatal("an extra reply waited with no free route wait slot")
-				}
+				require.Equal(t, "wait slots full", s.awaitRoute(route, generation), "an extra reply waited with no free route wait slot")
+				require.True(t, time.Now().Equal(start), "an extra reply waited with no free route wait slot")
 				if retire {
 					gate.Suspend()
 					gate.Resume()
@@ -455,13 +430,9 @@ func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 					s.CloseIdle()
 				}
 				for range routeWaitSlots {
-					if <-done != "canceled" {
-						t.Error("canceled wait admitted an uncovered route")
-					}
+					assert.Equal(t, "canceled", <-done, "canceled wait admitted an uncovered route")
 				}
-				if !time.Now().Equal(start) {
-					t.Fatal("waiters slept past the cancellation")
-				}
+				require.True(t, time.Now().Equal(start), "waiters slept past the cancellation")
 			})
 		})
 	}

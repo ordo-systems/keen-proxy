@@ -8,25 +8,23 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func writeUpdateAdmissionFixture(t *testing.T, path, text string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(text), 0600))
 }
 
 func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 	t.Run("nil_manager", func(t *testing.T) {
 		var m *Manager
-		if err := m.Start("v0.5.0", false); !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("Start = %v, want unavailable", err)
-		}
+		require.ErrorIs(t, m.Start("v0.5.0", false), ErrUnavailable)
 	})
 
 	launchErr := errors.New("synthetic start rejection")
@@ -72,10 +70,9 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 			starts := 0
 			m.start = func(current installState, target releaseIdentity) error {
 				starts++
-				if current.Current != "v0.4.0" || current.Variant != "full" ||
-					target != (releaseIdentity{tag: "v0.5.0", variant: "full"}) {
-					t.Errorf("start got installation %+v and target %+v", current, target)
-				}
+				assert.Equal(t, "v0.4.0", current.Current, "start installation: %+v", current)
+				assert.Equal(t, "full", current.Variant, "start installation: %+v", current)
+				assert.Equal(t, releaseIdentity{tag: "v0.5.0", variant: "full"}, target, "start target")
 				return launchErr
 			}
 			var err error
@@ -86,19 +83,17 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 			}
 			if tt.wantErr == nil {
 				var pathErr *os.PathError
-				if !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(metadata, "preferences.json") {
-					t.Errorf("rollback = %v, want preferences read error", err)
+				if assert.ErrorAs(t, err, &pathErr, "rollback want preferences read error") {
+					assert.Equal(t, filepath.Join(metadata, "preferences.json"), pathErr.Path)
 				}
-			} else if !errors.Is(err, tt.wantErr) {
-				t.Errorf("operation = %v, want %v", err, tt.wantErr)
+			} else {
+				assert.ErrorIs(t, err, tt.wantErr)
 			}
 			wantStarts := 0
 			if tt.wantErr == launchErr {
 				wantStarts = 1
 			}
-			if starts != wantStarts {
-				t.Errorf("start count = %d, want %d", starts, wantStarts)
-			}
+			assert.Equal(t, wantStarts, starts, "start count")
 		})
 	}
 }
@@ -132,18 +127,14 @@ func TestScheduledUpdateAdmissionRegression(t *testing.T) {
 			var blockedMetadata string
 			if tt.blockLate {
 				blocked := filepath.Join(dir, "blocked-installation")
-				if err := os.Mkdir(blocked, 0700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Mkdir(blocked, 0700))
 				blockedMetadata = filepath.Join(blocked, "installed")
 				writeUpdateAdmissionFixture(t, blockedMetadata, installation)
 				writeUpdateAdmissionFixture(t, filepath.Join(blocked, "package-install-in-progress"), "")
 			}
 			prefs := filepath.Join(dir, "preferences.json")
 			if tt.prefs == "" {
-				if err := os.Mkdir(prefs, 0700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Mkdir(prefs, 0700))
 			} else {
 				writeUpdateAdmissionFixture(t, prefs, tt.prefs)
 			}
@@ -155,15 +146,13 @@ func TestScheduledUpdateAdmissionRegression(t *testing.T) {
 			m.client = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
 				steps = append(steps, "check")
 				if r.Method != http.MethodGet || r.URL.String() != "https://api.github.com/repos/ordo-systems/keen-proxy/releases/latest" || tt.releaseTag == "" {
-					t.Errorf("unexpected release check: %s %s", r.Method, r.URL)
+					assert.Failf(t, "unexpected release check", "%s %s", r.Method, r.URL)
 					return nil, errors.New("no synthetic release")
 				}
 				if tt.cancelAtCheck {
 					go cancel()
 					<-ctx.Done()
-					if !errors.Is(r.Context().Err(), context.Canceled) {
-						t.Error("release check did not inherit service cancellation")
-					}
+					assert.ErrorIs(t, r.Context().Err(), context.Canceled, "release check did not inherit service cancellation")
 				}
 				if blockedMetadata != "" {
 					// Switch to the pre-seeded state without writing a marker during the check.
@@ -183,21 +172,22 @@ func TestScheduledUpdateAdmissionRegression(t *testing.T) {
 			if second.IsZero() {
 				second = first
 			}
-			if retry := m.scheduled(ctx, func() time.Time {
+			retry := m.scheduled(ctx, func() time.Time {
 				steps = append(steps, "clock")
 				current := first
 				first = second
 				return current
-			}); retry {
-				t.Error("scheduled a retry without an attempted start")
-			}
-			if !slices.Equal(steps, tt.want) {
-				t.Errorf("admission steps = %v, want %v", steps, tt.want)
+			})
+			assert.False(t, retry, "scheduled a retry without an attempted start")
+			if len(tt.want) == 0 {
+				assert.Empty(t, steps, "admission steps")
+			} else {
+				assert.Equal(t, tt.want, steps, "admission steps")
 			}
 			if tt.prefs != "" {
 				got, err := os.ReadFile(prefs)
-				if err != nil || string(got) != tt.prefs {
-					t.Errorf("skipped update changed preferences: got %q, err %v", got, err)
+				if assert.NoError(t, err, "skipped update changed preferences") {
+					assert.Equal(t, tt.prefs, string(got), "skipped update changed preferences")
 				}
 			}
 		})

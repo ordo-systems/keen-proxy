@@ -12,6 +12,8 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
@@ -33,24 +35,18 @@ networks:
 
 func TestExceptCountry(t *testing.T) {
 	cfg, err := model.Parse([]byte(countryYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dir := t.TempDir()
 	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(out.Countries, ",") != "BY,KP,RU" {
-		t.Errorf("Countries = %v", out.Countries)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"BY", "KP", "RU"}, out.Countries)
 
 	var parsed struct {
 		Route struct {
 			Rules []map[string]any `json:"rules"`
 		} `json:"route"`
 	}
-	json.Unmarshal(out.SingBox, &parsed)
+	require.NoError(t, json.Unmarshal(out.SingBox, &parsed))
 	var got []string
 	for _, r := range parsed.Route.Rules {
 		b, _ := json.Marshal(r)
@@ -58,19 +54,15 @@ func TestExceptCountry(t *testing.T) {
 	}
 	all := strings.Join(got, "\n")
 	// Country blocking applies to all sources.
-	if !strings.Contains(all, `{"action":"reject","rule_set":["geoip-kp"]}`) {
-		t.Errorf("missing country block:\n%s", all)
-	}
+	assert.Contains(t, all, `{"action":"reject","rule_set":["geoip-kp"]}`, "missing country block")
 	// The explicit direct domain precedes the country-except rule.
 	direct := strings.Index(all, `"rule_set":["group-0"]`)
 	except := strings.Index(all, `{"invert":true,"rule_set":["geoip-ru","geoip-by"]}`)
-	if direct < 0 || except < 0 || direct > except {
-		t.Errorf("allowlist must precede country rule (%d, %d):\n%s", direct, except, all)
-	}
+	assert.GreaterOrEqual(t, direct, 0, "allowlist must precede country rule:\n%s", all)
+	assert.GreaterOrEqual(t, except, 0, "allowlist must precede country rule:\n%s", all)
+	assert.LessOrEqual(t, direct, except, "allowlist must precede country rule (%d, %d):\n%s", direct, except, all)
 	// Country-except uses logical AND so invert cannot negate the source condition.
-	if !strings.Contains(all, `{"mode":"and","outbound":"fi","rules":[{"source_ip_cidr":["192.168.7.0/24"]},{"invert":true,"rule_set":["geoip-ru","geoip-by"]}],"type":"logical"}`) {
-		t.Errorf("missing logical rule for network:\n%s", all)
-	}
+	assert.Contains(t, all, `{"mode":"and","outbound":"fi","rules":[{"source_ip_cidr":["192.168.7.0/24"]},{"invert":true,"rule_set":["geoip-ru","geoip-by"]}],"type":"logical"}`, "missing logical rule for network")
 
 	// sing-box must accept configuration referencing country sets.
 	for name, raw := range out.RuleSets {
@@ -81,13 +73,9 @@ func TestExceptCountry(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "geoip-by.json"), CountryRuleSet(nil), 0o600)
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatalf("sing-box rejected configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box rejected configuration")
 	instance.Close()
 }
 
@@ -108,19 +96,15 @@ networks:
 clients:
   - {name: PC, mac: "aa:bb:cc:dd:ee:01", mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var parsed struct {
 		Route struct {
 			Rules []json.RawMessage `json:"rules"`
 		} `json:"route"`
 	}
-	json.Unmarshal(out.SingBox, &parsed)
+	require.NoError(t, json.Unmarshal(out.SingBox, &parsed))
 	// For each source (network or client), the Steam rule (group-1) precedes
 	// the country rule and routes directly.
 	steam, country := 0, 0
@@ -131,20 +115,15 @@ clients:
 		s := string(b)
 		switch {
 		case strings.Contains(s, `"group-1"`):
-			if !strings.Contains(s, `"outbound":"direct"`) {
-				t.Errorf("Steam is not routed directly: %s", s)
-			}
+			assert.Contains(t, s, `"outbound":"direct"`, "Steam is not routed directly")
 			steam++
 		case strings.Contains(s, `"geoip-ru"`):
-			if steam <= country {
-				t.Errorf("country rule precedes Steam: %s", s)
-			}
+			assert.Greater(t, steam, country, "country rule precedes Steam: %s", s)
 			country++
 		}
 	}
-	if steam == 0 || steam != country {
-		t.Errorf("Steam rules %d, country rules %d", steam, country)
-	}
+	assert.NotZero(t, steam, "Steam rules %d, country rules %d", steam, country)
+	assert.Equal(t, steam, country, "Steam rules %d, country rules %d", steam, country)
 }
 
 func TestReorderOverlappingSplitGroups(t *testing.T) {
@@ -161,23 +140,17 @@ networks:
 clients:
   - {name: Laptop, mac: "02:00:00:00:00:01", ip: 192.168.7.42, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	assertOrder := func(first, second string) {
 		t.Helper()
 		out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		var parsed struct {
 			Route struct {
 				Rules []json.RawMessage `json:"rules"`
 			} `json:"route"`
 		}
-		if err := json.Unmarshal(out.SingBox, &parsed); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, json.Unmarshal(out.SingBox, &parsed))
 		for _, source := range []string{`"clients-split"`, `"192.168.7.0/24"`} {
 			var routes []string
 			for _, raw := range parsed.Route.Rules {
@@ -188,14 +161,10 @@ clients:
 				var rule struct {
 					Outbound string `json:"outbound"`
 				}
-				if err := json.Unmarshal(raw, &rule); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, json.Unmarshal(raw, &rule))
 				routes = append(routes, rule.Outbound)
 			}
-			if got := strings.Join(routes, ","); got != first+","+second {
-				t.Errorf("%s: overlapping rule precedence = %s, want %s,%s", source, got, first, second)
-			}
+			assert.Equal(t, []string{first, second}, routes, "%s: overlapping rule precedence", source)
 		}
 	}
 	assertOrder("direct", "work")
@@ -217,25 +186,16 @@ groups:
 networks:
   - {name: Home, cidr: 192.168.7.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(out.Categories, ",") != "RE-FILTER,RU-BLOCKED,RU-WHITELIST" || strings.Join(out.Countries, ",") != "RU" {
-		t.Fatalf("Categories=%v Countries=%v", out.Categories, out.Countries)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"RE-FILTER", "RU-BLOCKED", "RU-WHITELIST"}, out.Categories)
+	require.Equal(t, []string{"RU"}, out.Countries)
 	sb := string(out.SingBox)
 	for _, want := range []string{`"geocat-ru-blocked"`, `"geocat-re-filter"`, `"geocat-ru-whitelist"`, `geocat-ru-whitelist.json`} {
-		if !strings.Contains(sb, want) {
-			t.Errorf("missing %s in sing-box config", want)
-		}
+		assert.Contains(t, sb, want, "missing %s in sing-box config", want)
 	}
 	// Categories need an enabled category database; a country database is not enough.
 	cfg.GeoIP.Databases = []model.GeoIPDatabase{{ID: "dbip", Enabled: true}}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "category database") {
-		t.Fatalf("want error without category database: %v", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "category database", "want error without category database")
 }

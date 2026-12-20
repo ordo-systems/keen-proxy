@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +20,8 @@ import (
 	"github.com/sagernet/sing-box/route"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testDialErrorKey struct{}
@@ -74,15 +75,12 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 			system := journal.New(journal.Options{Dedup: true})
 			core := Engine{LogOutput: path, OnConnectionError: system.AddConnectionError}
 			t.Cleanup(func() { core.Close() })
-			if _, err := core.Apply([]byte(`{"log":` + cfg.options + `,"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
-				t.Fatal(err)
-			}
+			_, err := core.Apply([]byte(`{"log":` + cfg.options + `,"outbounds":[{"type":"direct","tag":"direct"}]}`))
+			require.NoError(t, err)
 			local := &localDeliveryTracker{}
 			if cfg.localKnown {
 				snapshot, err := newLocalDeliverySnapshot([]netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")})
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				local.snapshot.Store(snapshot)
 			}
 			core.inbound.local = local
@@ -125,9 +123,8 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 					}
 					var closed bool
 					onClose := func(err error) {
-						if closed || !errors.Is(err, cause) {
-							t.Errorf("%s: close handler repeated or got a different error: %v", flow.reason, err)
-						}
+						assert.False(t, closed, "%s: close handler repeated", flow.reason)
+						assert.ErrorIs(t, err, cause, "%s: close handler got a different error", flow.reason)
 						closed = true
 					}
 					if flow.udp {
@@ -135,22 +132,16 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 						packet := &closingPacketConn{}
 						tp.NewPacketConnectionEx(context.WithValue(ctx, admissionKey{}, admission), packet,
 							M.SocksaddrFromNetIP(addr), M.SocksaddrFromNetIP(destination), N.AppendClose(onClose, admission.closed))
-						if !packet.closed {
-							t.Errorf("%s: packet connection was not closed", flow.reason)
-						}
+						assert.True(t, packet.closed, "%s: packet connection was not closed", flow.reason)
 					} else {
 						conn := &stubAddrConn{local: net.TCPAddrFromAddrPort(destination)}
 						if source.IsValid() {
 							conn.remote = net.TCPAddrFromAddrPort(addr)
 						}
 						tp.NewConnection(ctx, conn, adapter.InboundContext{Source: M.SocksaddrFromNetIP(addr)}, onClose)
-						if !conn.closed.Load() {
-							t.Errorf("%s: TCP connection was not closed", flow.reason)
-						}
+						assert.True(t, conn.closed.Load(), "%s: TCP connection was not closed", flow.reason)
 					}
-					if !closed {
-						t.Errorf("%s: close handler was not called", flow.reason)
-					}
+					assert.True(t, closed, "%s: close handler was not called", flow.reason)
 				}()
 			}
 			timer := time.NewTimer(3 * time.Second)
@@ -160,7 +151,7 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 				case <-started:
 				case <-timer.C:
 					close(release)
-					t.Fatal("not all connections reached the concurrent outbound dials")
+					require.FailNow(t, "not all connections reached the concurrent outbound dials")
 				}
 			}
 			close(release)
@@ -168,12 +159,10 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 				select {
 				case <-done:
 				case <-timer.C:
-					t.Fatal("outbound failures did not finish")
+					require.FailNow(t, "outbound failures did not finish")
 				}
 			}
-			if err := core.Close(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, core.Close())
 
 			// Read native output through the production pipe reader and mirror.
 			var mirror bytes.Buffer
@@ -181,7 +170,7 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 				defer f.Close()
 				journal.ReadSingBox(f, system, &mirror)
 			} else if cfg.errorsEnabled || !errors.Is(err, os.ErrNotExist) {
-				t.Fatal(err)
+				require.NoError(t, err)
 			}
 			for _, flow := range flows {
 				operation := "open connection"
@@ -191,22 +180,24 @@ func TestInterceptedConnectionErrorUsesFlowSource(t *testing.T) {
 				wantNative := "connection: " + operation + " to 203.0.113.22:22 using outbound/synthetic[test-hop]: " + flow.reason + ": i/o timeout"
 				logs := system.Find(journal.Query{Text: flow.reason}, journal.Fields[journal.System]).Entries
 				if !cfg.errorsEnabled || flow.overrideToDebug {
-					if len(logs) != 0 || strings.Contains(mirror.String(), flow.reason) {
-						t.Errorf("suppressed dial failure was logged: %+v", logs)
-					}
+					assert.Empty(t, logs, "suppressed dial failure was logged")
+					assert.NotContains(t, mirror.String(), flow.reason, "suppressed dial failure was logged")
 					continue
 				}
-				if !strings.Contains(mirror.String(), wantNative) || len(logs) == 0 || logs[0].Message != wantNative ||
-					(flow.source != "" && strings.Contains(mirror.String(), flow.source)) {
-					t.Errorf("native output lost the error or gained a client address: %+v / %s", logs, &mirror)
+				assert.Contains(t, mirror.String(), wantNative, "native output lost the error: %+v", logs)
+				if assert.NotEmpty(t, logs, "native output lost the error: %s", &mirror) {
+					assert.Equal(t, wantNative, logs[0].Message, "native output lost the error")
+				}
+				if flow.source != "" {
+					assert.NotContains(t, mirror.String(), flow.source, "native output gained a client address: %+v", logs)
 				}
 				if flow.private && cfg.localKnown {
 					want := "Client connection error from " + flow.source + ": " + wantNative
-					if len(logs) != 2 || logs[1].Message != want {
-						t.Errorf("%s: expected its own private diagnostic, got %+v", flow.reason, logs)
+					if assert.Len(t, logs, 2, "%s: expected its own private diagnostic", flow.reason) {
+						assert.Equal(t, want, logs[1].Message, "%s: expected its own private diagnostic", flow.reason)
 					}
-				} else if len(logs) != 1 {
-					t.Errorf("%s: unexpected source attribution: %+v", flow.reason, logs)
+				} else {
+					assert.Len(t, logs, 1, "%s: unexpected source attribution", flow.reason)
 				}
 			}
 		})

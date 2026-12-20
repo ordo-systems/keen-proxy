@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -22,9 +23,7 @@ func finalizeTypedMessage(t *testing.T, query string, qtype uint16, lines ...str
 	m.SetQuestion(query, qtype)
 	for _, line := range lines {
 		rr, err := dns.NewRR(line)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		m.Answer = append(m.Answer, rr)
 	}
 	return m
@@ -143,11 +142,9 @@ func TestFinalizeAnswerTTLs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := finalizeTestMessage(t, "www.example.com.", tc.lines...)
-			if ok := finalizeAnswerTTLs(m, received, tc.now); ok != tc.ok {
-				t.Fatalf("finalize = %v, want %v", ok, tc.ok)
-			}
-			if tc.ok && firstATTL(m) != tc.ttl {
-				t.Fatalf("A TTL = %d, want %d", firstATTL(m), tc.ttl)
+			require.Equal(t, tc.ok, finalizeAnswerTTLs(m, received, tc.now), "finalize")
+			if tc.ok {
+				require.Equal(t, tc.ttl, firstATTL(m), "A TTL")
 			}
 		})
 	}
@@ -184,13 +181,9 @@ func TestFinalizeAnswerTTLsCycles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := finalizeTestMessage(t, "www.example.com.", tc.lines...)
-			if ok := finalizeAnswerTTLs(m, received, now); ok != tc.ok {
-				t.Fatalf("finalize = %v, want %v", ok, tc.ok)
-			}
+			require.Equal(t, tc.ok, finalizeAnswerTTLs(m, received, now), "finalize")
 			for i, want := range tc.ttls {
-				if got := m.Answer[i].Header().Ttl; got != want {
-					t.Fatalf("answer[%d] TTL = %d, want %d", i, got, want)
-				}
+				require.Equal(t, want, m.Answer[i].Header().Ttl, "answer[%d] TTL", i)
 			}
 		})
 	}
@@ -205,15 +198,10 @@ func TestFinalizeAnswerTTLsLeavesEDNS(t *testing.T) {
 	opt.SetDo()
 	before := opt.Hdr.Ttl
 	m.Extra = append(m.Extra, opt)
-	if !finalizeAnswerTTLs(m, received, received.Add(10*time.Second)) {
-		t.Fatal("live answer rejected")
-	}
-	if opt.Hdr.Ttl != before || !opt.Do() {
-		t.Fatalf("EDNS flags changed: %#x -> %#x", before, opt.Hdr.Ttl)
-	}
-	if got := answerTTL(m); got != 20 {
-		t.Fatalf("address TTL = %d, want 20", got)
-	}
+	require.True(t, finalizeAnswerTTLs(m, received, received.Add(10*time.Second)), "live answer rejected")
+	require.Equal(t, before, opt.Hdr.Ttl, "EDNS flags changed")
+	require.True(t, opt.Do(), "EDNS DO flag cleared")
+	require.Equal(t, uint32(20), answerTTL(m), "address TTL")
 }
 
 // upstreamWithResponse serves build(request) over UDP and TCP.
@@ -223,20 +211,18 @@ func upstreamWithResponse(t *testing.T, build func(*dns.Msg) *dns.Msg) model.Ups
 		_ = w.WriteMsg(build(r))
 	})
 	pc, ln, err := listenDNS("udp", "tcp", "127.0.0.1:0", net.ListenPacket, net.Listen)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	udp := &dns.Server{PacketConn: pc, Handler: h}
 	tcp := &dns.Server{Listener: ln, Handler: h}
 	if err := activateDNS(udp); err != nil {
 		pc.Close()
 		ln.Close()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	t.Cleanup(func() { _ = udp.Shutdown() })
 	if err := activateDNS(tcp); err != nil {
 		ln.Close()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	t.Cleanup(func() { _ = tcp.Shutdown() })
 	return model.Upstream{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: uint16(pc.LocalAddr().(*net.UDPAddr).Port)}
@@ -324,29 +310,22 @@ func TestLANReplyAgesTTLAfterCallback(t *testing.T) {
 				select {
 				case <-entered:
 				case <-time.After(3 * time.Second):
-					t.Fatal("callback was not reached")
+					require.Fail(t, "callback was not reached")
 				}
 				time.Sleep(300 * time.Millisecond)
 				close(release)
 				r := <-done
-				if r.err != nil {
-					t.Fatal(r.err)
-				}
+				require.NoError(t, r.err)
 				a, ok := r.msg.Answer[0].(*dns.A)
-				if !ok {
-					t.Fatalf("answer = %v", r.msg.Answer)
-				}
-				if a.Hdr.Ttl >= 300 || a.Hdr.Ttl < 295 {
-					t.Fatalf("LAN TTL = %d, want the remaining lifetime", a.Hdr.Ttl)
-				}
+				require.True(t, ok, "answer = %v", r.msg.Answer)
+				require.Less(t, a.Hdr.Ttl, uint32(300), "LAN TTL = %d, want the remaining lifetime", a.Hdr.Ttl)
+				require.GreaterOrEqual(t, a.Hdr.Ttl, uint32(295), "LAN TTL = %d, want the remaining lifetime", a.Hdr.Ttl)
 				if observe {
 					select {
 					case got := <-observedTTL:
-						if got != 300 {
-							t.Fatalf("observer saw an aged TTL %d", got)
-						}
+						require.Equal(t, uint32(300), got, "observer saw an aged TTL")
 					default:
-						t.Fatal("observation callback missing")
+						require.Fail(t, "observation callback missing")
 					}
 				}
 			})
@@ -378,14 +357,14 @@ func TestLANReplyExpiredPathFails(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("observer was not reached")
+		require.Fail(t, "observer was not reached")
 	}
 	time.Sleep(1050 * time.Millisecond)
 	close(release)
 	resp := <-done
-	if resp == nil || resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-		t.Fatalf("expired path reached the client: %v", resp)
-	}
+	require.NotNil(t, resp, "expired path reached the client")
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "expired path reached the client: %v", resp)
+	require.Empty(t, resp.Answer, "expired path reached the client: %v", resp)
 }
 
 // A zero-TTL CNAME still reaches the client for the current transaction; only
@@ -400,9 +379,8 @@ func TestLANReplyZeroCNAMEPasses(t *testing.T) {
 	s := startServer(t, Config{Upstreams: []model.Upstream{upstream}})
 	for _, network := range []string{"udp", "tcp"} {
 		resp := query(t, s.Addr(), network, "www.example.com", dns.TypeA)
-		if resp.Rcode != dns.RcodeSuccess || firstA(resp) != "203.0.113.1" {
-			t.Fatalf("%s: zero-TTL CNAME was not forwarded: %v", network, resp)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "%s: zero-TTL CNAME was not forwarded: %v", network, resp)
+		require.Equal(t, "203.0.113.1", firstA(resp), "%s: zero-TTL CNAME was not forwarded: %v", network, resp)
 	}
 }
 
@@ -450,23 +428,25 @@ func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 			select {
 			case <-entered:
 			case <-time.After(3 * time.Second):
-				t.Fatal("observer was not reached")
+				require.Fail(t, "observer was not reached")
 			}
 			time.Sleep(tc.wait)
 			close(release)
 			resp := <-done
 			if tc.expired {
-				if resp == nil || resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-					t.Fatalf("expired zero-mixed chain reached the client: %v", resp)
-				}
+				require.NotNil(t, resp, "expired zero-mixed chain reached the client")
+				require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "expired zero-mixed chain reached the client: %v", resp)
+				require.Empty(t, resp.Answer, "expired zero-mixed chain reached the client: %v", resp)
 				return
 			}
-			if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
-				t.Fatalf("live routed chain: %v", resp)
-			}
-			if a, ok := resp.Answer[0].(*dns.A); !ok || a.Hdr.Name != "example.com." || a.Hdr.Ttl != 0 || a.A.String() != "203.0.113.1" {
-				t.Fatalf("live routed address: %v, want example.com. with TTL 0", resp.Answer[0])
-			}
+			require.NotNil(t, resp, "live routed chain")
+			require.Equal(t, dns.RcodeSuccess, resp.Rcode, "live routed chain: %v", resp)
+			require.Len(t, resp.Answer, 1, "live routed chain: %v", resp)
+			a, ok := resp.Answer[0].(*dns.A)
+			require.True(t, ok, "live routed address: %v", resp.Answer[0])
+			require.Equal(t, "example.com.", a.Hdr.Name, "live routed address: %v", resp.Answer[0])
+			require.Equal(t, uint32(0), a.Hdr.Ttl, "live routed address: %v", resp.Answer[0])
+			require.Equal(t, "203.0.113.1", a.A.String(), "live routed address: %v", resp.Answer[0])
 		})
 	}
 }
@@ -475,12 +455,8 @@ func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 func TestFinalizeAnswerTTLsRejectsExpiredLongChain(t *testing.T) {
 	received := time.Unix(1000, 0)
 	now := received.Add(2 * time.Second)
-	if !finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(0)...), received, now) {
-		t.Fatal("all-live long chain was rejected")
-	}
-	if finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(17)...), received, now) {
-		t.Fatal("long chain with an expired 17th link was accepted")
-	}
+	require.True(t, finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(0)...), received, now), "all-live long chain was rejected")
+	require.False(t, finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(17)...), received, now), "long chain with an expired 17th link was accepted")
 }
 
 func longChainLines(shortHop int) []string {
@@ -504,9 +480,7 @@ func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
 	answers := make([]dns.RR, 0, len(lines))
 	for _, line := range lines {
 		rr, err := dns.NewRR(line)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		answers = append(answers, rr)
 	}
 	for _, network := range []string{"udp", "tcp"} {
@@ -527,12 +501,9 @@ func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
 			req.SetQuestion("www.example.com.", dns.TypeA)
 			req.SetEdns0(4096, false)
 			resp, _, err := client.Exchange(req, s.Addr())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.Rcode != dns.RcodeSuccess || firstA(resp) != "203.0.113.1" {
-				t.Fatalf("live long chain was not forwarded: %v", resp)
-			}
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, resp.Rcode, "live long chain was not forwarded: %v", resp)
+			require.Equal(t, "203.0.113.1", firstA(resp), "live long chain was not forwarded: %v", resp)
 		})
 	}
 }
@@ -545,12 +516,10 @@ func TestFinalizeAnswerTTLsAcceptsNonAddressChain(t *testing.T) {
 	lines[len(lines)-1] = "c17.example.net. 30 IN TXT \"ok\""
 	for _, qtype := range []uint16{dns.TypeTXT, dns.TypeA} {
 		m := finalizeTypedMessage(t, "www.example.com.", qtype, lines...)
-		if !finalizeAnswerTTLs(m, received, received.Add(2*time.Second)) {
-			t.Fatalf("qtype %d: non-address chain was rejected", qtype)
-		}
+		require.True(t, finalizeAnswerTTLs(m, received, received.Add(2*time.Second)), "qtype %d: non-address chain was rejected", qtype)
 		for _, rr := range m.Answer {
-			if txt, ok := rr.(*dns.TXT); ok && txt.Hdr.Ttl != 28 {
-				t.Fatalf("qtype %d: TXT TTL = %d, want 28", qtype, txt.Hdr.Ttl)
+			if txt, ok := rr.(*dns.TXT); ok {
+				require.Equal(t, uint32(28), txt.Hdr.Ttl, "qtype %d: TXT TTL", qtype)
 			}
 		}
 	}
@@ -578,21 +547,20 @@ func TestLANReplyAgesNegativeAuthority(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("route callback was not reached")
+		require.Fail(t, "route callback was not reached")
 	}
 	time.Sleep(300 * time.Millisecond)
 	close(release)
 	resp := <-done
-	if resp == nil || resp.Rcode != dns.RcodeNameError {
-		t.Fatalf("response = %v, want NXDOMAIN", resp)
-	}
+	require.NotNil(t, resp, "want NXDOMAIN")
+	require.Equal(t, dns.RcodeNameError, resp.Rcode, "response = %v, want NXDOMAIN", resp)
 	var soa *dns.SOA
 	for _, rr := range resp.Ns {
 		if record, ok := rr.(*dns.SOA); ok {
 			soa = record
 		}
 	}
-	if soa == nil || soa.Hdr.Ttl >= 10 || soa.Hdr.Ttl < 8 {
-		t.Fatalf("SOA TTL = %v, want the remaining lifetime", soa)
-	}
+	require.NotNil(t, soa, "missing SOA record")
+	require.Less(t, soa.Hdr.Ttl, uint32(10), "SOA TTL = %v, want the remaining lifetime", soa)
+	require.GreaterOrEqual(t, soa.Hdr.Ttl, uint32(8), "SOA TTL = %v, want the remaining lifetime", soa)
 }

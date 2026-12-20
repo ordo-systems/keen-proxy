@@ -2,13 +2,13 @@ package compile
 
 import (
 	"encoding/json"
-	"errors"
 	"math"
 	"net/netip"
-	"reflect"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
@@ -32,17 +32,13 @@ func TestCompilePipelineScopeGuard(t *testing.T) {
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			out, err := Compile(Input{Config: cfg, AcceptedScope: accepted, ScopeGuard: step.guard})
-			if err != nil {
-				t.Fatal(err)
+			require.NoError(t, err)
+			assert.Equal(t, step.wantGuarded, out.Plan.ScopeGuardOnly)
+			if assert.NotNil(t, out.Plan.OpenWrtScope) {
+				assert.Equal(t, []netip.Prefix{netip.MustParsePrefix(step.wantSource)}, out.Plan.OpenWrtScope.ExcludedSources)
 			}
-			if out.Plan.ScopeGuardOnly != step.wantGuarded || out.Plan.OpenWrtScope == nil ||
-				!reflect.DeepEqual(out.Plan.OpenWrtScope.ExcludedSources, []netip.Prefix{netip.MustParsePrefix(step.wantSource)}) {
-				t.Errorf("guard or scope exclusions differ from the expected snapshot: %+v", out.Plan)
-			}
-			if strings.Contains(string(out.SingBox), `"tag": "openwrt-scoped-tcp-in"`) != step.wantScoped ||
-				!strings.Contains(string(out.SingBox), `"tag": "tcp-in"`) {
-				t.Errorf("compiled core must keep the ordinary inlet and scoped inlet=%t", step.wantScoped)
-			}
+			assert.Equal(t, step.wantScoped, strings.Contains(string(out.SingBox), `"tag": "openwrt-scoped-tcp-in"`), "compiled core scoped inlet")
+			assert.Contains(t, string(out.SingBox), `"tag": "tcp-in"`, "compiled core must keep the ordinary inlet")
 		})
 	}
 }
@@ -67,126 +63,97 @@ clients:
   - {mac: "02:00:00:00:00:01", ip: 192.0.2.12, mode: full, target: relay}
   - {mac: "02:00:00:00:00:02", ip: 192.0.2.14, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	in := Input{Config: cfg, RuleSetDir: "fixture-sets", ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}}
 	compile := func(in Input) Output {
 		t.Helper()
 		out, err := Compile(in)
-		if err != nil || len(out.SingBox) == 0 {
-			t.Fatalf("expected an installable engine configuration, got err=%v and %d engine bytes", err, len(out.SingBox))
-		}
+		require.NoError(t, err, "expected an installable engine configuration")
+		require.NotEmpty(t, out.SingBox, "expected an installable engine configuration")
 		return out
 	}
 
 	watched := compile(in)
 	p := watched.Plan
-	if !p.FakeIP || !p.BlockEncryptedDNS || p.Mode != model.InterceptTProxy || p.DNSPort != 15353 ||
-		p.TCPPort != 15400 || p.UDPPort != 15401 || p.FWMark != 42 ||
-		!slices.Equal(p.Interfaces, []string{"br-home"}) ||
-		!slices.Equal(p.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}) {
-		t.Errorf("unexpected preflight firewall plan: %+v", p)
-	}
-	if want := []netip.Addr{netip.MustParseAddr("192.0.2.9"), netip.MustParseAddr("192.0.2.7")}; !reflect.DeepEqual(p.DNSBypassSources, want) {
-		t.Errorf("DNS exemptions = %v, want %v", p.DNSBypassSources, want)
-	}
-	if want := []model.BypassMatch{{Protocol: "tcp", Source: netip.MustParsePrefix("192.0.2.12/32"), Destination: netip.MustParsePrefix("203.0.113.8/32")}}; !reflect.DeepEqual(p.InterceptionBypass, want) {
-		t.Errorf("interception exemptions = %v, want %v", p.InterceptionBypass, want)
-	}
-	if !slices.Contains(p.Bypass, netip.MustParsePrefix("10.0.0.0/8")) ||
-		!slices.Contains(p.Bypass, netip.MustParsePrefix("203.0.113.4/32")) ||
-		slices.Contains(p.Bypass, netip.MustParsePrefix("203.0.113.5/32")) {
-		t.Errorf("expected a private bypass and only the standalone server exemption: %v", p.Bypass)
-	}
+	assert.True(t, p.FakeIP)
+	assert.True(t, p.BlockEncryptedDNS)
+	assert.Equal(t, model.InterceptTProxy, p.Mode)
+	assert.Equal(t, uint16(15353), p.DNSPort)
+	assert.Equal(t, uint16(15400), p.TCPPort)
+	assert.Equal(t, uint16(15401), p.UDPPort)
+	assert.Equal(t, uint32(42), p.FWMark)
+	assert.Equal(t, []string{"br-home"}, p.Interfaces)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}, p.ProtectedPrefixes)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.9"), netip.MustParseAddr("192.0.2.7")}, p.DNSBypassSources)
+	assert.Equal(t, []model.BypassMatch{{Protocol: "tcp", Source: netip.MustParsePrefix("192.0.2.12/32"), Destination: netip.MustParsePrefix("203.0.113.8/32")}}, p.InterceptionBypass)
+	assert.Contains(t, p.Bypass, netip.MustParsePrefix("10.0.0.0/8"))
+	assert.Contains(t, p.Bypass, netip.MustParsePrefix("203.0.113.4/32"))
+	assert.NotContains(t, p.Bypass, netip.MustParsePrefix("203.0.113.5/32"))
 	wantHosts := map[string]string{"relay": "203.0.113.4", "member": "203.0.113.5"}
 	wantFailover := []FailoverChain{{ID: "relay", Tag: "failover-relay", Chain: []string{"relay", "direct"}}}
 	wantSubscriptions := []SubscriptionChain{{ID: "feed", Tag: "subscription-feed", Mode: "auto", Members: []string{"member"}}}
-	if !reflect.DeepEqual(watched.ServerHosts, wantHosts) || !reflect.DeepEqual(watched.Failover, wantFailover) || !reflect.DeepEqual(watched.Subscriptions, wantSubscriptions) {
-		t.Errorf("unexpected transport metadata: hosts=%v failover=%+v subscriptions=%+v", watched.ServerHosts, watched.Failover, watched.Subscriptions)
-	}
-	if watched.InlineClientRules || watched.BoundClientMembers != nil || watched.DirectClassBases != nil ||
-		watched.DirectSourceTags != nil || watched.DirectSelectorHeads != nil {
-		t.Errorf("unbound configuration acquired inline routing metadata")
-	}
+	assert.Equal(t, wantHosts, watched.ServerHosts)
+	assert.Equal(t, wantFailover, watched.Failover)
+	assert.Equal(t, wantSubscriptions, watched.Subscriptions)
+	assert.False(t, watched.InlineClientRules, "unbound configuration acquired inline routing metadata")
+	assert.Nil(t, watched.BoundClientMembers, "unbound configuration acquired inline routing metadata")
+	assert.Nil(t, watched.DirectClassBases, "unbound configuration acquired inline routing metadata")
+	assert.Nil(t, watched.DirectSourceTags, "unbound configuration acquired inline routing metadata")
+	assert.Nil(t, watched.DirectSelectorHeads, "unbound configuration acquired inline routing metadata")
 	testPipelineRuleSets(t, watched, false)
 
 	runtime := in
 	runtime.IngressInterfaces = []string{}
-	if got := compile(runtime).Plan.Interfaces; got == nil || len(got) != 0 {
-		t.Errorf("explicitly empty live ingress must not fall back to configured interfaces: %#v", got)
-	}
+	assert.Equal(t, []string{}, compile(runtime).Plan.Interfaces, "explicitly empty live ingress must not fall back to configured interfaces")
 	runtimeCfg := *cfg
 	runtime.Config = &runtimeCfg
 	runtimeCfg.DNS.BypassSources = []string{"192.0.2.9"}
-	if got := compile(runtime).Plan.DNSBypassSources; !reflect.DeepEqual(got, []netip.Addr{netip.MustParseAddr("192.0.2.9")}) {
-		t.Errorf("one DNS exemption must be preserved: %#v", got)
-	}
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.9")}, compile(runtime).Plan.DNSBypassSources, "one DNS exemption must be preserved")
 	runtimeCfg.DNS.BypassSources = nil
-	if got := compile(runtime).Plan.DNSBypassSources; got != nil {
-		t.Errorf("unset DNS exemptions must stay nil: %#v", got)
-	}
+	assert.Nil(t, compile(runtime).Plan.DNSBypassSources, "unset DNS exemptions must stay nil")
 	runtimeCfg.DNS.BypassSources = []string{}
-	if got := compile(runtime).Plan.DNSBypassSources; got != nil {
-		t.Errorf("explicitly empty DNS exemptions must compile to nil: %#v", got)
-	}
+	assert.Nil(t, compile(runtime).Plan.DNSBypassSources, "explicitly empty DNS exemptions must compile to nil")
 
 	cfg.Clients[0].DirectSourceIPv4 = "198.51.100.10"
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	inline := compile(in)
-	if !inline.InlineClientRules || len(inline.Plan.Sources) != 3 || !reflect.DeepEqual(inline.Plan, watched.Plan) {
-		t.Errorf("binding must switch client artifacts without changing firewall participation: %+v", inline.Plan)
-	}
+	assert.True(t, inline.InlineClientRules)
+	assert.Len(t, inline.Plan.Sources, 3)
+	assert.Equal(t, watched.Plan, inline.Plan, "binding must switch client artifacts without changing firewall participation")
 	testPipelineRuleSets(t, inline, true)
 	wantBindingTag := "direct-source-198.51.100.10_"
 	wantSelectorTag := "failover-relay/" + wantBindingTag
-	if want := (map[string]model.DirectSource{wantBindingTag: {IPv4: "198.51.100.10"}}); !reflect.DeepEqual(inline.DirectSourceTags, want) {
-		t.Errorf("source bindings = %v, want %v", inline.DirectSourceTags, want)
-	}
-	if want := (map[string]string{wantSelectorTag: "relay"}); !reflect.DeepEqual(inline.DirectSelectorHeads, want) {
-		t.Errorf("selector heads = %v, want %v", inline.DirectSelectorHeads, want)
-	}
-	if want := ([]BoundDirectSelector{{Tag: wantSelectorTag, Direct: wantBindingTag}}); len(inline.Failover) != 1 || !reflect.DeepEqual(inline.Failover[0].BoundDirect, want) {
-		t.Errorf("bound selector must participate in failover: %+v", inline.Failover)
+	assert.Equal(t, map[string]model.DirectSource{wantBindingTag: {IPv4: "198.51.100.10"}}, inline.DirectSourceTags)
+	assert.Equal(t, map[string]string{wantSelectorTag: "relay"}, inline.DirectSelectorHeads)
+	if assert.Len(t, inline.Failover, 1, "bound selector must participate in failover") {
+		assert.Equal(t, []BoundDirectSelector{{Tag: wantSelectorTag, Direct: wantBindingTag}}, inline.Failover[0].BoundDirect)
 	}
 	var engine struct {
 		Route struct {
 			Rules []map[string]any
 		}
 	}
-	if err := json.Unmarshal(inline.SingBox, &engine); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(inline.SingBox, &engine))
 	for tag, base := range inline.DirectClassBases {
-		if base != "clients-full-relay" || !reflect.DeepEqual(inline.BoundClientMembers[tag], []string{"192.0.2.12/32"}) {
-			t.Errorf("bound class %q base=%q, members=%v", tag, base, inline.BoundClientMembers[tag])
-		}
+		assert.Equal(t, "clients-full-relay", base, "bound class %q base", tag)
+		assert.Equal(t, []string{"192.0.2.12/32"}, inline.BoundClientMembers[tag], "bound class %q members", tag)
 		want := map[string]any{"rule_set": []any{tag}, "outbound": wantSelectorTag}
-		if !slices.ContainsFunc(engine.Route.Rules, func(rule map[string]any) bool { return reflect.DeepEqual(rule, want) }) {
-			t.Errorf("bound Full class %q has no class-only route to %q", tag, wantSelectorTag)
-		}
+		assert.Contains(t, engine.Route.Rules, want, "bound Full class %q has no class-only route to %q", tag, wantSelectorTag)
 	}
-	if len(inline.DirectClassBases) != 1 || len(inline.BoundClientMembers) != 1 {
-		t.Fatalf("expected one occupied bound class: %v / %v", inline.DirectClassBases, inline.BoundClientMembers)
-	}
+	require.Len(t, inline.DirectClassBases, 1, "expected one occupied bound class")
+	require.Len(t, inline.BoundClientMembers, 1, "expected one occupied bound class")
 
 	// Compare complete outputs across independent compilations, then mutate
 	// the generated artifacts (not the runtime slices borrowed by the plan).
 	other := compile(in)
-	if !reflect.DeepEqual(inline, other) {
-		t.Fatal("identical inputs produced different artifacts")
-	}
+	require.Equal(t, inline, other, "identical inputs produced different artifacts")
 	generatedSnapshot := func(out Output) string {
 		t.Helper()
 		raw, err := json.Marshal([]any{
 			out.SingBox, out.RuleSets, out.ServerHosts, out.BoundClientMembers,
 			out.Failover, out.Subscriptions, out.Plan.Bypass,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return string(raw)
 	}
 	before := generatedSnapshot(other)
@@ -202,16 +169,11 @@ clients:
 	inline.Failover[0].Chain[0] = "changed"
 	inline.Subscriptions[0].Members[0] = "changed"
 	inline.Plan.Bypass[0] = netip.Prefix{}
-	if generatedSnapshot(other) != before {
-		t.Error("mutating one generation changed another generation's generated artifacts")
-	}
+	assert.Equal(t, before, generatedSnapshot(other), "mutating one generation changed another generation's generated artifacts")
 	recompiled := compile(in)
-	if !reflect.DeepEqual(other, recompiled) || generatedSnapshot(recompiled) != before {
-		t.Error("recompilation did not reproduce the original artifacts")
-	}
-	if cfg.Connections[0].Outbound["tag"] != nil {
-		t.Error("compilation changed the configured outbound tag")
-	}
+	assert.Equal(t, other, recompiled, "recompilation did not reproduce the original artifacts")
+	assert.Equal(t, before, generatedSnapshot(recompiled), "recompilation did not reproduce the original artifacts")
+	assert.Nil(t, cfg.Connections[0].Outbound["tag"], "compilation changed the configured outbound tag")
 }
 
 func testPipelineRuleSets(t *testing.T, out Output, inline bool) {
@@ -231,30 +193,29 @@ func testPipelineRuleSets(t *testing.T, out Output, inline bool) {
 			} `json:"rule_set"`
 		}
 	}
-	if err := json.Unmarshal(out.SingBox, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if len(doc.DNS.Servers) != 3 || !reflect.DeepEqual(doc.DNS.Servers[2].Names, []string{"a.test", "z.test"}) {
-		t.Errorf("engine did not publish sorted FakeIP names: %+v", doc.DNS)
+	require.NoError(t, json.Unmarshal(out.SingBox, &doc))
+	if assert.Len(t, doc.DNS.Servers, 3, "engine did not publish sorted FakeIP names") {
+		assert.Equal(t, []string{"a.test", "z.test"}, doc.DNS.Servers[2].Names, "engine did not publish sorted FakeIP names")
 	}
 	fallbackFound, splitFound := false, false
 	for _, spec := range doc.Route.RuleSets {
 		switch {
 		case strings.HasPrefix(spec.Tag, "dns-"):
 			fallbackFound = true
-			if spec.Type != "local" || spec.Path != "fixture-sets/"+spec.Tag+".json" ||
-				string(out.RuleSets[spec.Tag+".json"]) != `{"rules":[{"ip_cidr":["255.255.255.255/32"]}],"version":3}` {
-				t.Errorf("DNS fallback did not reference its generated nonmatching file: %+v, %s", spec, out.RuleSets[spec.Tag+".json"])
-			}
+			assert.Equal(t, "local", spec.Type, "DNS fallback did not reference its generated nonmatching file: %+v", spec)
+			assert.Equal(t, "fixture-sets/"+spec.Tag+".json", spec.Path, "DNS fallback did not reference its generated nonmatching file: %+v", spec)
+			assert.Equal(t, `{"rules":[{"ip_cidr":["255.255.255.255/32"]}],"version":3}`, string(out.RuleSets[spec.Tag+".json"]))
 		case spec.Tag == "clients-split":
 			splitFound = true
 			if inline {
-				if spec.Type != "inline" || spec.Path != "" || len(spec.Rules) != 1 ||
-					!reflect.DeepEqual(spec.Rules[0].Sources, []string{"192.0.2.14/32"}) {
-					t.Errorf("inline rule did not publish the split client's address: %+v", spec)
+				assert.Equal(t, "inline", spec.Type)
+				assert.Empty(t, spec.Path)
+				if assert.Len(t, spec.Rules, 1, "inline rule did not publish the split client's address: %+v", spec) {
+					assert.Equal(t, []string{"192.0.2.14/32"}, spec.Rules[0].Sources)
 				}
-			} else if spec.Type != "local" || spec.Path != "fixture-sets/clients-split.json" {
-				t.Errorf("watched split rule did not reference its local file: %+v", spec)
+			} else {
+				assert.Equal(t, "local", spec.Type, "watched split rule did not reference its local file: %+v", spec)
+				assert.Equal(t, "fixture-sets/clients-split.json", spec.Path, "watched split rule did not reference its local file: %+v", spec)
 			}
 		}
 	}
@@ -269,19 +230,16 @@ func testPipelineRuleSets(t *testing.T, out Output, inline bool) {
 			var set struct {
 				Rules []map[string][]string `json:"rules"`
 			}
-			if err := json.Unmarshal(out.RuleSets[watched.file], &set); err != nil {
-				t.Errorf("decode watched rule set %s: %v", watched.file, err)
+			if !assert.NoError(t, json.Unmarshal(out.RuleSets[watched.file], &set), "decode watched rule set %s", watched.file) {
 				continue
 			}
 			want := []map[string][]string{{"source_ip_cidr": {watched.source}}}
-			if !reflect.DeepEqual(set.Rules, want) {
-				t.Errorf("watched rule set %s has rules %v, want exactly %v", watched.file, set.Rules, want)
-			}
+			assert.Equal(t, want, set.Rules, "watched rule set %s", watched.file)
 		}
 	}
-	if !fallbackFound || !splitFound || len(out.RuleSets) != wantCount {
-		t.Errorf("incomplete or unexpected rule sets, fallback=%t split=%t files=%d, want %d", fallbackFound, splitFound, len(out.RuleSets), wantCount)
-	}
+	assert.True(t, fallbackFound, "missing DNS fallback rule set")
+	assert.True(t, splitFound, "missing clients-split rule set")
+	assert.Len(t, out.RuleSets, wantCount)
 }
 
 func TestCompilePipelineFailurePriority(t *testing.T) {
@@ -301,18 +259,20 @@ func TestCompilePipelineFailurePriority(t *testing.T) {
 	assertFailure := func(sentinel error, context string) error {
 		t.Helper()
 		out, err := Compile(in)
-		if !reflect.DeepEqual(out, Output{}) || err == nil ||
-			(sentinel != nil && !errors.Is(err, sentinel)) || !strings.Contains(err.Error(), context) {
-			t.Fatalf("Compile = %+v, %v; want empty output and %q (%v)", out, err, context, sentinel)
+		require.Equal(t, Output{}, out)
+		require.Error(t, err)
+		if sentinel != nil {
+			require.ErrorIs(t, err, sentinel)
 		}
+		require.ErrorContains(t, err, context)
 		return err
 	}
 	assertFailure(ErrOpenWrtScopeTopology, "not an eligible")
 	in.IngressInterfaces = []string{"br0", "br-work"}
 	var rejected *LinkQueryError
-	if err := assertFailure(nil, "broken"); !errors.As(err, &rejected) || rejected.Connection != "broken" {
-		t.Fatalf("expected a typed connection rejection before bypass checks, got %v", err)
-	}
+	err := assertFailure(nil, "broken")
+	require.ErrorAs(t, err, &rejected, "expected a typed connection rejection before bypass checks")
+	require.Equal(t, "broken", rejected.Connection)
 	cfg.Connections = cfg.Connections[:2]
 	assertFailure(ErrFakeIPPoolConflict, "interception_bypass:")
 	cfg.InterceptionBypass = nil
@@ -320,9 +280,9 @@ func TestCompilePipelineFailurePriority(t *testing.T) {
 	cfg.Connections = cfg.Connections[:1]
 	assertFailure(ErrFakeIPPoolConflict, "198.18.75.0/24")
 	cfg.Groups[2].DisabledEntries = []string{"shared.example"}
-	if out, err := Compile(in); err != nil || out.Plan.FakeIP {
-		t.Fatalf("inactive FakeIP must not reject protected destinations: FakeIP=%t, err=%v", out.Plan.FakeIP, err)
-	}
+	out, err := Compile(in)
+	require.NoError(t, err, "inactive FakeIP must not reject protected destinations")
+	require.False(t, out.Plan.FakeIP, "inactive FakeIP must not reject protected destinations")
 
 	// A programmatic raw outbound can make encoding fail after the plan and
 	// policy have been built. Neither artifact may escape that failure.
@@ -330,9 +290,8 @@ func TestCompilePipelineFailurePriority(t *testing.T) {
 		ID: "unencodable", Type: model.ConnSingBox, Outbound: obj{"type": "direct", "bad": math.NaN()},
 	})
 	var unsupported *json.UnsupportedValueError
-	if err := assertFailure(nil, "NaN"); !errors.As(err, &unsupported) {
-		t.Fatalf("expected a typed engine encoding failure, got %v", err)
-	}
+	err = assertFailure(nil, "NaN")
+	require.ErrorAs(t, err, &unsupported, "expected a typed engine encoding failure")
 }
 
 func TestCompilePipelineIngressBudget(t *testing.T) {
@@ -346,9 +305,7 @@ clients:
   - {mac: "02:00:00:00:00:01", mode: "off"}
   - {mac: "02:00:00:00:00:02", ip: 192.0.2.12, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	// Four DNS rules, eight participant rules, two rules per learned Off
 	// exception. The extra observed address (not configuration) tips the plan.
 	atLimit := (model.MaxFirewallRules - 12) / 2
@@ -358,29 +315,28 @@ clients:
 	}
 	in := Input{Config: cfg, Neighbors: devices.Neighbors{Multiple: map[string][]devices.ARPBinding{offMAC: bindings[:atLimit]}}}
 	out, err := Compile(in)
-	if err != nil || len(out.Plan.ExcludedIngress) != atLimit || len(out.SingBox) == 0 {
-		t.Fatalf("budget equality must allow a complete plan: exclusions=%d, err=%v", len(out.Plan.ExcludedIngress), err)
-	}
+	require.NoError(t, err, "budget equality must allow a complete plan")
+	require.Len(t, out.Plan.ExcludedIngress, atLimit, "budget equality must allow a complete plan")
+	require.NotEmpty(t, out.SingBox, "budget equality must allow a complete plan")
 	in.Neighbors.Multiple[offMAC] = bindings
 	out, err = Compile(in)
 	var membership *IngressRuleBudgetMembership
-	if !reflect.DeepEqual(out, Output{}) || !errors.Is(err, ErrIngressRuleBudget) || errors.As(err, &membership) {
-		t.Fatalf("unbound over-budget plan leaked output or membership: error=%v, outputs empty=%t", err, reflect.DeepEqual(out, Output{}))
-	}
+	require.Equal(t, Output{}, out, "unbound over-budget plan leaked output")
+	require.ErrorIs(t, err, ErrIngressRuleBudget)
+	require.NotErrorAs(t, err, &membership, "unbound over-budget plan leaked membership")
 
 	cfg.Clients[1].DirectSourceIPv4 = "192.0.2.80"
 	// This makes encoding another possible failure; the rejected firewall
 	// plan must still return only class membership, never an installable Output.
 	cfg.Connections = []model.Connection{{ID: "unencodable", Type: model.ConnSingBox, Outbound: obj{"type": "direct", "bad": math.NaN()}}}
 	out, err = Compile(in)
-	if !reflect.DeepEqual(out, Output{}) || !errors.Is(err, ErrIngressRuleBudget) || !errors.As(err, &membership) ||
-		len(membership.Members) != 1 {
-		t.Fatalf("bound over-budget plan must return only membership in the error: error=%v, membership=%+v, outputs empty=%t", err, membership, reflect.DeepEqual(out, Output{}))
-	}
+	require.Equal(t, Output{}, out, "bound over-budget plan must return only membership in the error")
+	require.ErrorIs(t, err, ErrIngressRuleBudget)
+	require.ErrorAs(t, err, &membership)
+	require.Len(t, membership.Members, 1)
 	for tag, sources := range membership.Members {
-		if !strings.HasPrefix(tag, "clients-source-") || !reflect.DeepEqual(sources, []string{"192.0.2.12/32"}) {
-			t.Errorf("rejected plan reported wrong bound membership: %q = %v", tag, sources)
-		}
+		assert.True(t, strings.HasPrefix(tag, "clients-source-"), "rejected plan reported wrong bound membership: %q = %v", tag, sources)
+		assert.Equal(t, []string{"192.0.2.12/32"}, sources, "rejected plan reported wrong bound membership: %q", tag)
 	}
 
 	// If not even the classes can be built, there is no trustworthy bound
@@ -388,13 +344,13 @@ clients:
 	// fail before the bound budget error, but not before the unbound budget.
 	cfg.Clients[1].Mode, cfg.Clients[1].Target = model.ModeFull, "missing"
 	out, err = Compile(in)
-	if !reflect.DeepEqual(out, Output{}) || err == nil || errors.Is(err, ErrIngressRuleBudget) ||
-		!strings.Contains(err.Error(), "missing compiled client routing class") {
-		t.Fatalf("class failure lost priority for bound clients: error=%v, outputs empty=%t", err, reflect.DeepEqual(out, Output{}))
-	}
+	require.Equal(t, Output{}, out, "class failure lost priority for bound clients")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrIngressRuleBudget)
+	require.ErrorContains(t, err, "missing compiled client routing class")
 	cfg.Clients[1].DirectSourceIPv4 = ""
 	out, err = Compile(in)
-	if !reflect.DeepEqual(out, Output{}) || !errors.Is(err, ErrIngressRuleBudget) || errors.As(err, &membership) {
-		t.Fatalf("unbound budget failure lost priority over class failure: error=%v, outputs empty=%t", err, reflect.DeepEqual(out, Output{}))
-	}
+	require.Equal(t, Output{}, out, "unbound budget failure lost priority over class failure")
+	require.ErrorIs(t, err, ErrIngressRuleBudget)
+	require.NotErrorAs(t, err, &membership)
 }

@@ -1,39 +1,27 @@
 package compile
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/netip"
-	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSingBoxRenderingRegression(t *testing.T) {
 	marshal := func(t *testing.T, v any) []byte {
 		t.Helper()
 		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return raw
 	}
 	checkJSON := func(t *testing.T, name string, value any, literal string) {
 		t.Helper()
 		raw := marshal(t, value)
-		var got, want any
-		if err := json.Unmarshal(raw, &got); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal([]byte(literal), &want); err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s = %s; want %s", name, raw, literal)
-		}
+		assert.JSONEq(t, literal, string(raw), "%s", name)
 	}
 	boundNetwork := []policy{{
 		source: netip.MustParsePrefix("192.0.2.0/24"), mode: model.ModeFull, target: model.TargetDirect,
@@ -104,13 +92,10 @@ func TestSingBoxRenderingRegression(t *testing.T) {
 			{"type":"direct","tag":"direct-source-198.51.100.10_","inet4_bind_address":"198.51.100.10"}
 		]`)
 		checkJSON(t, "lx", got["lx"], `{"wg":{"buffers":{"read_datagram_count":32}}}`)
-		if !slices.Equal(geo.countries, []string{"CA", "US"}) || !slices.Equal(geo.categories, []string{"CATALOG"}) {
-			t.Errorf("database files requested = %+v; want CA, US and CATALOG", geo)
-		}
+		assert.Equal(t, []string{"CA", "US"}, geo.countries, "database files requested: %+v", geo)
+		assert.Equal(t, []string{"CATALOG"}, geo.categories, "database files requested: %+v", geo)
 		again, _ := render()
-		if !bytes.Equal(marshal(t, got), marshal(t, again)) {
-			t.Error("independent renders produced different byte sequences")
-		}
+		assert.Equal(t, marshal(t, got), marshal(t, again), "independent renders produced different byte sequences")
 	})
 
 	t.Run("ordinary UDP does not gain binding or endpoint options", func(t *testing.T) {

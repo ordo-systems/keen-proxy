@@ -3,10 +3,12 @@ package update
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUpdateStatusVisibilityRegression(t *testing.T) {
@@ -29,9 +31,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 	})
 	t.Run("missing_metadata_hides_job_and_cache", func(t *testing.T) {
 		m := newStatusVisibilityFixture(t, checked)
-		if err := os.Remove(m.metadata); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(m.metadata))
 		assertStatusVisibility(t, m.Status(), Status{Preferences: fallback})
 	})
 	t.Run("package_owner_offers_package_updates_without_rollback", func(t *testing.T) {
@@ -44,9 +44,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 	})
 	t.Run("pending_transaction_without_metadata_keeps_job", func(t *testing.T) {
 		m := newStatusVisibilityFixture(t, checked)
-		if err := os.Remove(m.metadata); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(m.metadata))
 		writeStatusVisibilityFile(t, m, "migration-in-progress", "synthetic pending marker\n")
 		assertStatusVisibility(t, m.Status(), Status{
 			PackageTransactionPending: true, Preferences: fallback, Job: job,
@@ -76,12 +74,8 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 	t.Run("unreadable_preferences_use_defaults_without_hiding_offer", func(t *testing.T) {
 		m := newStatusVisibilityFixture(t, checked)
 		path := filepath.Join(m.dir, "preferences.json")
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(path, 0700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.Mkdir(path, 0700))
 		want := ready
 		want.Preferences = Preferences{Time: "04:00", MigrateToPackage: preferenceBool(true)}
 		assertStatusVisibility(t, m.Status(), want)
@@ -121,7 +115,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 			select {
 			case <-done:
 			case <-time.After(writerTimeout):
-				t.Errorf("cache writer did not finish within %s", writerTimeout)
+				assert.Failf(t, "cache writer timeout", "cache writer did not finish within %s", writerTimeout)
 			}
 		}()
 
@@ -154,20 +148,15 @@ func newStatusVisibilityFixture(t *testing.T, checked time.Time) *Manager {
 
 func writeStatusVisibilityFile(t *testing.T, m *Manager, name, content string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(m.dir, name), []byte(content), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(m.dir, name), []byte(content), 0600))
 }
 
 func assertStatusVisibility(t *testing.T, got, want Status) {
 	t.Helper()
 	if want.Available {
-		if _, err := time.Parse(time.RFC3339, got.RouterTime); err != nil {
-			t.Errorf("router time = %q, want RFC3339 time", got.RouterTime)
-		}
+		_, err := time.Parse(time.RFC3339, got.RouterTime)
+		assert.NoError(t, err, "router time = %q, want RFC3339 time", got.RouterTime)
 		got.RouterTime = ""
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("update status = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "update status")
 }

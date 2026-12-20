@@ -8,14 +8,14 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestPolicyStrictAndExplicitDirectFallback(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ds := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) { m := new(dns.Msg); m.SetReply(r); w.WriteMsg(m) })}
 	go ds.ActivateAndServe()
 	defer ds.Shutdown()
@@ -28,20 +28,17 @@ func TestPolicyStrictAndExplicitDirectFallback(t *testing.T) {
 		s := New(Config{Upstreams: []model.Upstream{u}, DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, fmt.Errorf("tunnel down") }, DirectFallback: fallback, OnRoute: func(r string) { route = r }})
 		resp, _ := s.ResolveRaw(context.Background(), q)
 		if fallback {
-			if resp.Rcode != 0 || route != "direct-fallback" {
-				t.Fatal(resp, route)
-			}
-		} else if resp.Rcode != dns.RcodeServerFailure {
-			t.Fatal("strict leaked", resp)
+			require.Equal(t, 0, resp.Rcode, "resp=%v route=%q", resp, route)
+			require.Equal(t, "direct-fallback", route, "resp=%v", resp)
+		} else {
+			require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "strict leaked: %v", resp)
 		}
 	}
 }
 
 func TestRefusedResponseDoesNotBypassResolver(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ds := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeRefused)
@@ -53,12 +50,9 @@ func TestRefusedResponseDoesNotBypassResolver(t *testing.T) {
 	s := New(Config{Upstreams: []model.Upstream{u}})
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r, _ := s.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeRefused {
-		t.Fatal("upstream policy bypassed", r)
-	}
-	if !s.ups[0].available(time.Now()) {
-		t.Fatal("domain refusal quarantined server")
-	}
+	r, _ := s.ResolveRaw(context.Background(), q)
+	require.Equal(t, dns.RcodeRefused, r.Rcode, "upstream policy bypassed: %v", r)
+	require.True(t, s.ups[0].available(time.Now()), "domain refusal quarantined server")
 }
 
 func TestBootstrapUsesIP(t *testing.T) {
@@ -71,7 +65,5 @@ func TestBootstrapUsesIP(t *testing.T) {
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
 	s.ResolveRaw(context.Background(), q)
-	if got != "192.0.2.1:53" {
-		t.Fatal(got)
-	}
+	require.Equal(t, "192.0.2.1:53", got)
 }

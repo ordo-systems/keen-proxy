@@ -8,11 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestProbeTimeoutBounds(t *testing.T) {
@@ -28,48 +29,35 @@ func TestProbeTimeoutBounds(t *testing.T) {
 		{60, 10 * time.Second},
 	}
 	for _, tc := range cases {
-		if got := ProbeTimeout(tc.interval); got != tc.want {
-			t.Errorf("ProbeTimeout(%d) = %s, want %s", tc.interval, got, tc.want)
-		}
+		assert.Equal(t, tc.want, ProbeTimeout(tc.interval), "ProbeTimeout(%d)", tc.interval)
 	}
 }
 
 func TestProbeDNSErrorAndClassification(t *testing.T) {
 	cause := errors.New("servfail")
 	dnsErr := &ProbeDNSError{Host: "probe.example", Cause: cause}
-	if !strings.Contains(dnsErr.Error(), "probe.example") || !errors.Is(dnsErr, cause) {
-		t.Fatalf("unexpected ProbeDNSError: %v", dnsErr)
-	}
+	require.Contains(t, dnsErr.Error(), "probe.example")
+	require.ErrorIs(t, dnsErr, cause)
 	wrapped := fmt.Errorf("lookup: %w", dnsErr)
-	if !IsProbeDNSError(dnsErr) || !IsProbeDNSError(wrapped) {
-		t.Fatal("IsProbeDNSError failed to detect direct or wrapped ProbeDNSError")
-	}
-	if IsProbeDNSError(nil) || IsProbeDNSError(cause) {
-		t.Fatal("IsProbeDNSError reported non-DNS error as DNS error")
-	}
+	require.True(t, IsProbeDNSError(dnsErr), "IsProbeDNSError failed to detect direct ProbeDNSError")
+	require.True(t, IsProbeDNSError(wrapped), "IsProbeDNSError failed to detect wrapped ProbeDNSError")
+	require.False(t, IsProbeDNSError(nil), "IsProbeDNSError reported nil as DNS error")
+	require.False(t, IsProbeDNSError(cause), "IsProbeDNSError reported non-DNS error as DNS error")
 
 	okRes := ClassifyProbeResult(12*time.Millisecond, nil)
-	if okRes.Unknown || okRes.Err != nil || okRes.Latency != 12*time.Millisecond {
-		t.Fatalf("unexpected ok ProbeResult: %+v", okRes)
-	}
+	require.False(t, okRes.Unknown, "unexpected ok ProbeResult: %+v", okRes)
+	require.NoError(t, okRes.Err, "unexpected ok ProbeResult: %+v", okRes)
+	require.Equal(t, 12*time.Millisecond, okRes.Latency, "unexpected ok ProbeResult: %+v", okRes)
 	dnsRes := ClassifyProbeResult(0, wrapped)
-	if !dnsRes.Unknown || dnsRes.Err != wrapped {
-		t.Fatalf("unexpected DNS ProbeResult: %+v", dnsRes)
-	}
+	require.True(t, dnsRes.Unknown, "unexpected DNS ProbeResult: %+v", dnsRes)
+	require.Equal(t, wrapped, dnsRes.Err, "unexpected DNS ProbeResult: %+v", dnsRes)
 	dialRes := ClassifyProbeResult(0, cause)
-	if dialRes.Unknown || dialRes.Err != cause {
-		t.Fatalf("unexpected dial ProbeResult: %+v", dialRes)
-	}
+	require.False(t, dialRes.Unknown, "unexpected dial ProbeResult: %+v", dialRes)
+	require.Equal(t, cause, dialRes.Err, "unexpected dial ProbeResult: %+v", dialRes)
 
-	if got := ClassifyRecoveryEvidence(nil); got != RecoveryReached {
-		t.Errorf("nil recovery evidence = %v, want RecoveryReached", got)
-	}
-	if got := ClassifyRecoveryEvidence(cause); got != RecoveryFailed {
-		t.Errorf("dial error recovery evidence = %v, want RecoveryFailed", got)
-	}
-	if got := ClassifyRecoveryEvidence(wrapped); got != RecoveryNone {
-		t.Errorf("DNS error recovery evidence = %v, want RecoveryNone", got)
-	}
+	assert.Equal(t, RecoveryReached, ClassifyRecoveryEvidence(nil), "nil recovery evidence")
+	assert.Equal(t, RecoveryFailed, ClassifyRecoveryEvidence(cause), "dial error recovery evidence")
+	assert.Equal(t, RecoveryNone, ClassifyRecoveryEvidence(wrapped), "DNS error recovery evidence")
 }
 
 func TestUsableProtectedProbeReply(t *testing.T) {
@@ -83,39 +71,25 @@ func TestUsableProtectedProbeReply(t *testing.T) {
 		return r
 	}
 
-	if !UsableProtectedProbeReply(q, validReply(), now) {
-		t.Fatal("expected valid reply to be usable")
-	}
-	if UsableProtectedProbeReply(q, nil, now) {
-		t.Fatal("nil reply must be rejected")
-	}
-	if UsableProtectedProbeReply(q, validReply(), time.Time{}) {
-		t.Fatal("zero receipt time must be rejected")
-	}
+	require.True(t, UsableProtectedProbeReply(q, validReply(), now), "expected valid reply to be usable")
+	require.False(t, UsableProtectedProbeReply(q, nil, now), "nil reply must be rejected")
+	require.False(t, UsableProtectedProbeReply(q, validReply(), time.Time{}), "zero receipt time must be rejected")
 
 	servfail := validReply()
 	servfail.Rcode = dns.RcodeServerFailure
-	if UsableProtectedProbeReply(q, servfail, now) {
-		t.Fatal("SERVFAIL reply must be rejected")
-	}
+	require.False(t, UsableProtectedProbeReply(q, servfail, now), "SERVFAIL reply must be rejected")
 
 	truncated := validReply()
 	truncated.Truncated = true
-	if UsableProtectedProbeReply(q, truncated, now) {
-		t.Fatal("truncated reply must be rejected")
-	}
+	require.False(t, UsableProtectedProbeReply(q, truncated, now), "truncated reply must be rejected")
 
 	mismatch := validReply()
 	mismatch.Question[0].Name = "other.example."
-	if UsableProtectedProbeReply(q, mismatch, now) {
-		t.Fatal("mismatched question must be rejected")
-	}
+	require.False(t, UsableProtectedProbeReply(q, mismatch, now), "mismatched question must be rejected")
 
 	caseFold := validReply()
 	caseFold.Question[0].Name = "PrObE.ExAmPlE"
-	if !UsableProtectedProbeReply(q, caseFold, now) {
-		t.Fatal("canonical case-folded question must be accepted")
-	}
+	require.True(t, UsableProtectedProbeReply(q, caseFold, now), "canonical case-folded question must be accepted")
 }
 
 func TestProbeAnswerIP(t *testing.T) {
@@ -141,16 +115,14 @@ func TestProbeAnswerIP(t *testing.T) {
 			aRecord("edge.example.", "192.0.2.11", 30),
 		}
 		ip, ttl := ProbeAnswerIP(q, rrs)
-		if ip != netip.MustParseAddr("192.0.2.10") || ttl != 30 {
-			t.Fatalf("got (%v, %d), want (192.0.2.10, 30)", ip, ttl)
-		}
+		require.Equal(t, netip.MustParseAddr("192.0.2.10"), ip)
+		require.Equal(t, uint32(30), ttl)
 	})
 
 	t.Run("zero ttl preserved", func(t *testing.T) {
 		ip, ttl := ProbeAnswerIP(q, []dns.RR{aRecord("probe.example.", "192.0.2.20", 0)})
-		if ip != netip.MustParseAddr("192.0.2.20") || ttl != 0 {
-			t.Fatalf("got (%v, %d), want (192.0.2.20, 0)", ip, ttl)
-		}
+		require.Equal(t, netip.MustParseAddr("192.0.2.20"), ip)
+		require.Equal(t, uint32(0), ttl)
 	})
 
 	t.Run("cname loop terminates safely", func(t *testing.T) {
@@ -159,9 +131,8 @@ func TestProbeAnswerIP(t *testing.T) {
 			cnameRecord("loop.example.", "probe.example.", 60),
 		}
 		ip, ttl := ProbeAnswerIP(q, rrs)
-		if ip.IsValid() || ttl != 0 {
-			t.Fatalf("loop returned (%v, %d), want invalid IP and 0 TTL", ip, ttl)
-		}
+		require.False(t, ip.IsValid(), "loop returned valid IP %v", ip)
+		require.Equal(t, uint32(0), ttl)
 	})
 }
 
@@ -178,12 +149,9 @@ func TestResolveProtectedProbe(t *testing.T) {
 			}}
 			return r, receivedAt
 		}, "probe.example.")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if ip != netip.MustParseAddr("192.0.2.55") || expires != receivedAt.Add(45*time.Second) {
-			t.Fatalf("got (%v, %v), want (192.0.2.55, %v)", ip, expires, receivedAt.Add(45*time.Second))
-		}
+		require.NoError(t, err)
+		require.Equal(t, netip.MustParseAddr("192.0.2.55"), ip)
+		require.Equal(t, receivedAt.Add(45*time.Second), expires)
 	})
 
 	t.Run("zero ttl yields zero expiry", func(t *testing.T) {
@@ -196,9 +164,9 @@ func TestResolveProtectedProbe(t *testing.T) {
 			}}
 			return r, receivedAt
 		}, "probe.example.")
-		if err != nil || ip != netip.MustParseAddr("192.0.2.56") || !expires.IsZero() {
-			t.Fatalf("got (%v, %v, %v), want valid IP and zero expiry", ip, expires, err)
-		}
+		require.NoError(t, err)
+		require.Equal(t, netip.MustParseAddr("192.0.2.56"), ip)
+		require.True(t, expires.IsZero(), "expected zero expiry, got %v", expires)
 	})
 
 	t.Run("canceled context returns cause", func(t *testing.T) {
@@ -208,9 +176,7 @@ func TestResolveProtectedProbe(t *testing.T) {
 		_, _, err := ResolveProtectedProbe(ctx, func(_ context.Context, _ *dns.Msg) (*dns.Msg, time.Time) {
 			return nil, time.Time{}
 		}, "probe.example.")
-		if !errors.Is(err, cause) {
-			t.Fatalf("err = %v, want %v", err, cause)
-		}
+		require.ErrorIs(t, err, cause)
 	})
 
 	t.Run("no ipv4 records fails", func(t *testing.T) {
@@ -219,9 +185,7 @@ func TestResolveProtectedProbe(t *testing.T) {
 			r.SetReply(q)
 			return r, receivedAt
 		}, "probe.example.")
-		if err == nil || !strings.Contains(err.Error(), "no IPv4") {
-			t.Fatalf("err = %v, want no IPv4 error", err)
-		}
+		require.ErrorContains(t, err, "no IPv4")
 	})
 }
 
@@ -240,12 +204,9 @@ func TestProbeHTTP(t *testing.T) {
 			var d net.Dialer
 			return d.DialContext(ctx, "tcp", addr)
 		})
-		if err != nil {
-			t.Fatalf("ProbeHTTP failed: %v", err)
-		}
-		if gotMethod != http.MethodHead || lat < 0 {
-			t.Fatalf("method=%q latency=%s", gotMethod, lat)
-		}
+		require.NoError(t, err, "ProbeHTTP failed")
+		require.Equal(t, http.MethodHead, gotMethod)
+		require.GreaterOrEqual(t, lat, time.Duration(0))
 	})
 
 	t.Run("tls probe skips cert verification and sends sni", func(t *testing.T) {
@@ -263,12 +224,8 @@ func TestProbeHTTP(t *testing.T) {
 			var d net.Dialer
 			return d.DialContext(ctx, "tcp", addr)
 		})
-		if err != nil {
-			t.Fatalf("TLS ProbeHTTP failed: %v", err)
-		}
-		if gotSNI != "probe.example" {
-			t.Fatalf("SNI = %q, want probe.example", gotSNI)
-		}
+		require.NoError(t, err, "TLS ProbeHTTP failed")
+		require.Equal(t, "probe.example", gotSNI)
 	})
 
 	t.Run("transport error unwraps query url", func(t *testing.T) {
@@ -277,12 +234,8 @@ func TestProbeHTTP(t *testing.T) {
 		_, err := ProbeHTTP(t.Context(), "http://probe.example/path?token=secret-value", "probe.example", func(context.Context) (net.Conn, error) {
 			return c1, nil
 		})
-		if err == nil {
-			t.Fatal("expected error from closed pipe")
-		}
-		if strings.Contains(err.Error(), "secret-value") {
-			t.Fatalf("transport error leaked probe query URL: %v", err)
-		}
+		require.Error(t, err, "expected error from closed pipe")
+		require.NotContains(t, err.Error(), "secret-value", "transport error leaked probe query URL")
 	})
 
 	t.Run("dial error returned directly", func(t *testing.T) {
@@ -290,8 +243,6 @@ func TestProbeHTTP(t *testing.T) {
 		_, err := ProbeHTTP(t.Context(), "http://probe.example/", "probe.example", func(context.Context) (net.Conn, error) {
 			return nil, dialErr
 		})
-		if !errors.Is(err, dialErr) {
-			t.Fatalf("err = %v, want %v", err, dialErr)
-		}
+		require.ErrorIs(t, err, dialErr)
 	})
 }

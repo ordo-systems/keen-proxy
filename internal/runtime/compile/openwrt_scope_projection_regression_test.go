@@ -1,14 +1,12 @@
 package compile
 
 import (
-	"errors"
 	"net/netip"
-	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCompileOpenWrtScopeProjectionRegression(t *testing.T) {
@@ -108,23 +106,24 @@ func TestCompileOpenWrtScopeProjectionRegression(t *testing.T) {
 			tt.configure(&in)
 			got, err := compileOpenWrtScope(in)
 			if tt.diagnostic != "" {
-				if got != nil || err == nil || !strings.Contains(err.Error(), tt.diagnostic) ||
-					errors.Is(err, ErrOpenWrtScopeTopology) != tt.topologyErr {
-					t.Fatalf("scope present = %t, error = %v; want no scope and diagnostic %q (topology=%t)",
-						got != nil, err, tt.diagnostic, tt.topologyErr)
+				require.Nil(t, got, "want no scope and diagnostic %q (topology=%t)", tt.diagnostic, tt.topologyErr)
+				require.ErrorContains(t, err, tt.diagnostic, "want diagnostic %q (topology=%t)", tt.diagnostic, tt.topologyErr)
+				if tt.topologyErr {
+					require.ErrorIs(t, err, ErrOpenWrtScopeTopology)
+				} else {
+					require.NotErrorIs(t, err, ErrOpenWrtScopeTopology)
 				}
 				return
 			}
 			if tt.noScope {
-				if got != nil || err != nil {
-					t.Fatalf("omitted scope returned a plan (%t) or error: %v", got != nil, err)
-				}
+				require.NoError(t, err, "omitted scope returned an error")
+				require.Nil(t, got, "omitted scope returned a plan")
 				return
 			}
 			want := wantProjection(tt.guard)
-			if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
-				t.Fatalf("scope = %#v, error = %v; want %#v", got, err, want)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, want, *got, "scope")
 		})
 	}
 
@@ -135,9 +134,9 @@ func TestCompileOpenWrtScopeProjectionRegression(t *testing.T) {
 		got, err := compileOpenWrtScope(in)
 		want := wantProjection(ScopeGuardNone)
 		want.domains, want.plan.Destinations = nil, []netip.Prefix{}
-		if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
-			t.Fatalf("empty scope = %#v, error = %v; want %#v", got, err, want)
-		}
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, want, *got, "empty scope")
 	})
 
 	t.Run("projection does not reorder or borrow inputs", func(t *testing.T) {
@@ -145,18 +144,17 @@ func TestCompileOpenWrtScopeProjectionRegression(t *testing.T) {
 		in.AcceptedScope, in.ProtectedPrefixes = accepted(), append([]netip.Prefix(nil), overlaps...)
 		got, err := compileOpenWrtScope(in)
 		want := wantProjection(ScopeGuardDropTCP)
-		if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
-			t.Fatalf("scope = %#v, error = %v; want %#v", got, err, want)
-		}
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, want, *got, "scope")
 		got.domains[0] = "changed.example"
 		got.plan.Destinations[0] = disabledPrefix
-		if !reflect.DeepEqual(in.Config, newInput().Config) || !reflect.DeepEqual(in.AcceptedScope, accepted()) ||
-			!reflect.DeepEqual(in.ProtectedPrefixes, overlaps) {
-			t.Fatal("compilation or changes to its result mutated the input")
-		}
+		require.Equal(t, newInput().Config, in.Config, "compilation or changes to its result mutated the input")
+		require.Equal(t, accepted(), in.AcceptedScope, "compilation or changes to its result mutated the input")
+		require.Equal(t, overlaps, in.ProtectedPrefixes, "compilation or changes to its result mutated the input")
 		again, err := compileOpenWrtScope(in)
-		if err != nil || again == nil || !reflect.DeepEqual(*again, want) {
-			t.Fatalf("recompiled scope = %#v, error = %v; want %#v", again, err, want)
-		}
+		require.NoError(t, err)
+		require.NotNil(t, again)
+		require.Equal(t, want, *again, "recompiled scope")
 	})
 }

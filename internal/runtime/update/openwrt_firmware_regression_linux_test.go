@@ -3,6 +3,8 @@ package update
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestOpenWrtFirmwareOrdinaryQuotedVersions(t *testing.T) {
@@ -15,9 +17,7 @@ func TestOpenWrtFirmwareOrdinaryQuotedVersions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "fixture-release")
 			writeTreeFile(t, path, tc.release, 0600)
-			if !openWrtFirmware(path, tc.series) {
-				t.Fatalf("release %q did not match series %q", tc.release, tc.series)
-			}
+			require.True(t, openWrtFirmware(path, tc.series), "release %q did not match series %q", tc.release, tc.series)
 		})
 	}
 }

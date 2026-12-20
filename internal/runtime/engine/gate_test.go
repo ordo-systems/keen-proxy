@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRestartGateDefersWhenTrafficAppears(t *testing.T) {
@@ -12,31 +14,25 @@ func TestRestartGateDefersWhenTrafficAppears(t *testing.T) {
 	raw := func(tag string) []byte {
 		return []byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"` + tag + `"}]}`)
 	}
-	if _, err := core.Apply(raw("first")); err != nil {
-		t.Fatal(err)
-	}
+	_, err := core.Apply(raw("first"))
+	require.NoError(t, err)
 	// A busy gate leaves the old core running and does not start a replacement.
 	gated := WithRestartGate(context.Background(), func() bool { return false })
-	if _, err := core.ApplyCtx(gated, raw("second")); !errors.Is(err, ErrRestartDeferred) {
-		t.Fatalf("busy gate must defer the restart, got %v", err)
-	}
-	if _, _, ok := core.Outbound("first"); !ok {
-		t.Error("deferred restart closed the old instance")
-	}
-	if _, _, ok := core.Outbound("second"); ok {
-		t.Error("deferred restart started the new instance")
-	}
+	_, err = core.ApplyCtx(gated, raw("second"))
+	require.ErrorIs(t, err, ErrRestartDeferred, "busy gate must defer the restart")
+	_, _, ok := core.Outbound("first")
+	assert.True(t, ok, "deferred restart closed the old instance")
+	_, _, ok = core.Outbound("second")
+	assert.False(t, ok, "deferred restart started the new instance")
 	// An idle gate lets the same swap proceed.
 	idle := WithRestartGate(context.Background(), func() bool { return true })
 	restarted, err := core.ApplyCtx(idle, raw("second"))
-	if err != nil || !restarted {
-		t.Fatalf("idle gate must allow the restart: restarted=%v err=%v", restarted, err)
-	}
-	if _, _, ok := core.Outbound("second"); !ok {
-		t.Error("new instance missing after gated restart")
-	}
+	require.NoError(t, err, "idle gate must allow the restart")
+	require.True(t, restarted, "idle gate must allow the restart")
+	_, _, ok = core.Outbound("second")
+	assert.True(t, ok, "new instance missing after gated restart")
 	// Identical bytes never restart, even with a busy gate.
-	if restarted, err := core.ApplyCtx(gated, raw("second")); err != nil || restarted {
-		t.Fatalf("unchanged config must not restart: restarted=%v err=%v", restarted, err)
-	}
+	restarted, err = core.ApplyCtx(gated, raw("second"))
+	require.NoError(t, err, "unchanged config must not restart")
+	require.False(t, restarted, "unchanged config must not restart")
 }

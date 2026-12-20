@@ -9,6 +9,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCompileSingleLANOffAliases(t *testing.T) {
@@ -71,33 +73,29 @@ func TestCompileSingleLANOffAliases(t *testing.T) {
 			cfg.Defaults()
 			neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), false)
 			out, err := Compile(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members})
-			if err != nil {
-				t.Fatal(err)
-			}
-			var wantScoped []netfilter.IngressSource
+			require.NoError(t, err)
 			if tt.wantAlias {
-				wantScoped = []netfilter.IngressSource{{IP: netip.MustParseAddr(alias), Interface: "br0"}}
+				wantScoped := []netfilter.IngressSource{{IP: netip.MustParseAddr(alias), Interface: "br0"}}
+				assert.Equal(t, wantScoped, out.Plan.ExcludedIngress, "scoped exclusions")
+			} else {
+				assert.Empty(t, out.Plan.ExcludedIngress, "scoped exclusions")
 			}
-			if !slices.Equal(out.Plan.ExcludedIngress, wantScoped) {
-				t.Errorf("scoped exclusions = %v, want %v", out.Plan.ExcludedIngress, wantScoped)
-			}
-			var wantGlobal []netip.Addr
 			if tt.wantOff != "" {
-				wantGlobal = []netip.Addr{netip.MustParseAddr(tt.wantOff)}
-			}
-			if !slices.Equal(out.Plan.Excluded, wantGlobal) {
-				t.Errorf("global exclusions = %v, want %v", out.Plan.Excluded, wantGlobal)
+				wantGlobal := []netip.Addr{netip.MustParseAddr(tt.wantOff)}
+				assert.Equal(t, wantGlobal, out.Plan.Excluded, "global exclusions")
+			} else {
+				assert.Empty(t, out.Plan.Excluded, "global exclusions")
 			}
 			wantSources := []netip.Prefix{netip.MustParsePrefix(pinned + "/32"), netip.MustParsePrefix(subnet)}
 			if tt.wantPrimary {
 				wantSources = append([]netip.Prefix{netip.MustParsePrefix(primary + "/32")}, wantSources...)
 			}
-			if !slices.Equal(out.Plan.Sources, wantSources) || len(out.Plan.SourcesIngress) != 0 {
-				t.Errorf("sources = %v, %v; want %v, no scoped sources", out.Plan.Sources, out.Plan.SourcesIngress, wantSources)
-			}
+			assert.Equal(t, wantSources, out.Plan.Sources, "sources")
+			assert.Empty(t, out.Plan.SourcesIngress, "want no scoped sources")
 			offRules := string(out.RuleSets[classOff+".json"])
-			if strings.Contains(offRules, alias+"/32") || (tt.wantOff != "" && !strings.Contains(offRules, tt.wantOff+"/32")) {
-				t.Errorf("off rule-set has wrong membership: %s", offRules)
+			assert.NotContains(t, offRules, alias+"/32", "off rule-set has wrong membership")
+			if tt.wantOff != "" {
+				assert.Contains(t, offRules, tt.wantOff+"/32", "off rule-set has wrong membership")
 			}
 			if !tt.wantAlias {
 				return
@@ -106,13 +104,13 @@ func TestCompileSingleLANOffAliases(t *testing.T) {
 			for _, chain := range []string{netfilter.ChainTCP, netfilter.ChainUDP, netfilter.ChainQUIC} {
 				rule := "-A " + chain + " -i br0 -s " + alias + "/32 -j RETURN\n"
 				participation := "-A " + chain + " -i br0 -s " + subnet + " -p "
-				if bypass := strings.Index(rules, rule); bypass < 0 || bypass >= strings.Index(rules, participation) {
-					t.Errorf("%s must bypass the alias before intercepting the subnet", chain)
-				}
+				bypass := strings.Index(rules, rule)
+				partIdx := strings.Index(rules, participation)
+				assert.GreaterOrEqual(t, bypass, 0, "%s must bypass the alias before intercepting the subnet", chain)
+				assert.Less(t, bypass, partIdx, "%s must bypass the alias before intercepting the subnet", chain)
 			}
-			if strings.Contains(rules, "-A "+netfilter.ChainDNS+" -i br0 -s "+alias+"/32") {
-				t.Error("application exclusion must not bypass ordinary DNS interception")
-			}
+			assert.NotContains(t, rules, "-A "+netfilter.ChainDNS+" -i br0 -s "+alias+"/32",
+				"application exclusion must not bypass ordinary DNS interception")
 		})
 	}
 }
@@ -125,9 +123,7 @@ func TestCompileSingleLANOffAliasesInOpenWrtScope(t *testing.T) {
 		{MAC: "02:00:00:00:00:01", Mode: model.ModeOff},
 		{MAC: "02:00:00:00:00:02", IP: "192.168.8.12", Mode: model.ModeSplit},
 	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	const arp = `IP address HW type Flags HW address Mask Device
 192.168.8.11 0x1 0x2 02:00:00:00:00:01 * br-work
 192.168.8.12 0x1 0x2 02:00:00:00:00:01 * br-work
@@ -137,14 +133,9 @@ func TestCompileSingleLANOffAliasesInOpenWrtScope(t *testing.T) {
 `
 	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), false)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []netip.Prefix{netip.MustParsePrefix("192.168.8.10/31")}
-	if !slices.Equal(out.Plan.OpenWrtScope.ExcludedSources, want) {
-		t.Errorf("OpenWrt scope exclusions = %v, want %v", out.Plan.OpenWrtScope.ExcludedSources, want)
-	}
-	if len(out.Plan.ExcludedIngress) != 0 || len(out.Plan.Excluded) != 0 {
-		t.Errorf("scope-only exclusions reached ordinary plan: %v, %v", out.Plan.ExcludedIngress, out.Plan.Excluded)
-	}
+	assert.Equal(t, want, out.Plan.OpenWrtScope.ExcludedSources, "OpenWrt scope exclusions")
+	assert.Empty(t, out.Plan.ExcludedIngress, "scope-only exclusions reached ordinary plan")
+	assert.Empty(t, out.Plan.Excluded, "scope-only exclusions reached ordinary plan")
 }

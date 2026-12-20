@@ -4,57 +4,53 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestOutboundAtTracksEngineGeneration(t *testing.T) {
 	var e Engine
 	const tag = "scoped-dns"
 	raw := []byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"scoped-dns"}]}`)
-	if e.Generation() != (Generation{}) {
-		t.Fatal("an idle engine has a generation")
-	}
-	if _, err := e.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	require.Equal(t, Generation{}, e.Generation(), "an idle engine has a generation")
+	_, err := e.Apply(raw)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = e.Close() })
 	old := e.Generation()
 	oldOutbound, oldCtx, ok := e.OutboundAt(tag, old)
-	if !ok || oldCtx.Err() != nil {
-		t.Fatal("the captured generation cannot dial its own outbound")
-	}
-	if out, ctx, ok := e.OutboundAt(tag, Generation{}); ok || out != nil || ctx != nil {
-		t.Fatal("a missing generation acquired a running outbound")
-	}
-	if restarted, err := e.Apply(raw); err != nil || restarted || e.Generation() != old {
-		t.Fatalf("unchanged settings replaced the generation: restarted=%v, err=%v", restarted, err)
-	}
+	require.True(t, ok, "the captured generation cannot dial its own outbound")
+	require.NoError(t, oldCtx.Err(), "the captured generation cannot dial its own outbound")
+	out, ctx, ok := e.OutboundAt(tag, Generation{})
+	require.False(t, ok, "a missing generation acquired a running outbound")
+	require.Nil(t, out, "a missing generation acquired a running outbound")
+	require.Nil(t, ctx, "a missing generation acquired a running outbound")
+	restarted, err := e.Apply(raw)
+	require.NoError(t, err, "unchanged settings replaced the generation")
+	require.False(t, restarted, "unchanged settings replaced the generation")
+	require.Equal(t, old, e.Generation(), "unchanged settings replaced the generation")
 	forced := WithForcedRestart(t.Context())
 	rejected := errors.New("reject preparation")
-	if _, err := e.ApplyPrepared(forced, raw, func() error { return rejected }); !errors.Is(err, rejected) || e.Generation() != old {
-		t.Fatalf("rejected preparation replaced the generation: %v", err)
-	}
+	_, err = e.ApplyPrepared(forced, raw, func() error { return rejected })
+	require.ErrorIs(t, err, rejected, "rejected preparation replaced the generation")
+	require.Equal(t, old, e.Generation(), "rejected preparation replaced the generation")
 	var duringPrepare Generation
-	if restarted, err := e.ApplyPrepared(forced, raw, func() error {
+	restarted, err = e.ApplyPrepared(forced, raw, func() error {
 		duringPrepare = e.Generation()
 		return nil
-	}); err != nil || !restarted {
-		t.Fatalf("forced restart: restarted=%v, err=%v", restarted, err)
-	}
-	if duringPrepare != old || oldCtx.Err() != context.Canceled {
-		t.Fatal("restart did not keep the old generation until swap and cancel it afterwards")
-	}
-	if out, ctx, ok := e.OutboundAt(tag, old); ok || out != nil || ctx != nil {
-		t.Fatal("the old generation acquired a replacement with the same tag")
-	}
+	})
+	require.NoError(t, err, "forced restart")
+	require.True(t, restarted, "forced restart")
+	require.Equal(t, old, duringPrepare, "restart did not keep the old generation until swap and cancel it afterwards")
+	require.Equal(t, context.Canceled, oldCtx.Err(), "restart did not keep the old generation until swap and cancel it afterwards")
+	out, ctx, ok = e.OutboundAt(tag, old)
+	require.False(t, ok, "the old generation acquired a replacement with the same tag")
+	require.Nil(t, out, "the old generation acquired a replacement with the same tag")
+	require.Nil(t, ctx, "the old generation acquired a replacement with the same tag")
 	fresh := e.Generation()
-	out, ctx, ok := e.OutboundAt(tag, fresh)
-	if !ok || out == oldOutbound || ctx.Err() != nil {
-		t.Fatal("the new generation did not acquire the new running outbound")
-	}
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if e.Generation() != (Generation{}) {
-		t.Fatal("closing the engine left a published generation")
-	}
+	out, ctx, ok = e.OutboundAt(tag, fresh)
+	require.True(t, ok, "the new generation did not acquire the new running outbound")
+	require.NotSame(t, oldOutbound, out, "the new generation did not acquire the new running outbound")
+	require.NoError(t, ctx.Err(), "the new generation did not acquire the new running outbound")
+	require.NoError(t, e.Close())
+	require.Equal(t, Generation{}, e.Generation(), "closing the engine left a published generation")
 }

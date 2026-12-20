@@ -5,43 +5,33 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseYAMLBackupVersionsAndNormalization(t *testing.T) {
 	t.Run("legacy omitted version", func(t *testing.T) {
 		raw := []byte("lan:\n  interface: br0\ngroups: []\n")
 		cfg, err := ParseYAMLBackup(raw)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.LAN.Interface != "br0" {
-			t.Fatalf("interface = %q, want br0", cfg.LAN.Interface)
-		}
+		require.NoError(t, err)
+		require.Equal(t, "br0", cfg.LAN.Interface)
 	})
 
 	t.Run("v2 normalized to v1 with version last", func(t *testing.T) {
 		raw := []byte("groups:\n  - name: Work\n    target: direct\n    entries:\n      - example.org\nschema_version: 2\n")
 		cfg, err := ParseYAMLBackup(raw)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.SchemaVersion != 1 {
-			t.Fatalf("SchemaVersion = %d, want 1", cfg.SchemaVersion)
-		}
-		if len(cfg.Groups) != 1 || cfg.Groups[0].Name != "Work" || cfg.Groups[0].Target != model.TargetDirect {
-			t.Fatalf("unexpected groups: %+v", cfg.Groups)
-		}
+		require.NoError(t, err)
+		require.Equal(t, 1, cfg.SchemaVersion)
+		require.Len(t, cfg.Groups, 1, "unexpected groups: %+v", cfg.Groups)
+		require.Equal(t, "Work", cfg.Groups[0].Name, "unexpected groups: %+v", cfg.Groups)
+		require.Equal(t, model.TargetDirect, cfg.Groups[0].Target, "unexpected groups: %+v", cfg.Groups)
 	})
 
 	t.Run("v2 empty groups sequence", func(t *testing.T) {
 		raw := []byte("schema_version: 2\ngroups: []\n")
 		cfg, err := ParseYAMLBackup(raw)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.SchemaVersion != 1 || len(cfg.Groups) != 0 {
-			t.Fatalf("unexpected config: version=%d groups=%+v", cfg.SchemaVersion, cfg.Groups)
-		}
+		require.NoError(t, err)
+		require.Equal(t, 1, cfg.SchemaVersion)
+		require.Empty(t, cfg.Groups)
 	})
 }
 
@@ -100,9 +90,8 @@ func TestParseYAMLBackupRejectsInvalidDocuments(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseYAMLBackup([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("ParseYAMLBackup() err = %v, want substring %q", err, tc.wantErr)
-			}
+			_, err := ParseYAMLBackup([]byte(tc.yaml))
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }

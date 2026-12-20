@@ -3,11 +3,12 @@
 package update
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,36 +28,28 @@ func TestStartWorkerBusyLeavesJobAndLogAlone(t *testing.T) {
 			}
 			if tt.priorOutput {
 				for _, output := range outputs {
-					if err := os.WriteFile(filepath.Join(dir, output.name), []byte(output.contents), 0600); err != nil {
-						t.Fatal(err)
-					}
+					require.NoError(t, os.WriteFile(filepath.Join(dir, output.name), []byte(output.contents), 0600))
 				}
 			}
 
 			lock, err := os.OpenFile(filepath.Join(dir, "job.lock"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer lock.Close()
-			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB))
 
 			// Leave the command unset; the lock rejection needs no executable or installer.
 			m := &Manager{dir: dir, prefix: dir, metadata: filepath.Join(dir, "installed")}
 			current := installState{Current: "v0.4.0", Variant: "full"}
 			target := releaseIdentity{tag: "v0.5.0", variant: "full"}
-			if err := m.startWorker(current, target, nil, false); !errors.Is(err, ErrBusy) {
-				t.Errorf("startWorker = %v, want ErrBusy", err)
-			}
+			assert.ErrorIs(t, m.startWorker(current, target, nil, false), ErrBusy, "startWorker")
 			for _, output := range outputs {
 				got, err := os.ReadFile(filepath.Join(dir, output.name))
 				if tt.priorOutput {
-					if err != nil || string(got) != output.contents {
-						t.Errorf("%s = %q, %v; want unchanged %q", output.name, got, err, output.contents)
+					if assert.NoError(t, err, "%s", output.name) {
+						assert.Equal(t, output.contents, string(got), "%s", output.name)
 					}
-				} else if !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("%s = %q, %v; want no file", output.name, got, err)
+				} else {
+					assert.ErrorIs(t, err, os.ErrNotExist, "%s want no file, got %q", output.name, got)
 				}
 			}
 		})

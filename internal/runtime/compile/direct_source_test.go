@@ -12,15 +12,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 func TestTProxyUDPSessionIsolation(t *testing.T) {
@@ -43,26 +46,18 @@ func TestTProxyUDPSessionIsolation(t *testing.T) {
 				cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:01", IP: tc.clientIP, Mode: model.ModeSplit, DirectSourceIPv4: tc.clientSource}}
 			}
 			cfg.Defaults()
-			if err := cfg.Validate(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, cfg.Validate())
 			out, err := Compile(Input{Config: &cfg, RuleSetDir: t.TempDir()})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			opts, err := sjson.UnmarshalExtendedContext[option.Options](engine.Context(context.Background()), out.SingBox)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			for _, in := range opts.Inbounds {
 				if udp, ok := in.Options.(*option.TProxyInboundOptions); in.Tag == tagUDPIn && ok {
-					if udp.UDPMapping != tc.want {
-						t.Errorf("UDP mapping got %v, want %v", udp.UDPMapping, tc.want)
-					}
+					assert.Equal(t, tc.want, udp.UDPMapping)
 					return
 				}
 			}
-			t.Fatal("missing TPROXY UDP inbound")
+			require.Fail(t, "missing TPROXY UDP inbound")
 		})
 	}
 }
@@ -75,17 +70,12 @@ clients:
   - {mac: "02:00:00:00:00:01", mode: split, direct_source_ipv4: 192.0.2.78}
   - {mac: "02:00:00:00:00:02", mode: split, direct_source_ipv4: 192.0.2.79}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	input := Input{Config: cfg, RuleSetDir: t.TempDir()}
 	initial, err := Compile(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !initial.InlineClientRules || len(initial.DirectSourceTags) != 0 {
-		t.Fatal("declared but unresolved client bindings need inline classes without unused outbounds")
-	}
+	require.NoError(t, err)
+	require.True(t, initial.InlineClientRules, "declared but unresolved client bindings need inline classes without unused outbounds")
+	require.Empty(t, initial.DirectSourceTags, "declared but unresolved client bindings need inline classes without unused outbounds")
 	compileAt := func(first, second string) Output {
 		t.Helper()
 		input.Neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{
@@ -93,20 +83,14 @@ clients:
 			"02:00:00:00:00:02": {IP: netip.MustParseAddr(second)},
 		}}
 		out, err := Compile(input)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		for name := range out.RuleSets {
-			if strings.HasPrefix(name, "clients-") {
-				t.Errorf("bound update publishes watched client file %q", name)
-			}
+			assert.False(t, strings.HasPrefix(name, "clients-"), "bound update publishes watched client file %q", name)
 		}
 		return out
 	}
 	bound := compileAt("198.51.100.33", "198.51.100.34")
-	if bytes.Equal(initial.SingBox, bound.SingBox) {
-		t.Error("learned bound client did not require a core generation swap")
-	}
+	assert.NotEqual(t, initial.SingBox, bound.SingBox, "learned bound client did not require a core generation swap")
 	before := directSourceTestRouter(t, bound)
 	swapped := compileAt("198.51.100.34", "198.51.100.33")
 	writeDirectSourceTestSets(t, input.RuleSetDir, swapped, nil)
@@ -118,25 +102,21 @@ clients:
 		{before, "192.0.2.78"},
 		{after, "192.0.2.79"},
 	} {
-		if target, source := step.route("198.51.100.33", "", "203.0.113.10", "tcp"); target != "direct" || source.IPv4 != step.want {
-			t.Fatalf("bound class transfer selected %s %+v, want Direct via %s", target, source, step.want)
-		}
+		target, source := step.route("198.51.100.33", "", "203.0.113.10", "tcp")
+		assert.Equal(t, "direct", target)
+		assert.Equal(t, step.want, source.IPv4)
 	}
 
 	cfg.Clients[0].DirectSourceIPv4, cfg.Clients[1].DirectSourceIPv4 = "system", ""
 	watched, err := Compile(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	input.Neighbors = devices.Neighbors{}
 	unresolved, err := Compile(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if watched.InlineClientRules || unresolved.InlineClientRules || !bytes.Equal(watched.SingBox, unresolved.SingBox) ||
-		bytes.Equal(watched.RuleSets["clients-split.json"], unresolved.RuleSets["clients-split.json"]) {
-		t.Fatal("ordinary configuration must update the watched client file without restarting")
-	}
+	require.NoError(t, err)
+	assert.False(t, watched.InlineClientRules, "ordinary configuration must update the watched client file without restarting")
+	assert.False(t, unresolved.InlineClientRules, "ordinary configuration must update the watched client file without restarting")
+	assert.Equal(t, watched.SingBox, unresolved.SingBox, "ordinary configuration must update the watched client file without restarting")
+	assert.NotEqual(t, watched.RuleSets["clients-split.json"], unresolved.RuleSets["clients-split.json"], "ordinary configuration must update the watched client file without restarting")
 }
 
 func TestDirectSourceConflictingResolvedClients(t *testing.T) {
@@ -189,33 +169,26 @@ func TestDirectSourceConflictingResolvedClients(t *testing.T) {
 				cfg.Clients[1].Mode, cfg.Clients[1].Target = model.ModeFull, "proxy"
 			}
 			cfg.Defaults()
-			if err := cfg.Validate(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, cfg.Validate())
 			dir := t.TempDir()
 			out, err := Compile(Input{Config: &cfg, Neighbors: neighbors, RuleSetDir: dir})
-			if err != nil {
-				t.Fatalf("runtime address conflict must not reject the entire config: %v", err)
-			}
-			if !slices.Contains(out.Plan.Sources, netip.PrefixFrom(ip, 32)) ||
-				slices.Contains(out.Plan.Excluded, ip) != tc.off {
-				t.Fatalf("shared IPv4 not subject to the expected interception: %+v", out.Plan)
-			}
+			require.NoError(t, err, "runtime address conflict must not reject the entire config")
+			require.Contains(t, out.Plan.Sources, netip.PrefixFrom(ip, 32), "shared IPv4 not subject to the expected interception: %+v", out.Plan)
+			require.Equal(t, tc.off, slices.Contains(out.Plan.Excluded, ip), "shared IPv4 not subject to the expected interception: %+v", out.Plan)
 			writeDirectSourceTestSets(t, dir, out, nil)
 			route := directSourceTestRouter(t, out)
 			for _, proto := range []string{"tcp", "udp"} {
-				if got, src := route(shared, "", public, proto); got != tc.want || src != (model.DirectSource{IPv4: tc.wantBind}) {
-					t.Errorf("%s from shared IPv4 gets %s %+v, want %s via %q", proto, got, src, tc.want, tc.wantBind)
-				}
-				if got, src := route(shared, "ads.test", "192.168.10.2", proto); got != "direct" || src != (model.DirectSource{}) {
-					t.Errorf("%s private bypass gets %s %+v, want system Direct", proto, got, src)
-				}
-				if got, _ := route(shared, "ads.test", public, proto); got != "reject" {
-					t.Errorf("%s global block gets %s, want reject", proto, got)
-				}
-				if got, src := route(unrelated, "", public, proto); got != "direct" || src != (model.DirectSource{}) {
-					t.Errorf("%s from unrelated IPv4 gets %s %+v, want system Direct", proto, got, src)
-				}
+				got, src := route(shared, "", public, proto)
+				assert.Equal(t, tc.want, got, "%s from shared IPv4", proto)
+				assert.Equal(t, model.DirectSource{IPv4: tc.wantBind}, src, "%s from shared IPv4", proto)
+				got, src = route(shared, "ads.test", "192.168.10.2", proto)
+				assert.Equal(t, "direct", got, "%s private bypass", proto)
+				assert.Equal(t, model.DirectSource{}, src, "%s private bypass", proto)
+				got, _ = route(shared, "ads.test", public, proto)
+				assert.Equal(t, "reject", got, "%s global block", proto)
+				got, src = route(unrelated, "", public, proto)
+				assert.Equal(t, "direct", got, "%s from unrelated IPv4", proto)
+				assert.Equal(t, model.DirectSource{}, src, "%s from unrelated IPv4", proto)
 			}
 		})
 	}
@@ -249,14 +222,10 @@ clients:
   - {mac: "02:00:00:00:00:05", ip: 198.51.100.42, direct_source_ipv4: system}
   - {mac: "02:00:00:00:00:07", mode: split, direct_source_ipv4: 192.0.2.79}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	input := Input{Config: cfg, RuleSetDir: t.TempDir()}
 	initial, err := Compile(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	compileAt := func(first, second string) Output {
 		t.Helper()
 		input.Neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{
@@ -266,12 +235,9 @@ clients:
 		}}
 		input.NDMSMembers = map[string]string{"02:00:00:00:00:05": "bank", "02:00:00:00:00:06": "bank"}
 		out, err := Compile(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !out.InlineClientRules || !slices.Equal(slices.Sorted(maps.Keys(initial.RuleSets)), slices.Sorted(maps.Keys(out.RuleSets))) {
-			t.Fatal("resolving or moving a learned client changed the published file set")
-		}
+		require.NoError(t, err)
+		require.True(t, out.InlineClientRules, "resolving or moving a learned client changed the published file set")
+		require.Equal(t, slices.Sorted(maps.Keys(initial.RuleSets)), slices.Sorted(maps.Keys(out.RuleSets)), "resolving or moving a learned client changed the published file set")
 		return out
 	}
 	out := compileAt("198.51.100.33", "198.51.100.34")
@@ -285,9 +251,9 @@ clients:
 	network := model.DirectSource{IPv4: "192.0.2.90", IPv6: "2001:db8::90"}
 	assertBinding := func(route func(string, string, string, string) (string, model.DirectSource), ip string, want model.DirectSource) {
 		t.Helper()
-		if target, source := route(ip, "bank.test", "203.0.113.10", "tcp"); target != "direct" || source != want {
-			t.Fatalf("route for %s = %s %+v, want Direct %+v", ip, target, source, want)
-		}
+		target, source := route(ip, "bank.test", "203.0.113.10", "tcp")
+		require.Equal(t, "direct", target, "route for %s", ip)
+		require.Equal(t, want, source, "route for %s", ip)
 	}
 	assertBinding(initialRoute, "198.51.100.33", network)
 	writeDirectSourceTestSets(t, input.RuleSetDir, out, extraSets)
@@ -315,9 +281,8 @@ clients:
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target, source := route(tc.src, tc.host, tc.dst, tc.network)
-			if target != tc.target || source != tc.source {
-				t.Fatalf("route = %s %+v, want %s %+v", target, source, tc.target, tc.source)
-			}
+			assert.Equal(t, tc.target, target)
+			assert.Equal(t, tc.source, source)
 		})
 	}
 	rules := out.Plan.Render()
@@ -329,16 +294,12 @@ clients:
 		"-s 198.51.100.10/32 -j RETURN",
 		"-s 198.51.100.33/32 -p udp -m udp --dport 53 -j RETURN",
 	} {
-		if !strings.Contains(rules, snippet) {
-			t.Errorf("missing firewall rule %q", snippet)
-		}
+		assert.Contains(t, rules, snippet, "missing firewall rule %q", snippet)
 	}
 	second := model.DirectSource{IPv4: "192.0.2.79", IPv6: "2001:db8::90"}
 	assertBinding(route, "198.51.100.34", second)
 	moved := compileAt("198.18.0.33", "198.51.100.33")
-	if bytes.Equal(out.SingBox, moved.SingBox) {
-		t.Fatal("transferring an address between bound classes must replace the core")
-	}
+	require.NotEqual(t, out.SingBox, moved.SingBox, "transferring an address between bound classes must replace the core")
 	writeDirectSourceTestSets(t, input.RuleSetDir, moved, extraSets)
 	// Candidate publication doesn't mutate the running class, and the same
 	// address selects its new bound class immediately in the next core.
@@ -358,9 +319,7 @@ func writeDirectSourceTestSets(t *testing.T, dir string, out Output, extraSets m
 		if previous, _ := os.ReadFile(path); bytes.Equal(previous, raw) {
 			continue
 		}
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
 	}
 }
 
@@ -375,41 +334,32 @@ func directSourceTestRouter(t *testing.T, out Output) func(src, domain, dst, net
 			Outbounds []string `json:"outbounds"`
 		} `json:"outbounds"`
 	}
-	if err := json.Unmarshal(out.SingBox, &decoded); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &decoded))
 	tags := map[string]bool{}
 	for _, outbound := range decoded.Outbounds {
-		if tags[outbound.Tag] {
-			t.Fatalf("generated outbound collides with tag %q", outbound.Tag)
-		}
+		require.False(t, tags[outbound.Tag], "generated outbound collides with tag %q", outbound.Tag)
 		tags[outbound.Tag] = true
 		binding := model.DirectSource{IPv4: outbound.IPv4, IPv6: outbound.IPv6}
-		if binding != (model.DirectSource{}) && out.DirectSourceTags[outbound.Tag] != binding {
-			t.Errorf("missing binding metadata for %q: %+v", outbound.Tag, out.DirectSourceTags[outbound.Tag])
+		if binding != (model.DirectSource{}) {
+			assert.Equal(t, binding, out.DirectSourceTags[outbound.Tag], "missing binding metadata for %q", outbound.Tag)
 		}
 	}
 	ctx := engine.Context(context.Background())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = instance.Close() })
 	for _, spec := range opts.Route.RuleSet {
 		tag := spec.Tag[0]
-		if strings.HasPrefix(tag, boundClientClassPrefix) && (out.DirectClassBases[tag] == "" || spec.Type != "inline") {
-			t.Errorf("bound class %q must be inline and identify its base: %q, %q", tag, spec.Type, out.DirectClassBases[tag])
+		if strings.HasPrefix(tag, boundClientClassPrefix) {
+			assert.NotEmpty(t, out.DirectClassBases[tag], "bound class %q must identify its base", tag)
+			assert.Equal(t, "inline", spec.Type, "bound class %q must be inline", tag)
 		}
 	}
 	rules := instance.Router().Rules()
 	for _, r := range rules {
-		if err := r.Start(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, r.Start())
 	}
 	return func(src, domain, dst, network string) (string, model.DirectSource) {
 		md := adapter.InboundContext{
@@ -442,8 +392,8 @@ func directSourceTestRouter(t *testing.T, out Output) func(src, domain, dst, net
 					// Observe the authorized Direct member without changing DNS' selector.
 					for _, fallback := range decoded.Outbounds {
 						if fallback.Tag == outbound.Outbounds[1] && fallback.Type == "direct" {
-							if fallback.Tag != "direct" && out.DirectSelectorHeads[outbound.Tag] != "ai" {
-								t.Errorf("bound selector %q does not identify its logical head", outbound.Tag)
+							if fallback.Tag != "direct" {
+								assert.Equal(t, "ai", out.DirectSelectorHeads[outbound.Tag], "bound selector %q does not identify its logical head", outbound.Tag)
 							}
 							return "ai", model.DirectSource{IPv4: fallback.IPv4, IPv6: fallback.IPv6}
 						}

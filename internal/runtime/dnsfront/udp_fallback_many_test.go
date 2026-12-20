@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUDPFallbackManyUpstreams(t *testing.T) {
@@ -149,21 +151,18 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 								switch tc.tunnel {
 								case clippedLastNetTimeout:
 									record("tunnel-last-dial")
-									if ctx.Err() != nil {
-										t.Errorf("fixture timeout occurred after the attempt expired: %v", ctx.Err())
-									}
+									assert.NoError(t, ctx.Err(), "fixture timeout occurred after the attempt expired")
 									return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
 								case clippedLastLateError:
 									deadline, ok := ctx.Deadline()
 									remaining := time.Until(deadline)
 									if !ok || remaining <= 0 || remaining >= 750*time.Millisecond || ctx.Err() != nil {
-										t.Errorf("expected a live, shortened slot for the last tunnel dial, remaining=%s, err=%v", remaining, ctx.Err())
+										assert.Failf(t, "shortened slot", "expected a live, shortened slot for the last tunnel dial, remaining=%s, err=%v", remaining, ctx.Err())
 										return nil, errors.New("fixture did not reach a shortened slot")
 									}
 									<-ctx.Done()
-									if ctx.Err() != context.DeadlineExceeded || time.Now().Before(deadline) {
-										t.Errorf("expected the shortened deadline to pass before returning a dial error, got %v", ctx.Err())
-									}
+									assert.Equal(t, context.DeadlineExceeded, ctx.Err(), "expected the shortened deadline to pass before returning a dial error")
+									assert.False(t, time.Now().Before(deadline), "expected the shortened deadline to pass before returning a dial error")
 									record("tunnel-last-dial")
 									t.Logf("last tunnel dial: remaining at entry=%s, context at error=%v", remaining.Round(time.Millisecond), ctx.Err())
 									// A synchronous DoT dial can return a non-timeout error after expiry.
@@ -207,12 +206,12 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						case <-cancelReady:
 							cancel()
 						case <-ctx.Done():
-							t.Fatal("cancellation test never reached an encrypted resolver")
+							require.Fail(t, "cancellation test never reached an encrypted resolver")
 						}
 						select {
 						case resp = <-result:
 						case <-time.After(time.Second):
-							t.Error("canceled caller did not get a prompt response")
+							assert.Fail(t, "canceled caller did not get a prompt response")
 						}
 					} else {
 						client := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
@@ -231,8 +230,8 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						traffic = append(traffic, e.stage)
 						if strings.HasPrefix(e.stage, "direct") {
 							sawDirect = true
-						} else if sawDirect && strings.HasPrefix(e.stage, "tunnel") {
-							t.Errorf("tunnel request %s arrived after a direct request", e.stage)
+						} else if sawDirect {
+							assert.False(t, strings.HasPrefix(e.stage, "tunnel"), "tunnel request %s arrived after a direct request", e.stage)
 						}
 						if e.stage == "udp" && firstUDP == "none" {
 							firstUDP = e.at.Sub(start).Round(time.Millisecond).String()
@@ -242,31 +241,24 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						got := 0
 						for i := 1; i <= size; i++ {
 							n := counts[fmt.Sprintf("%s%d", leg, i)]
-							if n > 1 {
-								t.Errorf("%s endpoint %d received %d queries, want at most one", leg, i, n)
-							}
+							assert.LessOrEqual(t, n, 1, "%s endpoint %d received %d queries, want at most one", leg, i, n)
 							got += n
 						}
 						switch want {
 						case incomplete:
-							if got == 0 || got >= size {
-								t.Errorf("%s requests = %d, want some but fewer than %d", leg, got, size)
-							}
+							assert.Positive(t, got, "%s requests = %d, want some but fewer than %d", leg, got, size)
+							assert.Less(t, got, size, "%s requests = %d, want some but fewer than %d", leg, got, size)
 						case some:
-							if got == 0 {
-								t.Errorf("%s received no requests", leg)
-							}
+							assert.Positive(t, got, "%s received no requests", leg)
 						default:
-							if got != want {
-								t.Errorf("%s requests = %d, want %d", leg, got, want)
-							}
+							assert.Equal(t, want, got, "%s requests", leg)
 						}
 					}
 					t.Logf("client=%s (%v); first UDP=%s; traffic=%v; counts=%v", elapsed.Round(time.Millisecond), err, firstUDP, traffic, counts)
 					checkLeg("tunnel", tc.tunnelN)
 					checkLeg("direct", tc.directN)
-					if (tc.tunnel == clippedLastNetTimeout || tc.tunnel == clippedLastLateError) && counts["tunnel-last-dial"] != 1 {
-						t.Errorf("want one failed last tunnel dial, got %v", traffic)
+					if tc.tunnel == clippedLastNetTimeout || tc.tunnel == clippedLastLateError {
+						assert.Equal(t, 1, counts["tunnel-last-dial"], "want one failed last tunnel dial, got %v", traffic)
 					}
 					if strings.HasPrefix(tc.name, "clipped-") {
 						last := s.ups[size-1]
@@ -276,35 +268,28 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						for leg, m := range []mode{tc.tunnel, tc.direct} {
 							if m != fastFailure {
 								wantCooldown := m == clippedLastFast
-								if got := until[leg].After(time.Now()); got != wantCooldown {
-									t.Errorf("last endpoint leg %d in cooldown = %v, want %v", leg, got, wantCooldown)
-								}
+								assert.Equal(t, wantCooldown, until[leg].After(time.Now()), "last endpoint leg %d in cooldown", leg)
 							}
 						}
 					}
 					if tc.wantIP == udpIP {
-						if counts["udp"] != 1 || traffic[len(traffic)-1] != "udp" {
-							t.Errorf("want one UDP request after all encrypted requests, got %v", traffic)
+						if assert.Equal(t, 1, counts["udp"], "want one UDP request after all encrypted requests, got %v", traffic) &&
+							assert.NotEmpty(t, traffic, "want one UDP request after all encrypted requests") {
+							assert.Equal(t, "udp", traffic[len(traffic)-1], "want one UDP request after all encrypted requests, got %v", traffic)
 						}
-					} else if counts["udp"] != 0 {
-						t.Errorf("want no plaintext UDP requests, got %d", counts["udp"])
+					} else {
+						assert.Zero(t, counts["udp"], "want no plaintext UDP requests")
 					}
-					if counts["tcp"] != 0 {
-						t.Errorf("want no plaintext TCP requests, got %d", counts["tcp"])
-					}
-					if err != nil || resp == nil {
-						t.Fatalf("no client DNS response: %v", err)
-					}
-					if elapsed >= 4*time.Second {
-						t.Errorf("client answer took %s, want < 4s", elapsed)
-					}
-					if resp.Id != q.Id {
-						t.Errorf("response ID=%d, want %d", resp.Id, q.Id)
-					}
+					assert.Zero(t, counts["tcp"], "want no plaintext TCP requests")
+					require.NoError(t, err, "no client DNS response")
+					require.NotNil(t, resp, "no client DNS response")
+					assert.Less(t, elapsed, 4*time.Second, "client answer took %s, want < 4s", elapsed)
+					assert.Equal(t, q.Id, resp.Id, "response ID")
 					if tc.wantIP != "" {
 						checkFallbackIP(t, resp, tc.wantIP)
-					} else if resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-						t.Errorf("want SERVFAIL without an answer, got %v", resp)
+					} else {
+						assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "want SERVFAIL without an answer, got %v", resp)
+						assert.Empty(t, resp.Answer, "want SERVFAIL without an answer, got %v", resp)
 					}
 				})
 			}

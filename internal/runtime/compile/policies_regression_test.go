@@ -2,13 +2,13 @@ package compile
 
 import (
 	"net/netip"
-	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPolicyCompilationUsesFirstNetworkForSystemOverride(t *testing.T) {
@@ -23,27 +23,17 @@ clients:
   - {mac: "02:00:00:00:00:03", ip: 198.51.100.10}
   - {mac: "02:00:00:00:00:04", ip: 203.0.113.20, direct_source_ipv4: system}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := Compile(Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	wantMembers := map[string][]string{"clients-split": {"192.0.2.200/32", "203.0.113.20/32"}}
-	if !reflect.DeepEqual(out.BoundClientMembers, wantMembers) {
-		t.Errorf("bound client members = %v, want %v", out.BoundClientMembers, wantMembers)
-	}
+	assert.Equal(t, wantMembers, out.BoundClientMembers, "bound client members")
 	wantSources := []netip.Prefix{
 		netip.MustParsePrefix("192.0.2.12/32"), netip.MustParsePrefix("192.0.2.200/32"), netip.MustParsePrefix("203.0.113.20/32"),
 		netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	}
-	if !reflect.DeepEqual(out.Plan.Sources, wantSources) {
-		t.Errorf("ordinary sources = %v, want %v", out.Plan.Sources, wantSources)
-	}
-	if strings.Contains(string(out.SingBox), "198.51.100.10/32") {
-		t.Error("client without a matching network must not acquire an inherited policy")
-	}
+	assert.Equal(t, wantSources, out.Plan.Sources, "ordinary sources")
+	assert.NotContains(t, string(out.SingBox), "198.51.100.10/32", "client without a matching network must not acquire an inherited policy")
 }
 
 func TestPolicyCompilationSeparatesScopedAndOrdinarySources(t *testing.T) {
@@ -51,9 +41,7 @@ func TestPolicyCompilationSeparatesScopedAndOrdinarySources(t *testing.T) {
 	cfg := scopeCompileConfig(t)
 	cfg.Networks = append(cfg.Networks, model.Network{CIDR: "192.168.8.12/32", Mode: model.ModeOff})
 	cfg.Clients = []model.Client{{MAC: splitMAC, Mode: model.ModeSplit}, {MAC: offMAC, Mode: model.ModeOff}}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	splitIP := netip.MustParseAddr("192.168.8.12")
 	for _, tt := range []struct {
 		name, splitIngress   string
@@ -84,21 +72,11 @@ func TestPolicyCompilationSeparatesScopedAndOrdinarySources(t *testing.T) {
 				unique[offMAC] = devices.ARPBinding{IP: netip.MustParseAddr("192.168.8.14"), Interface: "br-work"}
 			}
 			out, err := Compile(Input{Config: cfg, Neighbors: devices.Neighbors{Unique: unique}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := out.Plan.OpenWrtScope.ExcludedSources; !reflect.DeepEqual(got, tt.wantScopedExclusion) {
-				t.Errorf("scoped exclusions = %#v, want %#v", got, tt.wantScopedExclusion)
-			}
-			if got := out.Plan.SourcesIngress; !reflect.DeepEqual(got, wantIngressSources) {
-				t.Errorf("ordinary ingress sources = %#v, want %#v", got, wantIngressSources)
-			}
-			if got := out.Plan.ExcludedIngress; !reflect.DeepEqual(got, tt.wantIngressExclusion) {
-				t.Errorf("ordinary ingress exclusions = %#v, want %#v", got, tt.wantIngressExclusion)
-			}
-			if out.Plan.Excluded != nil {
-				t.Errorf("unexpected global exclusions: %v", out.Plan.Excluded)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantScopedExclusion, out.Plan.OpenWrtScope.ExcludedSources, "scoped exclusions")
+			assert.Equal(t, wantIngressSources, out.Plan.SourcesIngress, "ordinary ingress sources")
+			assert.Equal(t, tt.wantIngressExclusion, out.Plan.ExcludedIngress, "ordinary ingress exclusions")
+			assert.Nil(t, out.Plan.Excluded, "unexpected global exclusions")
 		})
 	}
 }

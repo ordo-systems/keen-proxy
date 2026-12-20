@@ -2,12 +2,13 @@ package support
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEntryArchiveEnvelope(t *testing.T) {
@@ -19,20 +20,16 @@ func TestEntryArchiveEnvelope(t *testing.T) {
 		Source: "keenproxy",
 	}
 	data, err := json.Marshal(Entry(journal.System, entry, func(_, _ string) string { return "fixture" }))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var envelope struct {
 		ID    uint64 `json:"id"`
 		Time  string `json:"time"`
 		Count int    `json:"count"`
 	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		t.Fatal(err)
-	}
-	if envelope.ID != 17 || envelope.Time != "2026-03-04T06:25:30Z" || envelope.Count != 4 {
-		t.Errorf("archive envelope = %+v, want ID 17, UTC time 2026-03-04T06:25:30Z, count 4", envelope)
-	}
+	require.NoError(t, json.Unmarshal(data, &envelope))
+	assert.Equal(t, uint64(17), envelope.ID, "archive envelope: %+v", envelope)
+	assert.Equal(t, "2026-03-04T06:25:30Z", envelope.Time, "archive envelope: %+v", envelope)
+	assert.Equal(t, 4, envelope.Count, "archive envelope: %+v", envelope)
 }
 
 func TestEntrySanitizesRoutesAuditAndSystem(t *testing.T) {
@@ -49,19 +46,21 @@ func TestEntrySanitizesRoutesAuditAndSystem(t *testing.T) {
 			DestinationPort: 443,
 			Rule:            "DNS IP fallback: group «Streaming»",
 		}, alias)
-		if e.ClientName != "" || e.Client != "ip:192.0.2.10" || e.Host != "host:private.example" ||
-			e.IP != "ip:198.51.100.7" || e.Outbound != "connection:vpn-main" || e.Network != "tcp" ||
-			e.DestinationPort != 443 || e.Rule != "DNS IP fallback: group:Streaming" {
-			t.Fatalf("unexpected route entry: %+v", e)
-		}
+		require.Empty(t, e.ClientName, "unexpected route entry: %+v", e)
+		require.Equal(t, "ip:192.0.2.10", e.Client, "unexpected route entry: %+v", e)
+		require.Equal(t, "host:private.example", e.Host, "unexpected route entry: %+v", e)
+		require.Equal(t, "ip:198.51.100.7", e.IP, "unexpected route entry: %+v", e)
+		require.Equal(t, "connection:vpn-main", e.Outbound, "unexpected route entry: %+v", e)
+		require.Equal(t, "tcp", e.Network, "unexpected route entry: %+v", e)
+		require.Equal(t, uint16(443), e.DestinationPort, "unexpected route entry: %+v", e)
+		require.Equal(t, "DNS IP fallback: group:Streaming", e.Rule, "unexpected route entry: %+v", e)
 
 		unknownRule := Entry(journal.Routes, journal.Entry{
 			Network: "icmp",
 			Rule:    "custom private rule",
 		}, alias)
-		if unknownRule.Network != "" || unknownRule.Rule != "rule:custom private rule" {
-			t.Fatalf("unexpected fallback route entry: %+v", unknownRule)
-		}
+		require.Empty(t, unknownRule.Network, "unexpected fallback route entry: %+v", unknownRule)
+		require.Equal(t, "rule:custom private rule", unknownRule.Rule, "unexpected fallback route entry: %+v", unknownRule)
 	})
 
 	t.Run("audit", func(t *testing.T) {
@@ -72,10 +71,11 @@ func TestEntrySanitizesRoutesAuditAndSystem(t *testing.T) {
 			Target:  "vpn-1",
 			Details: "dial tcp 198.51.100.1:443: i/o timeout",
 		}, alias)
-		if unknown.Actor != "" || unknown.Action != "Other audit event" || unknown.Result != "" ||
-			unknown.Target != "connection:vpn-1" || unknown.Details != "timeout" {
-			t.Fatalf("unexpected audit entry: %+v", unknown)
-		}
+		require.Empty(t, unknown.Actor, "unexpected audit entry: %+v", unknown)
+		require.Equal(t, "Other audit event", unknown.Action, "unexpected audit entry: %+v", unknown)
+		require.Empty(t, unknown.Result, "unexpected audit entry: %+v", unknown)
+		require.Equal(t, "connection:vpn-1", unknown.Target, "unexpected audit entry: %+v", unknown)
+		require.Equal(t, "timeout", unknown.Details, "unexpected audit entry: %+v", unknown)
 
 		autoload := Entry(journal.Audit, journal.Entry{
 			Actor:   "user",
@@ -84,23 +84,14 @@ func TestEntrySanitizesRoutesAuditAndSystem(t *testing.T) {
 			Result:  "ok",
 			Details: "enabled=true (from 192.0.2.5)",
 		}, alias)
-		if autoload.Target != "tproxy" || autoload.Details != "enabled=true" {
-			t.Fatalf("unexpected autoload entry: %+v", autoload)
-		}
+		require.Equal(t, "tproxy", autoload.Target, "unexpected autoload entry: %+v", autoload)
+		require.Equal(t, "enabled=true", autoload.Details, "unexpected autoload entry: %+v", autoload)
 	})
 
 	t.Run("system", func(t *testing.T) {
-		if got := SystemEvent("sing-box core restarted: handshake failed with private-host"); got != "sing-box core restarted: handshake failed" {
-			t.Fatalf("SystemEvent = %q", got)
-		}
-		if got := SystemEvent("unrecognized private message with no known class"); got != "Other system event" {
-			t.Fatalf("SystemEvent fallback = %q", got)
-		}
-		if got := FailureClass("TLS CERTIFICATE verify failed"); got != "certificate error" {
-			t.Fatalf("FailureClass = %q", got)
-		}
-		if strings.Contains(SystemEvent("connect to secret.internal: connection refused"), "secret") {
-			t.Fatal("SystemEvent leaked raw message text")
-		}
+		require.Equal(t, "sing-box core restarted: handshake failed", SystemEvent("sing-box core restarted: handshake failed with private-host"))
+		require.Equal(t, "Other system event", SystemEvent("unrecognized private message with no known class"))
+		require.Equal(t, "certificate error", FailureClass("TLS CERTIFICATE verify failed"))
+		require.NotContains(t, SystemEvent("connect to secret.internal: connection refused"), "secret", "SystemEvent leaked raw message text")
 	})
 }

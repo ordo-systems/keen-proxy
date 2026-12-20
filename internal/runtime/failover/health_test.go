@@ -1,9 +1,11 @@
 package failover
 
 import (
-	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -12,61 +14,64 @@ func TestHealthTransitionsAndHysteresis(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
 	var nilHealth *Health
-	if nilHealth.Healthy() || nilHealth.Down(t0, 0) || nilHealth.HasSample() {
-		t.Fatal("nil Health must not report healthy, down, or sampled")
-	}
+	require.False(t, nilHealth.Healthy(), "nil Health must not report healthy")
+	require.False(t, nilHealth.Down(t0, 0), "nil Health must not report down")
+	require.False(t, nilHealth.HasSample(), "nil Health must not report sampled")
 
 	h := &Health{}
-	if h.Healthy() || h.Down(t0, 0) || h.HasSample() {
-		t.Fatal("zero Health must not report healthy, down, or sampled")
-	}
+	require.False(t, h.Healthy(), "zero Health must not report healthy")
+	require.False(t, h.Down(t0, 0), "zero Health must not report down")
+	require.False(t, h.HasSample(), "zero Health must not report sampled")
 
 	// First confirmed success establishes Since and clears unknown state.
 	h.Record(true, 15*time.Millisecond, "", t0)
-	if !h.Healthy() || h.Down(t0, 0) || !h.HasSample() || h.Since != t0 || h.Checked != t0 {
-		t.Fatalf("after first success: %+v", h)
-	}
+	require.True(t, h.Healthy(), "after first success: %+v", h)
+	require.False(t, h.Down(t0, 0), "after first success: %+v", h)
+	require.True(t, h.HasSample(), "after first success: %+v", h)
+	require.Equal(t, t0, h.Since, "after first success: %+v", h)
+	require.Equal(t, t0, h.Checked, "after first success: %+v", h)
 
 	// Consecutive success preserves Since and updates Checked/Latency.
 	t1 := t0.Add(20 * time.Second)
 	h.Record(true, 25*time.Millisecond, "", t1)
-	if !h.Healthy() || h.Since != t0 || h.Checked != t1 || h.Latency != 25*time.Millisecond {
-		t.Fatalf("consecutive success mutated Since unexpectedly: %+v", h)
-	}
+	require.True(t, h.Healthy(), "consecutive success: %+v", h)
+	require.Equal(t, t0, h.Since, "consecutive success mutated Since unexpectedly: %+v", h)
+	require.Equal(t, t1, h.Checked, "consecutive success: %+v", h)
+	require.Equal(t, 25*time.Millisecond, h.Latency, "consecutive success: %+v", h)
 
 	// Inconclusive probe preserves confirmed health while clearing Healthy/Down.
 	t2 := t0.Add(30 * time.Second)
 	h.RecordUnknown("dns timeout", t2)
-	if h.Healthy() || h.Down(t2.Add(time.Hour), time.Second) {
-		t.Fatalf("unknown health must be neither healthy nor down: %+v", h)
-	}
+	require.False(t, h.Healthy(), "unknown health must be neither healthy nor down: %+v", h)
+	require.False(t, h.Down(t2.Add(time.Hour), time.Second), "unknown health must be neither healthy nor down: %+v", h)
 	snap := h.Snapshot()
-	if !snap.OK || !snap.Unknown || snap.Since != t0 || snap.Checked != t1 ||
-		snap.Latency != 25 || snap.Error != "" || snap.ProbeError != "dns timeout" || snap.ProbeChecked != t2 {
-		t.Fatalf("unexpected snapshot during unknown period: %+v", snap)
-	}
+	require.True(t, snap.OK, "unexpected snapshot during unknown period: %+v", snap)
+	require.True(t, snap.Unknown, "unexpected snapshot during unknown period: %+v", snap)
+	require.Equal(t, t0, snap.Since, "unexpected snapshot during unknown period: %+v", snap)
+	require.Equal(t, t1, snap.Checked, "unexpected snapshot during unknown period: %+v", snap)
+	require.Equal(t, int64(25), snap.Latency, "unexpected snapshot during unknown period: %+v", snap)
+	require.Empty(t, snap.Error, "unexpected snapshot during unknown period: %+v", snap)
+	require.Equal(t, "dns timeout", snap.ProbeError, "unexpected snapshot during unknown period: %+v", snap)
+	require.Equal(t, t2, snap.ProbeChecked, "unexpected snapshot during unknown period: %+v", snap)
 
 	// Confirmed success after an inconclusive period must restart Since so
 	// unknown duration cannot satisfy upAfter hysteresis.
 	t3 := t0.Add(90 * time.Second)
 	h.Record(true, 10*time.Millisecond, "", t3)
-	if !h.Healthy() || h.Since != t3 || h.ProbeErr != "" || !h.ProbeChecked.IsZero() {
-		t.Fatalf("success after unknown did not restart Since or clear probe diagnostics: %+v", h)
-	}
+	require.True(t, h.Healthy(), "success after unknown: %+v", h)
+	require.Equal(t, t3, h.Since, "success after unknown did not restart Since: %+v", h)
+	require.Empty(t, h.ProbeErr, "success after unknown did not clear probe diagnostics: %+v", h)
+	require.True(t, h.ProbeChecked.IsZero(), "success after unknown did not clear probe diagnostics: %+v", h)
 
 	// Transition to failure resets Since; Down requires exact downAfter duration.
 	t4 := t3.Add(10 * time.Second)
 	h.Record(false, 0, "dial timeout", t4)
-	if h.Healthy() || h.Since != t4 || h.Err != "dial timeout" {
-		t.Fatalf("after failure: %+v", h)
-	}
+	require.False(t, h.Healthy(), "after failure: %+v", h)
+	require.Equal(t, t4, h.Since, "after failure: %+v", h)
+	require.Equal(t, "dial timeout", h.Err, "after failure: %+v", h)
 	const downAfter = 30 * time.Second
-	if h.Down(t4.Add(downAfter-time.Nanosecond), downAfter) {
-		t.Fatal("reported down 1ns before downAfter")
-	}
-	if !h.Down(t4.Add(downAfter), downAfter) {
-		t.Fatal("did not report down at exact downAfter")
-	}
+	require.False(t, h.Down(t4.Add(downAfter-time.Nanosecond), downAfter), "reported down 1ns before downAfter")
+	require.True(t, h.Down(t4.Add(downAfter), downAfter), "did not report down at exact downAfter")
 }
 
 func TestPickPriorityAndHysteresis(t *testing.T) {
@@ -106,20 +111,15 @@ func TestPickPriorityAndHysteresis(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Pick(tc.chain, tc.cur, tc.hs, now, downAfter, upAfter); got != tc.want {
-				t.Fatalf("Pick(%v, %q) = %q, want %q", tc.chain, tc.cur, got, tc.want)
-			}
+			got := Pick(tc.chain, tc.cur, tc.hs, now, downAfter, upAfter)
+			require.Equal(t, tc.want, got, "Pick(%v, %q)", tc.chain, tc.cur)
 		})
 	}
 }
 
 func TestProbeMembersAndConnectionEnabled(t *testing.T) {
-	if ProbeMembers(nil) != nil {
-		t.Fatal("nil config should return nil members")
-	}
-	if ConnectionEnabled(nil, "a") {
-		t.Fatal("nil config should not report any connection enabled")
-	}
+	require.Nil(t, ProbeMembers(nil), "nil config should return nil members")
+	require.False(t, ConnectionEnabled(nil, "a"), "nil config should not report any connection enabled")
 	cfg := &model.Config{
 		Connections: []model.Connection{
 			{ID: "wg"},
@@ -132,9 +132,7 @@ func TestProbeMembersAndConnectionEnabled(t *testing.T) {
 			{ID: "off", Disabled: true},
 		},
 	}
-	if got := ProbeMembers(cfg); !slices.Equal(got, []string{"wg", "active-feed"}) {
-		t.Fatalf("ProbeMembers = %v, want [wg active-feed]", got)
-	}
+	require.Equal(t, []string{"wg", "active-feed"}, ProbeMembers(cfg))
 	for id, want := range map[string]bool{
 		"wg":          true,
 		"active-feed": true,
@@ -142,35 +140,19 @@ func TestProbeMembersAndConnectionEnabled(t *testing.T) {
 		"paused-feed": false,
 		"missing":     false,
 	} {
-		if got := ConnectionEnabled(cfg, id); got != want {
-			t.Errorf("ConnectionEnabled(%q) = %t, want %t", id, got, want)
-		}
+		assert.Equal(t, want, ConnectionEnabled(cfg, id), "ConnectionEnabled(%q)", id)
 	}
 }
 
 func TestRestoreSubscriptionMember(t *testing.T) {
-	if got := RestoreSubscriptionMember(model.SubscriptionManual, []string{"a", "b"}, []string{"c"}, "a", "b"); got != "b" {
-		t.Fatalf("manual kept backup: got %q, want b", got)
-	}
-	if got := RestoreSubscriptionMember(model.SubscriptionManual, []string{"a", "b"}, []string{"c"}, "a", "c"); got != "a" {
-		t.Fatalf("manual rejected non-order member: got %q, want a", got)
-	}
-	if got := RestoreSubscriptionMember(model.SubscriptionAuto, nil, []string{"x", "y"}, "x", "y"); got != "y" {
-		t.Fatalf("auto kept valid member: got %q, want y", got)
-	}
-	if got := RestoreSubscriptionMember(model.SubscriptionAuto, nil, []string{"x", "y"}, "x", "gone"); got != "x" {
-		t.Fatalf("auto fell back to first member: got %q, want x", got)
-	}
-	if got := RestoreSubscriptionMember(model.SubscriptionAuto, nil, nil, model.TargetBlock, "gone"); got != model.TargetBlock {
-		t.Fatalf("auto empty members fallback: got %q, want %q", got, model.TargetBlock)
-	}
+	require.Equal(t, "b", RestoreSubscriptionMember(model.SubscriptionManual, []string{"a", "b"}, []string{"c"}, "a", "b"), "manual kept backup")
+	require.Equal(t, "a", RestoreSubscriptionMember(model.SubscriptionManual, []string{"a", "b"}, []string{"c"}, "a", "c"), "manual rejected non-order member")
+	require.Equal(t, "y", RestoreSubscriptionMember(model.SubscriptionAuto, nil, []string{"x", "y"}, "x", "y"), "auto kept valid member")
+	require.Equal(t, "x", RestoreSubscriptionMember(model.SubscriptionAuto, nil, []string{"x", "y"}, "x", "gone"), "auto fell back to first member")
+	require.Equal(t, model.TargetBlock, RestoreSubscriptionMember(model.SubscriptionAuto, nil, nil, model.TargetBlock, "gone"), "auto empty members fallback")
 }
 
 func TestFormatDuration(t *testing.T) {
-	if got := FormatDuration(45 * time.Second); got != "45 s" {
-		t.Errorf("45s = %q, want %q", got, "45 s")
-	}
-	if got := FormatDuration(2*time.Minute + 5*time.Second); got != "2 min 5 s" {
-		t.Errorf("2m5s = %q, want %q", got, "2 min 5 s")
-	}
+	assert.Equal(t, "45 s", FormatDuration(45*time.Second))
+	assert.Equal(t, "2 min 5 s", FormatDuration(2*time.Minute+5*time.Second))
 }

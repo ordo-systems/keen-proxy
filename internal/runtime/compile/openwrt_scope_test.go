@@ -1,13 +1,10 @@
 package compile
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -23,6 +20,8 @@ import (
 	"github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func scopeCompileConfig(t *testing.T) *model.Config {
@@ -49,9 +48,7 @@ groups:
 networks:
   - {name: Home, cidr: 192.168.7.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return cfg
 }
 
@@ -66,9 +63,7 @@ func TestOpenWrtScopeSingleIngressRuleBudget(t *testing.T) {
 		g.Entries = append(g.Entries, netip.PrefixFrom(addr, 32).String())
 	}
 	_, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
-	if !errors.Is(err, ErrIngressRuleBudget) {
-		t.Fatalf("single-ingress scope exceeded the firewall rule budget: %v", err)
-	}
+	require.ErrorIs(t, err, ErrIngressRuleBudget, "single-ingress scope exceeded the firewall rule budget")
 }
 
 func TestOpenWrtScopeRuntimeOutageKeepsOrdinaryIngress(t *testing.T) {
@@ -79,30 +74,21 @@ func TestOpenWrtScopeRuntimeOutageKeepsOrdinaryIngress(t *testing.T) {
 	const arp = "IP address HW type Flags HW address Mask Device\n192.168.8.12 0x1 0x2 02:00:00:00:00:01 * br-work\n"
 	in.Neighbors = devices.ParseARP(strings.NewReader(arp), in.IngressInterfaces, true)
 	active, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	in.IngressInterfaces = []string{cfg.LAN.Interface}
-	if _, err := Compile(in); !errors.Is(err, ErrOpenWrtScopeTopology) {
-		t.Fatalf("new activation should still reject an unavailable ingress: %v", err)
-	}
+	_, err = Compile(in)
+	require.ErrorIs(t, err, ErrOpenWrtScopeTopology, "new activation should still reject an unavailable ingress")
 	in.Neighbors = devices.Neighbors{} // the work ARP entry disappears with the ingress
 	in.AcceptedScope = active.Plan.OpenWrtScope
 	guarded, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !guarded.Plan.ScopeGuardOnly || !slices.Equal(guarded.Plan.Interfaces, in.IngressInterfaces) ||
-		!reflect.DeepEqual(guarded.Plan.OpenWrtScope, active.Plan.OpenWrtScope) {
-		t.Fatalf("outage did not guard the work ingress while retaining ordinary ingress: %+v", guarded.Plan)
-	}
+	require.NoError(t, err)
+	require.True(t, guarded.Plan.ScopeGuardOnly, "outage did not guard the work ingress while retaining ordinary ingress: %+v", guarded.Plan)
+	require.Equal(t, in.IngressInterfaces, guarded.Plan.Interfaces, "outage did not guard the work ingress while retaining ordinary ingress: %+v", guarded.Plan)
+	require.Equal(t, active.Plan.OpenWrtScope, guarded.Plan.OpenWrtScope, "outage did not guard the work ingress while retaining ordinary ingress: %+v", guarded.Plan)
 	splitIP := netip.MustParseAddr("192.168.8.12")
-	if slices.ContainsFunc(guarded.Plan.OpenWrtScope.ExcludedSources, func(p netip.Prefix) bool { return p.Contains(splitIP) }) {
-		t.Fatal("lost ARP entry let the scoped SPLIT client bypass the guard")
-	}
-	if !bytes.Equal(guarded.SingBox, active.SingBox) {
-		t.Fatal("scope outage alone changed the core configuration")
-	}
+	require.False(t, slices.ContainsFunc(guarded.Plan.OpenWrtScope.ExcludedSources, func(p netip.Prefix) bool { return p.Contains(splitIP) }),
+		"lost ARP entry let the scoped SPLIT client bypass the guard")
+	require.Equal(t, active.SingBox, guarded.SingBox, "scope outage alone changed the core configuration")
 }
 
 func TestOpenWrtScopeRuntimeOverlapGuardsOnlyAcceptedScope(t *testing.T) {
@@ -110,34 +96,24 @@ func TestOpenWrtScopeRuntimeOverlapGuardsOnlyAcceptedScope(t *testing.T) {
 	cfg.Clients = []model.Client{{IP: "192.168.8.12", Mode: model.ModeOff}}
 	in := Input{Config: cfg, IngressInterfaces: cfg.LAN.IngressInterfaces()}
 	active, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(active.Plan.OpenWrtScope.ExcludedSources) != 1 {
-		t.Fatalf("missing accepted scope exclusion: %+v", active.Plan.OpenWrtScope)
-	}
+	require.NoError(t, err)
+	require.Len(t, active.Plan.OpenWrtScope.ExcludedSources, 1, "missing accepted scope exclusion: %+v", active.Plan.OpenWrtScope)
 	in.AcceptedScope = active.Plan.OpenWrtScope
 	in.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("10.50.0.4/32")}
 	// A new runtime source projection must not replace the accepted exclusions
 	// while the scope is guarded.
 	cfg.Clients = nil
 	guarded, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !guarded.Plan.ScopeGuardOnly || !slices.Equal(guarded.Plan.ProtectedPrefixes, in.ProtectedPrefixes) ||
-		!slices.Equal(guarded.Plan.Interfaces, in.IngressInterfaces) ||
-		!reflect.DeepEqual(guarded.Plan.OpenWrtScope, active.Plan.OpenWrtScope) {
-		t.Fatalf("guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
-	}
-	if bytes.Contains(guarded.SingBox, []byte(tagScopedTCPIn)) ||
-		!bytes.Contains(guarded.SingBox, []byte(`"tag": "tcp-in"`)) {
-		t.Fatalf("overlap did not keep an ordinary-only core: %s", guarded.SingBox)
-	}
+	require.NoError(t, err)
+	require.True(t, guarded.Plan.ScopeGuardOnly, "guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
+	require.Equal(t, in.ProtectedPrefixes, guarded.Plan.ProtectedPrefixes, "guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
+	require.Equal(t, in.IngressInterfaces, guarded.Plan.Interfaces, "guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
+	require.Equal(t, active.Plan.OpenWrtScope, guarded.Plan.OpenWrtScope, "guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
+	require.NotContains(t, string(guarded.SingBox), tagScopedTCPIn, "overlap did not keep an ordinary-only core")
+	require.Contains(t, string(guarded.SingBox), `"tag": "tcp-in"`, "overlap did not keep an ordinary-only core")
 	in.AcceptedScope = nil
-	if _, err := Compile(in); !errors.Is(err, ErrOpenWrtScopeTopology) {
-		t.Fatalf("new activation should still reject protected overlap: %v", err)
-	}
+	_, err = Compile(in)
+	require.ErrorIs(t, err, ErrOpenWrtScopeTopology, "new activation should still reject protected overlap")
 }
 
 func TestOpenWrtScopedTCP(t *testing.T) {
@@ -149,13 +125,9 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 	})
 	cfg.NativeRuleSets = []model.NativeRuleSet{native}
 	cfg.Groups[2].NativeRuleSets = []string{native.ID}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	out, err := Compile(Input{Config: cfg, RuleSetDir: dir, NativeRuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	var engineJSON struct {
 		Inbounds []obj
@@ -164,44 +136,41 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 			Sets  []obj `json:"rule_set"`
 		}
 	}
-	if err := json.Unmarshal(out.SingBox, &engineJSON); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &engineJSON))
 	wantInbound := obj{
 		"type": "tproxy", "tag": tagScopedTCPIn, "listen": "0.0.0.0", "listen_port": float64(10594),
 		"network": "tcp", "bind_interface": "br-work", "routing_mark": float64(513),
 	}
-	if in := engineJSON.Inbounds; len(in) != 3 || !reflect.DeepEqual(in[2], wantInbound) {
-		t.Fatalf("inbounds = %#v; want ordinary inbounds plus %#v", in, wantInbound)
-	}
-	if out.Plan.TCPPort == cfg.OpenWrtScope.TCPPort {
-		t.Fatal("regular firewall plan points at the scoped listener")
-	}
+	require.Len(t, engineJSON.Inbounds, 3, "want ordinary inbounds plus %#v", wantInbound)
+	require.Equal(t, wantInbound, engineJSON.Inbounds[2], "scoped inbound")
+	require.NotEqual(t, cfg.OpenWrtScope.TCPPort, out.Plan.TCPPort, "regular firewall plan points at the scoped listener")
 
 	rules := engineJSON.Route.Rules
 	inbound := []any{tagScopedTCPIn}
-	if len(rules) < 7 || rules[0]["action"] != "sniff" || !reflect.DeepEqual(rules[0]["inbound"], []any{tagTCPIn, tagUDPIn, tagScopedTCPIn}) {
-		t.Fatalf("unexpected sniff rule or missing routes: %#v", rules)
-	}
+	require.GreaterOrEqual(t, len(rules), 7, "unexpected sniff rule or missing routes: %#v", rules)
+	require.Equal(t, "sniff", rules[0]["action"], "unexpected sniff rule or missing routes: %#v", rules)
+	require.Equal(t, []any{tagTCPIn, tagUDPIn, tagScopedTCPIn}, rules[0]["inbound"], "unexpected sniff rule or missing routes: %#v", rules)
 	blocks := []string{"group-1"}
 	for i, tag := range blocks {
 		r := rules[i+1]
 		children, ok := r["rules"].([]any)
-		if r["type"] != "logical" || r["mode"] != "and" || r["action"] != "reject" || !ok || len(children) != 2 || !reflect.DeepEqual(children[0], obj{"inbound": inbound}) {
-			t.Fatalf("global block %s missing from scoped priority rules: %#v", tag, r)
-		}
+		require.Equal(t, "logical", r["type"], "global block %s missing from scoped priority rules: %#v", tag, r)
+		require.Equal(t, "and", r["mode"], "global block %s missing from scoped priority rules: %#v", tag, r)
+		require.Equal(t, "reject", r["action"], "global block %s missing from scoped priority rules: %#v", tag, r)
+		require.True(t, ok, "global block %s missing from scoped priority rules: %#v", tag, r)
+		require.Len(t, children, 2, "global block %s missing from scoped priority rules: %#v", tag, r)
+		require.Equal(t, obj{"inbound": inbound}, children[0], "global block %s missing from scoped priority rules: %#v", tag, r)
 		raw, err := json.Marshal(children[1])
-		if err != nil || !bytes.Contains(raw, []byte(`"`+tag+`"`)) {
-			t.Fatalf("global block %s not referenced: %s (%v)", tag, raw, err)
-		}
+		require.NoError(t, err, "global block %s not referenced", tag)
+		require.Contains(t, string(raw), `"`+tag+`"`, "global block %s not referenced", tag)
 	}
 	allow := len(blocks) + 1
-	if rules[allow]["outbound"] != "corporate-tunnel" || !reflect.DeepEqual(rules[allow+1], obj{"inbound": inbound, "action": "reject"}) || rules[allow+2]["ip_is_private"] != true {
-		t.Fatalf("expected scoped allow and catch-all reject before ordinary private bypass: %#v", rules[allow:])
-	}
+	require.Equal(t, "corporate-tunnel", rules[allow]["outbound"], "expected scoped allow and catch-all reject before ordinary private bypass: %#v", rules[allow:])
+	require.Equal(t, obj{"inbound": inbound, "action": "reject"}, rules[allow+1], "expected scoped allow and catch-all reject before ordinary private bypass: %#v", rules[allow:])
+	require.Equal(t, true, rules[allow+2]["ip_is_private"], "expected scoped allow and catch-all reject before ordinary private bypass: %#v", rules[allow:])
 	for i, r := range rules {
-		if i != allow && r["outbound"] == "corporate-tunnel" && !reflect.DeepEqual(r["rule_set"], []any{classFull + "corporate-tunnel"}) {
-			t.Fatalf("unexpected unscoped group rule to corporate target: %#v", r)
+		if i != allow && r["outbound"] == "corporate-tunnel" {
+			require.Equal(t, []any{classFull + "corporate-tunnel"}, r["rule_set"], "unexpected unscoped group rule to corporate target: %#v", r)
 		}
 	}
 
@@ -210,37 +179,29 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 	for _, set := range engineJSON.Route.Sets {
 		tags = append(tags, set["tag"].(string))
 	}
-	if slices.Contains(tags, "group-0") || slices.Contains(tags, scopedTag) || !slices.Contains(tags, "group-2") || !slices.Contains(tags, ordinaryTag) {
-		t.Fatalf("scoped group leaked or ordinary tags changed: %v", tags)
-	}
-	if got := DomainNames(cfg); !slices.Equal(got, []string{"shared.example"}) || MatchesDomain(cfg, "host.corp.example") || !MatchesDomain(cfg, "host.shared.example") {
-		t.Fatalf("unexpected ordinary DNS matching: roots = %v", got)
-	}
+	require.NotContains(t, tags, "group-0", "scoped group leaked or ordinary tags changed")
+	require.NotContains(t, tags, scopedTag, "scoped group leaked or ordinary tags changed")
+	require.Contains(t, tags, "group-2", "scoped group leaked or ordinary tags changed")
+	require.Contains(t, tags, ordinaryTag, "scoped group leaked or ordinary tags changed")
+	require.Equal(t, []string{"shared.example"}, DomainNames(cfg), "unexpected ordinary DNS matching")
+	require.False(t, MatchesDomain(cfg, "host.corp.example"), "unexpected ordinary DNS matching")
+	require.True(t, MatchesDomain(cfg, "host.shared.example"), "unexpected ordinary DNS matching")
 	cached := DNSRuleSets(cfg, map[string][]string{"host.corp.example": {"10.50.0.10"}, "host.shared.example": {"203.0.113.42"}})
-	if _, ok := cached[scopedTag+".json"]; ok || !bytes.Contains(cached[ordinaryTag+".json"], []byte("203.0.113.42/32")) {
-		t.Fatalf("scoped cache leaked or ordinary DNS cache disappeared: %v", cached)
-	}
+	require.NotContains(t, cached, scopedTag+".json", "scoped cache leaked")
+	require.Contains(t, string(cached[ordinaryTag+".json"]), "203.0.113.42/32", "ordinary DNS cache disappeared")
 
 	for name, raw := range out.RuleSets {
-		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o600))
 	}
 	ctx := engine.Context(t.Context())
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
-	if err != nil {
-		t.Fatalf("sing-box could not parse configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box could not parse configuration")
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatalf("sing-box rejected configuration: %v", err)
-	}
+	require.NoError(t, err, "sing-box rejected configuration")
 	t.Cleanup(func() { _ = instance.Close() })
 
 	route, err := rule.NewRule(ctx, log.NewNOPFactory().Logger(), opts.Route.Rules[allow], true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name, in, domain, destination string
 		want                          bool
@@ -254,9 +215,7 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := adapter.InboundContext{Inbound: tc.in, Domain: tc.domain, Destination: M.ParseSocksaddr(tc.destination)}
-			if got := route.Match(&meta); got != tc.want {
-				t.Fatalf("sing-box match = %v; want %v", got, tc.want)
-			}
+			require.Equal(t, tc.want, route.Match(&meta), "sing-box match")
 		})
 	}
 }
@@ -266,9 +225,7 @@ func TestOpenWrtScopePlanTopology(t *testing.T) {
 	g := cfg.OpenWrtGroup()
 	g.Entries = append(g.Entries, "10.50.0.80", "172.20.2.7/24", "10.90.0.0/16")
 	g.DisabledEntries = []string{"10.90.0.0/16"}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	want := &netfilter.OpenWrtScopePlan{
 		Ingress: "br-work", DNSListen: netip.MustParseAddrPort("192.168.8.1:10593"),
 		TCPPort: 10594, ReplyMark: 513,
@@ -293,14 +250,13 @@ func TestOpenWrtScopePlanTopology(t *testing.T) {
 			}
 			out, err := Compile(in)
 			if tt.wantErr != "" {
-				if !errors.Is(err, ErrOpenWrtScopeTopology) || !strings.Contains(err.Error(), tt.wantErr) || out.Plan.OpenWrtScope != nil {
-					t.Fatalf("want no plan and %q, got %+v, %v", tt.wantErr, out.Plan.OpenWrtScope, err)
-				}
+				require.ErrorIs(t, err, ErrOpenWrtScopeTopology, "want no plan and %q", tt.wantErr)
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, out.Plan.OpenWrtScope, "want no plan and %q", tt.wantErr)
 				return
 			}
-			if err != nil || !reflect.DeepEqual(out.Plan.OpenWrtScope, want) {
-				t.Fatalf("scope plan = %+v, %v; want %+v", out.Plan.OpenWrtScope, err, want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, want, out.Plan.OpenWrtScope, "scope plan")
 		})
 	}
 }
@@ -322,9 +278,7 @@ func TestOpenWrtScopePlanSourcePrecedence(t *testing.T) {
 		{MAC: "02:00:00:00:00:07", Mode: model.ModeSplit},
 	}
 	cfg.DNS.BypassSources = []string{"192.168.8.134", "192.168.8.131"}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cfg.Validate())
 	const arp = `IP address HW type Flags HW address Mask Device
 192.168.8.131 0x1 0x2 02:00:00:00:00:04 * br-work
 192.168.8.132 0x1 0x2 02:00:00:00:00:05 * br0
@@ -333,9 +287,7 @@ func TestOpenWrtScopePlanSourcePrecedence(t *testing.T) {
 `
 	in := Input{Config: cfg, Neighbors: devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)}
 	out, err := Compile(in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	scope := out.Plan.OpenWrtScope
 	for _, tt := range []struct {
 		ip       string
@@ -356,22 +308,16 @@ func TestOpenWrtScopePlanSourcePrecedence(t *testing.T) {
 	} {
 		ip := netip.MustParseAddr(tt.ip)
 		got := slices.ContainsFunc(scope.ExcludedSources, func(p netip.Prefix) bool { return p.Contains(ip) })
-		if got != tt.excluded {
-			t.Errorf("scope application exclusion for %s = %v; want %v", ip, got, tt.excluded)
-		}
+		assert.Equal(t, tt.excluded, got, "scope application exclusion for %s", ip)
 	}
-	if got := out.Plan.DNSBypassSources; !slices.Equal(got, []netip.Addr{netip.MustParseAddr("192.168.8.134"), netip.MustParseAddr("192.168.8.131")}) {
-		t.Fatalf("DNS bypass sources = %v", got)
-	}
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.8.134"), netip.MustParseAddr("192.168.8.131")}, out.Plan.DNSBypassSources, "DNS bypass sources")
 	recompiled, err := Compile(in)
-	if err != nil || !reflect.DeepEqual(recompiled, out) {
-		t.Fatalf("scope artifacts not deterministic: %v", err)
-	}
+	require.NoError(t, err, "scope artifacts not deterministic")
+	require.Equal(t, out, recompiled, "scope artifacts not deterministic")
 	in.Config = cfg.Clone()
 	in.Config.OpenWrtScope = nil
 	ordinary, err := Compile(in)
+	require.NoError(t, err, "scope changed ordinary firewall inputs")
 	out.Plan.OpenWrtScope = nil
-	if err != nil || !reflect.DeepEqual(out.Plan, ordinary.Plan) {
-		t.Fatalf("scope changed ordinary firewall inputs: %+v, %+v, %v", out.Plan, ordinary.Plan, err)
-	}
+	require.Equal(t, ordinary.Plan, out.Plan, "scope changed ordinary firewall inputs")
 }

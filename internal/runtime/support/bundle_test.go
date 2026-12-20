@@ -13,27 +13,22 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewArchiveAliasesNormalizesAndIsolatesArchives(t *testing.T) {
 	a1 := NewArchiveAliases()
 	a2 := NewArchiveAliases()
 
-	if a1("host", "") != "" || a1("connection", "direct") != "direct" || a1("connection", "block") != "block" {
-		t.Fatal("special passthrough values were unexpectedly aliased")
-	}
-	if a1("host", "Example.COM.") != a1("host", "example.com") {
-		t.Fatal("host normalization produced different aliases")
-	}
-	if a1("host", "192.0.2.1") != a1("ip", "::ffff:192.0.2.1") {
-		t.Fatal("IP literal in host namespace did not normalize to ip namespace")
-	}
-	if !strings.HasPrefix(a1("host", "192.0.2.1"), "ip-") {
-		t.Fatalf("IP literal host alias = %q, want ip- prefix", a1("host", "192.0.2.1"))
-	}
-	if a1("connection", "vpn-main") == a2("connection", "vpn-main") {
-		t.Fatal("separate archives produced identical aliases")
-	}
+	require.Empty(t, a1("host", ""), "special passthrough values were unexpectedly aliased")
+	require.Equal(t, "direct", a1("connection", "direct"), "special passthrough values were unexpectedly aliased")
+	require.Equal(t, "block", a1("connection", "block"), "special passthrough values were unexpectedly aliased")
+	require.Equal(t, a1("host", "example.com"), a1("host", "Example.COM."), "host normalization produced different aliases")
+	require.Equal(t, a1("ip", "::ffff:192.0.2.1"), a1("host", "192.0.2.1"), "IP literal in host namespace did not normalize to ip namespace")
+	ipAlias := a1("host", "192.0.2.1")
+	require.True(t, strings.HasPrefix(ipAlias, "ip-"), "IP literal host alias = %q, want ip- prefix", ipAlias)
+	require.NotEqual(t, a2("connection", "vpn-main"), a1("connection", "vpn-main"), "separate archives produced identical aliases")
 }
 
 func TestWriteBundleStreamsSanitizedArchive(t *testing.T) {
@@ -70,59 +65,39 @@ func TestWriteBundleStreamsSanitizedArchive(t *testing.T) {
 			return nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("WriteBundle failed: %v", err)
-	}
+	require.NoError(t, err, "WriteBundle failed")
 
 	z, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	files := make(map[string]string, len(z.File))
 	for _, f := range z.File {
 		r, err := f.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		raw, err := io.ReadAll(r)
 		r.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		files[f.Name] = string(raw)
 	}
-	if files["README.txt"] != BundleReadme {
-		t.Fatal("README.txt content mismatch")
-	}
+	require.Equal(t, BundleReadme, files["README.txt"], "README.txt content mismatch")
 	for name, content := range files {
-		if strings.Contains(content, "private-vpn") || strings.Contains(content, "private.example") || strings.Contains(content, "secret") {
-			t.Errorf("%s leaked private data: %s", name, content)
-		}
+		assert.NotContains(t, content, "private-vpn", "%s leaked private data", name)
+		assert.NotContains(t, content, "private.example", "%s leaked private data", name)
+		assert.NotContains(t, content, "secret", "%s leaked private data", name)
 	}
 	var statusDoc map[string]any
-	if err := json.Unmarshal([]byte(files["status.json"]), &statusDoc); err != nil {
-		t.Fatal(err)
-	}
-	if statusDoc["archive_format"] != float64(1) || statusDoc["installed_release"] != "v1.2.3" ||
-		statusDoc["generated_at"] != "2026-04-05T12:34:56Z" || statusDoc["mode"] != "tproxy" {
-		t.Fatalf("unexpected status.json metadata: %+v", statusDoc)
-	}
-	if !strings.Contains(files["status.json"], `"error_class": "timeout"`) {
-		t.Fatalf("health error_class missing: %s", files["status.json"])
-	}
-	if !strings.Contains(files["journals/audit.jsonl"], `"Apply configuration"`) {
-		t.Fatalf("audit entry missing: %s", files["journals/audit.jsonl"])
-	}
-	if _, ok := files["journals/routes.jsonl"]; !ok {
-		t.Fatal("empty routes journal member missing")
-	}
+	require.NoError(t, json.Unmarshal([]byte(files["status.json"]), &statusDoc))
+	require.Equal(t, float64(1), statusDoc["archive_format"], "unexpected status.json metadata: %+v", statusDoc)
+	require.Equal(t, "v1.2.3", statusDoc["installed_release"], "unexpected status.json metadata: %+v", statusDoc)
+	require.Equal(t, "2026-04-05T12:34:56Z", statusDoc["generated_at"], "unexpected status.json metadata: %+v", statusDoc)
+	require.Equal(t, "tproxy", statusDoc["mode"], "unexpected status.json metadata: %+v", statusDoc)
+	require.Contains(t, files["status.json"], `"error_class": "timeout"`, "health error_class missing")
+	require.Contains(t, files["journals/audit.jsonl"], `"Apply configuration"`, "audit entry missing")
+	require.Contains(t, files, "journals/routes.jsonl", "empty routes journal member missing")
 }
 
 func TestWriteBundleRejectsNilConfigAndRespectsContextCancellation(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteBundle(context.Background(), &buf, BundleInput{}); err == nil {
-		t.Fatal("expected error for nil Config")
-	}
+	require.Error(t, WriteBundle(context.Background(), &buf, BundleInput{}), "expected error for nil Config")
 
 	j := journal.New(journal.Options{Memory: 4})
 	j.Add(journal.Entry{Actor: "system", Action: "Start keenProxy", Target: "core", Result: "ok"})
@@ -139,7 +114,5 @@ func TestWriteBundleRejectsNilConfigAndRespectsContextCancellation(t *testing.T)
 			return nil
 		},
 	})
-	if err == nil {
-		t.Fatal("expected context cancellation error")
-	}
+	require.Error(t, err, "expected context cancellation error")
 }

@@ -1,9 +1,11 @@
 package failover
 
 import (
-	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -12,42 +14,30 @@ func TestDNSRecoveryTimer(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
 	var nilRec *DNSRecovery
-	if nilRec.Ready(t0, 0) {
-		t.Fatal("nil DNSRecovery must not be ready")
-	}
+	require.False(t, nilRec.Ready(t0, 0), "nil DNSRecovery must not be ready")
 
 	var r DNSRecovery
-	if r.Ready(t0, 0) {
-		t.Fatal("zero DNSRecovery must not be ready")
-	}
+	require.False(t, r.Ready(t0, 0), "zero DNSRecovery must not be ready")
 
 	r.ObserveFailure("vpnA", t0)
-	if r.Active != "vpnA" || r.Since != t0 {
-		t.Fatalf("after first failure: %+v", r)
-	}
+	require.Equal(t, "vpnA", r.Active, "after first failure: %+v", r)
+	require.Equal(t, t0, r.Since, "after first failure: %+v", r)
 	// Repeated failure on the same active VPN preserves original Since.
 	r.ObserveFailure("vpnA", t0.Add(10*time.Second))
-	if r.Since != t0 {
-		t.Fatalf("repeated observation reset Since: %+v", r)
-	}
-	if r.Ready(t0.Add(29*time.Second), 30*time.Second) {
-		t.Fatal("ready before downAfter")
-	}
-	if !r.Ready(t0.Add(30*time.Second), 30*time.Second) {
-		t.Fatal("not ready at downAfter")
-	}
+	require.Equal(t, t0, r.Since, "repeated observation reset Since: %+v", r)
+	require.False(t, r.Ready(t0.Add(29*time.Second), 30*time.Second), "ready before downAfter")
+	require.True(t, r.Ready(t0.Add(30*time.Second), 30*time.Second), "not ready at downAfter")
 
 	// Switching active restarts the timer.
 	t1 := t0.Add(40 * time.Second)
 	r.ObserveFailure("vpnB", t1)
-	if r.Active != "vpnB" || r.Since != t1 || r.Ready(t1.Add(time.Second), 30*time.Second) {
-		t.Fatalf("active switch did not reset timer: %+v", r)
-	}
+	require.Equal(t, "vpnB", r.Active, "active switch did not reset timer: %+v", r)
+	require.Equal(t, t1, r.Since, "active switch did not reset timer: %+v", r)
+	require.False(t, r.Ready(t1.Add(time.Second), 30*time.Second), "active switch did not reset timer: %+v", r)
 
 	r.Reset()
-	if r != (DNSRecovery{}) || r.Ready(t1.Add(time.Hour), 0) {
-		t.Fatalf("Reset did not clear timer: %+v", r)
-	}
+	require.Equal(t, DNSRecovery{}, r, "Reset did not clear timer")
+	require.False(t, r.Ready(t1.Add(time.Hour), 0), "Reset did not clear timer")
 }
 
 func TestDNSRecoveryVPN(t *testing.T) {
@@ -67,9 +57,7 @@ func TestDNSRecoveryVPN(t *testing.T) {
 		model.TargetBlock:  false,
 		"missing":          false,
 	} {
-		if got := DNSRecoveryVPN(cfg, id); got != want {
-			t.Errorf("DNSRecoveryVPN(%q) = %t, want %t", id, got, want)
-		}
+		assert.Equal(t, want, DNSRecoveryVPN(cfg, id), "DNSRecoveryVPN(%q)", id)
 	}
 }
 
@@ -78,35 +66,19 @@ func TestRegularAndManualDNSRecoveryChains(t *testing.T) {
 
 	t.Run("regular chain slices from active", func(t *testing.T) {
 		chain := []string{"a", "b", "c", model.TargetDirect}
-		if got := RegularDNSRecoveryChain(chain, "", allVPN); !slices.Equal(got, chain) {
-			t.Fatalf("empty active = %v, want %v", got, chain)
-		}
-		if got := RegularDNSRecoveryChain(chain, "b", allVPN); !slices.Equal(got, []string{"b", "c", model.TargetDirect}) {
-			t.Fatalf("middle active = %v, want [b c direct]", got)
-		}
-		if got := RegularDNSRecoveryChain(chain, model.TargetDirect, allVPN); got != nil {
-			t.Fatalf("ineligible active = %v, want nil", got)
-		}
-		if got := RegularDNSRecoveryChain([]string{"a"}, "a", allVPN); got != nil {
-			t.Fatalf("single-element chain = %v, want nil", got)
-		}
+		require.Equal(t, chain, RegularDNSRecoveryChain(chain, "", allVPN), "empty active")
+		require.Equal(t, []string{"b", "c", model.TargetDirect}, RegularDNSRecoveryChain(chain, "b", allVPN), "middle active")
+		require.Nil(t, RegularDNSRecoveryChain(chain, model.TargetDirect, allVPN), "ineligible active")
+		require.Nil(t, RegularDNSRecoveryChain([]string{"a"}, "a", allVPN), "single-element chain")
 	})
 
 	t.Run("manual order rotates active without mutating input", func(t *testing.T) {
 		orig := []string{"a", "b", "c"}
 		got := ManualDNSRecoveryOrder(orig, "c", allVPN)
-		if !slices.Equal(got, []string{"c", "a", "b"}) {
-			t.Fatalf("rotated order = %v, want [c a b]", got)
-		}
-		if !slices.Equal(orig, []string{"a", "b", "c"}) {
-			t.Fatalf("ManualDNSRecoveryOrder mutated caller slice: %v", orig)
-		}
-		if got := ManualDNSRecoveryOrder(orig, "a", allVPN); !slices.Equal(got, orig) {
-			t.Fatalf("head active = %v, want %v", got, orig)
-		}
-		if got := ManualDNSRecoveryOrder(orig, "missing", allVPN); got != nil {
-			t.Fatalf("missing active = %v, want nil", got)
-		}
+		require.Equal(t, []string{"c", "a", "b"}, got, "rotated order")
+		require.Equal(t, []string{"a", "b", "c"}, orig, "ManualDNSRecoveryOrder mutated caller slice")
+		require.Equal(t, orig, ManualDNSRecoveryOrder(orig, "a", allVPN), "head active")
+		require.Nil(t, ManualDNSRecoveryOrder(orig, "missing", allVPN), "missing active")
 	})
 }
 
@@ -118,12 +90,8 @@ func TestRecoveryProbeMembersAndTargetSelection(t *testing.T) {
 		[]string{"active", "backup1", "disabled", "unrelated"},
 		eligible,
 	)
-	if !slices.Equal(members, []string{"active", "backup1"}) {
-		t.Fatalf("RecoveryProbeMembers = %v, want [active backup1]", members)
-	}
-	if got := RecoveryProbeMembers([]string{"active", "backup1"}, []string{"backup1"}, eligible); got != nil {
-		t.Fatalf("active not probed must return nil, got %v", got)
-	}
+	require.Equal(t, []string{"active", "backup1"}, members)
+	require.Nil(t, RecoveryProbeMembers([]string{"active", "backup1"}, []string{"backup1"}, eligible), "active not probed must return nil")
 
 	ev := map[string]RecoveryEvidence{
 		"active":   RecoveryFailed,
@@ -137,28 +105,26 @@ func TestRecoveryProbeMembersAndTargetSelection(t *testing.T) {
 		func(id string) RecoveryEvidence { return ev[id] },
 		eligible,
 	)
-	if !ok || cur != "active" || next != "backup2" {
-		t.Fatalf("PickDNSRecoveryTarget = (%q, %q, %t), want (active, backup2, true)", cur, next, ok)
-	}
+	require.True(t, ok)
+	require.Equal(t, "active", cur)
+	require.Equal(t, "backup2", next)
 
 	// Active did not fail -> no switch.
 	ev["active"] = RecoveryNone
-	if _, _, ok := PickDNSRecoveryTarget(
+	_, _, ok = PickDNSRecoveryTarget(
 		[]string{"active", "backup2"},
 		func(id string) RecoveryEvidence { return ev[id] },
 		eligible,
-	); ok {
-		t.Fatal("PickDNSRecoveryTarget switched when active did not fail")
-	}
+	)
+	require.False(t, ok, "PickDNSRecoveryTarget switched when active did not fail")
 
 	// No reachable backup -> no switch.
 	ev["active"] = RecoveryFailed
 	ev["backup2"] = RecoveryFailed
-	if _, _, ok := PickDNSRecoveryTarget(
+	_, _, ok = PickDNSRecoveryTarget(
 		[]string{"active", "backup2"},
 		func(id string) RecoveryEvidence { return ev[id] },
 		eligible,
-	); ok {
-		t.Fatal("PickDNSRecoveryTarget switched when no backup reached")
-	}
+	)
+	require.False(t, ok, "PickDNSRecoveryTarget switched when no backup reached")
 }

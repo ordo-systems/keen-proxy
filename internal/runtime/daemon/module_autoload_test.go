@@ -13,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/require"
 )
 
 func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
@@ -24,49 +25,44 @@ func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 	status := kmods.KernelModules{Guard: kmods.GuardModuleStatus{KernelModuleStatus: kmods.KernelModuleStatus{State: "registered", CanAutoload: true}}}
 	d.moduleDiagnostics = func(context.Context) kmods.KernelModules { return status }
 	d.moduleAutoload = func(context.Context, string) (bool, error) {
-		t.Fatal("changing the opt-in attempted to load a module")
+		require.Fail(t, "changing the opt-in attempted to load a module")
 		return false, nil
 	}
 	for _, feature := range []string{"tproxy", "../guard"} {
-		if err := d.SetKernelModuleAutoload(ctx, feature, true); !errors.Is(err, kmods.ErrModuleNotLoadable) {
-			t.Fatalf("enable %q: %v", feature, err)
-		}
+		require.ErrorIs(t, d.SetKernelModuleAutoload(ctx, feature, true), kmods.ErrModuleNotLoadable, "enable %q", feature)
 	}
 	for range 2 {
-		if err := d.SetKernelModuleAutoload(ctx, "guard", true); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.SetKernelModuleAutoload(ctx, "guard", true))
 	}
-	if marker, err := os.Lstat(path + ".autoload-guard"); err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
-		t.Fatalf("expected an independent empty guard marker: %v, %v", marker, err)
-	}
+	marker, err := os.Lstat(path + ".autoload-guard")
+	require.NoError(t, err, "expected an independent empty guard marker")
+	require.True(t, marker.Mode().IsRegular(), "expected an independent empty guard marker: %v", marker)
+	require.Zero(t, marker.Size(), "expected an independent empty guard marker: %v", marker)
 	got := d.KernelModuleDiagnostics(ctx)
-	if !got.Guard.Autoload || !got.Guard.CanAutoload || got.TProxy.Autoload || got.TProxy.CanAutoload {
-		t.Fatalf("unexpected enabled diagnostics: %+v", got)
-	}
+	require.True(t, got.Guard.Autoload, "unexpected enabled diagnostics: %+v", got)
+	require.True(t, got.Guard.CanAutoload, "unexpected enabled diagnostics: %+v", got)
+	require.False(t, got.TProxy.Autoload, "unexpected enabled diagnostics: %+v", got)
+	require.False(t, got.TProxy.CanAutoload, "unexpected enabled diagnostics: %+v", got)
 	status.Guard.KernelModuleStatus = kmods.KernelModuleStatus{State: "not_found"}
 	got = d.KernelModuleDiagnostics(ctx)
-	if !got.Guard.Autoload || got.Guard.CanAutoload || got.Guard.State != "not_found" {
-		t.Fatalf("missing firmware lost saved state or permitted enable: %+v", got)
-	}
+	require.True(t, got.Guard.Autoload, "missing firmware lost saved state: %+v", got)
+	require.False(t, got.Guard.CanAutoload, "missing firmware permitted enable: %+v", got)
+	require.Equal(t, "not_found", got.Guard.State, "missing firmware diagnostics: %+v", got)
 	d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
-		t.Fatal("disabling must not probe firmware")
+		require.Fail(t, "disabling must not probe firmware")
 		return kmods.KernelModules{}
 	}
 	for range 2 {
-		if err := d.SetKernelModuleAutoload(ctx, "guard", false); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, d.SetKernelModuleAutoload(ctx, "guard", false))
 	}
 	for _, feature := range []string{"guard", "tproxy"} {
-		if _, err := os.Lstat(path + ".autoload-" + feature); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("unexpected marker for %q: %v", feature, err)
-		}
+		_, err := os.Lstat(path + ".autoload-" + feature)
+		require.ErrorIs(t, err, os.ErrNotExist, "unexpected marker for %q", feature)
 	}
 	for filename, want := range map[string]string{path: "saved configuration", path + ".previous": "previous configuration"} {
-		if raw, err := os.ReadFile(filename); string(raw) != want || err != nil {
-			t.Fatalf("state modified %s: %q, %v", filename, raw, err)
-		}
+		raw, err := os.ReadFile(filename)
+		require.NoError(t, err, "state modified %s", filename)
+		require.Equal(t, want, string(raw), "state modified %s", filename)
 	}
 }
 
@@ -95,17 +91,15 @@ func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 			case "nonempty marker":
 				writeAutoloadFixture(t, marker, "unexpected")
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil); enrolled || verified || err == nil {
-				t.Fatalf("unsafe marker: enrolled=%t verified=%t error=%v", enrolled, verified, err)
-			}
+			require.NoError(t, err)
+			enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil)
+			require.False(t, enrolled, "unsafe marker")
+			require.False(t, verified, "unsafe marker")
+			require.Error(t, err, "unsafe marker")
 			status := kmods.KernelModuleStatus{State: "registered", CanAutoload: true}
 			kmods.DecorateAutoload(path, "guard", &status)
-			if status.Autoload || status.CanAutoload {
-				t.Fatalf("reported unsafe marker: %+v", status)
-			}
+			require.False(t, status.Autoload, "reported unsafe marker: %+v", status)
+			require.False(t, status.CanAutoload, "reported unsafe marker: %+v", status)
 		})
 	}
 }
@@ -113,12 +107,11 @@ func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 func TestAutoloadUpdateGuardIgnoresAbsentOptIn(t *testing.T) {
 	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
-	if err := AutoloadUpdateGuard(t.Context(), path, nil); err != nil {
-		t.Fatal(err)
-	}
-	if enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil); enrolled || verified || err != nil {
-		t.Fatalf("absent marker: enrolled=%t verified=%t error=%v", enrolled, verified, err)
-	}
+	require.NoError(t, AutoloadUpdateGuard(t.Context(), path, nil))
+	enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil)
+	require.False(t, enrolled, "absent marker")
+	require.False(t, verified, "absent marker")
+	require.NoError(t, err, "absent marker")
 }
 
 func TestKernelModuleAutoloadRunsBeforeStartupPreflight(t *testing.T) {
@@ -162,18 +155,17 @@ func TestKernelModuleAutoloadRunsBeforeStartupPreflight(t *testing.T) {
 			if wantBlocked {
 				wantActivated = 0
 			}
-			if err != nil || !slices.Equal(calls, tc.want) || (blocked != nil) != wantBlocked || activated != wantActivated {
-				t.Fatalf("startup got calls=%v, management-only=%t, activated=%d, want activated=%d, err=%v",
-					calls, blocked != nil, activated, wantActivated, err)
-			}
+			require.NoError(t, err, "startup")
+			require.Equal(t, tc.want, calls, "startup calls")
+			require.Equal(t, wantBlocked, blocked != nil, "startup management-only")
+			require.Equal(t, wantActivated, activated, "startup activated")
 			entries := d.Journal(journal.Audit).Find(journal.Query{Text: FirmwareModuleLoadAction}, nil).Entries
-			if !slices.ContainsFunc(entries, func(e journal.Entry) bool {
+			require.True(t, slices.ContainsFunc(entries, func(e journal.Entry) bool {
 				return e.Target == "guard" && e.Result == "ok" && strings.Contains(e.Details, "registration verified")
-			}) || !slices.ContainsFunc(entries, func(e journal.Entry) bool {
+			}), "missing boot evidence: %+v", entries)
+			require.True(t, slices.ContainsFunc(entries, func(e journal.Entry) bool {
 				return e.Target == "tproxy" && e.Result == "error" && strings.Contains(e.Details, "descriptor not found")
-			}) {
-				t.Fatalf("missing boot evidence: %+v", entries)
-			}
+			}), "missing boot evidence: %+v", entries)
 		})
 	}
 }
@@ -202,12 +194,12 @@ func TestStartupRecoversIfEnrolledTProxyRulesAreRejected(t *testing.T) {
 		return d.installFirewall(ctx)
 	})
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !reported {
-		t.Fatalf("rejected rules did not reach management-only: blocked=%t reported=%t err=%v", blocked != nil, reported, err)
-	}
-	if runner.attempts != 1 || len(runner.jumps) != 0 || d.Config().Intercept.Mode != model.InterceptTProxy {
-		t.Fatalf("startup did not remove partially applied interception: attempts=%d jumps=%v", runner.attempts, runner.jumps)
-	}
+	require.NoError(t, err, "rejected rules did not reach management-only")
+	require.NotNil(t, blocked, "rejected rules did not reach management-only")
+	require.True(t, reported, "rejected rules did not reach management-only")
+	require.Equal(t, 1, runner.attempts, "startup did not remove partially applied interception")
+	require.Empty(t, runner.jumps, "startup did not remove partially applied interception: jumps=%v", runner.jumps)
+	require.Equal(t, model.InterceptTProxy, d.Config().Intercept.Mode, "startup changed intercept mode")
 }
 
 func TestStartupKeepsManagementOnEnrolledTProxyRouteConflict(t *testing.T) {
@@ -228,14 +220,13 @@ func TestStartupKeepsManagementOnEnrolledTProxyRouteConflict(t *testing.T) {
 		return errors.Join(errPolicyRouteAcquisition, errors.New("conflicting policy rule already exists"))
 	})
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !d.TProxyReadiness(t.Context()).StartupBlocked || runner.attempts != 0 {
-		t.Fatalf("route conflict did not preserve management: blocked=%t restores=%d err=%v", blocked != nil, runner.attempts, err)
-	}
+	require.NoError(t, err, "route conflict did not preserve management")
+	require.NotNil(t, blocked, "route conflict did not preserve management")
+	require.True(t, d.TProxyReadiness(t.Context()).StartupBlocked, "route conflict did not preserve management")
+	require.Zero(t, runner.attempts, "route conflict did not preserve management")
 }
 
 func writeAutoloadFixture(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 }

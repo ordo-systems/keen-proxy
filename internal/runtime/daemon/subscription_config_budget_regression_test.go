@@ -1,13 +1,13 @@
 package daemon
 
 import (
-	"errors"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionConfigBudgetRejectsBeforeActivation(t *testing.T) {
@@ -18,21 +18,16 @@ func TestSubscriptionConfigBudgetRejectsBeforeActivation(t *testing.T) {
 	next.Connections[0].Link = "trojan://placeholder@example.invalid:443?synthetic-marker=%zz"
 	// Each '<' occupies six bytes in the configuration JSON.
 	next.Groups = []model.Group{{Name: strings.Repeat("<", MaxConfigJSONBytes/6+1), Target: model.TargetDirect, Disabled: true}}
-	if err := next.Validate(); err != nil {
-		t.Fatalf("fixture must pass model validation: %v", err)
-	}
-	if _, err := compile.ConnectionValidationConfig(next); err == nil {
-		t.Fatal("fixture must stop at compilation if the size check does not reject it")
-	}
+	require.NoError(t, next.Validate(), "fixture must pass model validation")
+	_, err := compile.ConnectionValidationConfig(next)
+	require.Error(t, err, "fixture must stop at compilation if the size check does not reject it")
 
 	d.mu.Lock()
-	err := d.applySubscriptionConfigLocked(t.Context(), next, "feed", "periodic", true)
+	err = d.applySubscriptionConfigLocked(t.Context(), next, "feed", "periodic", true)
 	d.mu.Unlock()
 	const want = "invalid subscription revision: the refreshed list would make the configuration exceed 8388608 bytes; use a smaller feed or remove unused configuration and refresh again"
-	if !errors.Is(err, errInvalidRevision) || err.Error() != want {
-		t.Errorf("oversized apply = %v, want %q", err, want)
-	}
-	if !reflect.DeepEqual(d.Config(), before) || d.Status(t.Context()).SavePending {
-		t.Fatal("oversized apply changed the applied configuration or scheduled a save")
-	}
+	assert.ErrorIs(t, err, errInvalidRevision)
+	assert.EqualError(t, err, want)
+	require.Equal(t, before, d.Config(), "oversized apply changed the applied configuration")
+	require.False(t, d.Status(t.Context()).SavePending, "oversized apply scheduled a save")
 }

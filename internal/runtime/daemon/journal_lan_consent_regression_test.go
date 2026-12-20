@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestJournalLANConsentRegression(t *testing.T) {
@@ -75,9 +76,7 @@ func TestJournalLANConsentRegression(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Exact equality pins the order and excludes interface names and fingerprints.
-			if got := configChanges(tt.before, &model.Config{LAN: tt.after}); got != tt.want {
-				t.Errorf("audit summary = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, configChanges(tt.before, &model.Config{LAN: tt.after}), "audit summary")
 		})
 	}
 }

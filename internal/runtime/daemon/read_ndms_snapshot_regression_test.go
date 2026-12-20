@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 type ndmsSnapshotReply struct {
@@ -29,25 +30,21 @@ func checkNDMSSnapshot(t *testing.T, ctx context.Context, replies []ndmsSnapshot
 		i := len(contexts)
 		contexts = append(contexts, req.Context())
 		if i >= len(replies) {
-			t.Errorf("unexpected request %d: %s %s", i+1, req.Method, req.URL)
+			assert.Failf(t, "unexpected request", "request %d: %s %s", i+1, req.Method, req.URL)
 			return nil, errors.New("unexpected synthetic request")
 		}
-		if req.Method != "GET" || req.URL.String() != urls[i] || req.Body != nil || len(req.Header) != 0 {
-			t.Errorf("request %d = %s %s, body present: %t, headers: %v", i+1, req.Method, req.URL, req.Body != nil, req.Header)
-		}
+		assert.Equal(t, http.MethodGet, req.Method, "request %d method", i+1)
+		assert.Equal(t, urls[i], req.URL.String(), "request %d url", i+1)
+		assert.Nil(t, req.Body, "request %d body", i+1)
+		assert.Empty(t, req.Header, "request %d headers", i+1)
 		deadline, ok := req.Context().Deadline()
 		if i == 0 {
 			budget = deadline
-			if !ok || deadline.Before(start.Add(2*time.Second)) || deadline.After(time.Now().Add(2*time.Second)) {
-				t.Error("catalog request did not receive the two-second snapshot budget")
-			}
+			assert.True(t, ok && !deadline.Before(start.Add(2*time.Second)) && !deadline.After(time.Now().Add(2*time.Second)),
+				"catalog request did not receive the two-second snapshot budget")
 		} else {
-			if !ok || !deadline.Equal(budget) {
-				t.Error("hotspot request did not share the catalog deadline")
-			}
-			if bodies[i-1].closes != 1 {
-				t.Errorf("catalog response closed %d times before hotspot request, want 1", bodies[i-1].closes)
-			}
+			assert.True(t, ok && deadline.Equal(budget), "hotspot request did not share the catalog deadline")
+			assert.Equal(t, 1, bodies[i-1].closes, "catalog response closes before hotspot request")
 		}
 
 		reply := replies[i]
@@ -60,23 +57,16 @@ func checkNDMSSnapshot(t *testing.T, ctx context.Context, replies []ndmsSnapshot
 	})}
 
 	got, reason := readNDMSSnapshot(ctx, client, base)
-	if reason != wantReason || !reflect.DeepEqual(got, want) {
-		t.Errorf("snapshot = %#v, reason = %q; want %#v, reason %q", got, reason, want, wantReason)
-	}
-	if len(contexts) != len(replies) {
-		t.Errorf("made %d requests, want %d", len(contexts), len(replies))
-	}
+	assert.Equal(t, wantReason, reason)
+	assert.Equal(t, want, got)
+	assert.Len(t, contexts, len(replies))
 	for i, reqCtx := range contexts {
-		if reqCtx.Err() != context.Canceled {
-			t.Errorf("request %d context after return = %v, want canceled", i+1, reqCtx.Err())
-		}
+		assert.Equal(t, context.Canceled, reqCtx.Err(), "request %d context after return", i+1)
 	}
 	for i, body := range bodies {
-		if body.closes != 1 {
-			t.Errorf("response %d closed %d times, want 1", i+1, body.closes)
-		}
-		if replies[i].status != 200 && body.reads != 0 {
-			t.Errorf("non-OK response %d read %d times, want zero", i+1, body.reads)
+		assert.Equal(t, 1, body.closes, "response %d closes", i+1)
+		if replies[i].status != 200 {
+			assert.Zero(t, body.reads, "non-OK response %d reads", i+1)
 		}
 	}
 }
@@ -140,9 +130,7 @@ func TestReadNDMSSnapshotRegressionCancellation(t *testing.T) {
 		{status: 200, json: `{"a":{}}`},
 		{status: 200, read: func(reqCtx context.Context, p []byte) (int, error) {
 			cancel()
-			if reqCtx.Err() != context.Canceled {
-				t.Errorf("hotspot read context = %v, want caller cancellation", reqCtx.Err())
-			}
+			assert.Equal(t, context.Canceled, reqCtx.Err(), "hotspot read context")
 			return copy(p, `{"host":[]}`), context.Canceled
 		}},
 	}, ndmsSnapshot{}, "read")

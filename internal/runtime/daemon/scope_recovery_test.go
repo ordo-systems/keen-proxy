@@ -17,6 +17,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type scopeRecoveryRunner struct {
@@ -84,20 +86,13 @@ func scopeRecoveryDaemon(t *testing.T, tcpPort uint16, guarded bool) (*Daemon, *
 		Ingress: topology.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
 	}
 	active, err := d.compileConfigLocked(d.cfg, topology, ndmsRouting{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d.installedScope = active.Plan
 	ordinary, err := d.compileRuntimeConfigLocked(d.cfg, topology, ndmsRouting{}, compile.ScopeGuardDropTCP)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.publishCompiledLocked(ordinary); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.applyCoreLocked(t.Context(), ordinary.SingBox); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, d.publishCompiledLocked(ordinary))
+	_, err = d.applyCoreLocked(t.Context(), ordinary.SingBox)
+	require.NoError(t, err)
 	// Use real ordinary sockets on every platform, including where binding
 	// the Linux-only scoped inlet is unsupported. The runner models the
 	// accepted scope table independently of the embedded core.
@@ -110,35 +105,35 @@ func scopeRecoveryDaemon(t *testing.T, tcpPort uint16, guarded bool) (*Daemon, *
 		d.scopeBoundIfIndex = topology.ScopeIfIndex
 		d.dnsScoped = startScopeRecoveryDNS(t, d)
 	}
-	if err := d.installFirewall(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.installFirewall(t.Context()))
 	return d, runner, topology
 }
 
 func startScopeRecoveryDNS(t *testing.T, d *Daemon) *dnsfront.Server {
 	t.Helper()
 	server := dnsfront.New(d.dnsListenerConfig())
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, server.Start())
 	return server
 }
 
 func assertGuardedScopeWithOrdinaryCore(t *testing.T, d *Daemon, runner *scopeRecoveryRunner, topology topology.Topology) {
 	t.Helper()
-	if !d.planOn || d.planPending || d.dependenciesPending || !d.plan.ScopeGuardOnly ||
-		d.dnsScoped != nil || d.scopeBoundIfIndex != 0 || runner.detaches != 0 ||
-		!slices.Equal(d.plan.Interfaces, topology.Ingress.Interfaces) ||
-		!slices.Equal(d.plan.ProtectedPrefixes, topology.ProtectedPrefixes) {
-		t.Fatalf("ordinary plan was not kept during scope degradation: %+v; detaches=%d, pending=%t, scoped DNS=%v", d.plan, runner.detaches, d.planPending, d.dnsScoped != nil)
-	}
-	if _, _, ok := d.eng.Outbound("direct"); !ok || d.dns == nil || d.dnsResumeAfterFirewall {
-		t.Fatal("ordinary core or DNS was not restored")
-	}
-	if !strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " tproxy to ") || strings.Contains(runner.nft, " dnat to ") {
-		t.Fatalf("scope firewall is not guarded:\n%s", runner.nft)
-	}
+	require.True(t, d.planOn, "ordinary plan was not kept during scope degradation")
+	require.False(t, d.planPending)
+	require.False(t, d.dependenciesPending)
+	require.True(t, d.plan.ScopeGuardOnly)
+	require.Nil(t, d.dnsScoped)
+	require.Zero(t, d.scopeBoundIfIndex)
+	require.Zero(t, runner.detaches)
+	require.True(t, slices.Equal(d.plan.Interfaces, topology.Ingress.Interfaces))
+	require.True(t, slices.Equal(d.plan.ProtectedPrefixes, topology.ProtectedPrefixes))
+	_, _, ok := d.eng.Outbound("direct")
+	require.True(t, ok, "ordinary core or DNS was not restored")
+	require.NotNil(t, d.dns)
+	require.False(t, d.dnsResumeAfterFirewall)
+	require.Contains(t, runner.nft, " drop", "scope firewall is not guarded")
+	require.NotContains(t, runner.nft, " tproxy to ")
+	require.NotContains(t, runner.nft, " dnat to ")
 }
 
 func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testing.T) {
@@ -150,24 +145,23 @@ func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testin
 	topology.ScopeIfIndex = 0
 	topology.ScopeUnavailable = "scoped DNS listen address is not assigned to ingress"
 	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
-		t.Fatal("attempted to rebind scoped TCP while its DNS address was unavailable")
+		require.FailNow(t, "attempted to rebind scoped TCP while its DNS address was unavailable")
 		return nil
 	}
 	noDNS := func() error {
-		t.Fatal("attempted to bind unavailable scoped DNS")
+		require.FailNow(t, "attempted to bind unavailable scoped DNS")
 		return nil
 	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
-		t.Fatal("losing only the scoped DNS address interrupted reconciliation")
-	}
-	if !d.plan.ScopeGuardOnly || d.dnsScoped != nil ||
-		!strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " dnat to ") {
-		t.Fatalf("scope was not fenced after losing its DNS address:\n%s", runner.nft)
-	}
-	if d.eng.Generation() != core || d.dns != ordinaryDNS || runner.detaches != 0 ||
-		!strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
-		t.Fatalf("ordinary interception was disrupted by losing only the DNS address:\n%s", runner.restoreInput)
-	}
+	_, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS)
+	require.True(t, ok, "losing only the scoped DNS address interrupted reconciliation")
+	require.True(t, d.plan.ScopeGuardOnly, "scope was not fenced after losing its DNS address")
+	require.Nil(t, d.dnsScoped)
+	require.Contains(t, runner.nft, " drop")
+	require.NotContains(t, runner.nft, " dnat to ")
+	require.Equal(t, core, d.eng.Generation(), "ordinary interception was disrupted by losing only the DNS address")
+	require.Same(t, ordinaryDNS, d.dns)
+	require.Zero(t, runner.detaches)
+	require.Contains(t, runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT")
 }
 
 func TestScopeTopologyCarrierConflictDropsScopedTCPAndRetriesOnReturn(t *testing.T) {
@@ -178,36 +172,31 @@ func TestScopeTopologyCarrierConflictDropsScopedTCPAndRetriesOnReturn(t *testing
 	conflict.ScopeCarrierConflict = true
 	conflict.ScopeUnavailable = "scoped outbound interface is configured as WAN by alternate name"
 	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
-		t.Fatal("attempted to rebind scoped TCP while its carrier was excluded")
+		require.FailNow(t, "attempted to rebind scoped TCP while its carrier was excluded")
 		return nil
 	}
 	noDNS := func() error {
-		t.Fatal("attempted to bind scoped DNS before the scope was usable")
+		require.FailNow(t, "attempted to bind scoped DNS before the scope was usable")
 		return nil
 	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), conflict, noProbe, noDNS); !ok {
-		t.Fatal("carrier conflict interrupted ordinary reconciliation")
-	}
+	_, ok := d.reconcileTopologyLocked(t.Context(), conflict, noProbe, noDNS)
+	require.True(t, ok, "carrier conflict interrupted ordinary reconciliation")
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, eligible)
 	// The fixture starts with an ordinary-only core. Keeping scoped TCP would
 	// attempt an unnecessary core restart (and a bind to the synthetic device).
-	if d.eng.Generation() != core || d.dns != ordinaryDNS {
-		t.Fatal("the carrier conflict attempted to start a scoped inlet")
-	}
-	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
-		t.Fatal("ordinary interception on the scope ingress was lost")
-	}
+	require.Equal(t, core, d.eng.Generation(), "the carrier conflict attempted to start a scoped inlet")
+	require.Same(t, ordinaryDNS, d.dns)
+	require.Contains(t, runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT",
+		"ordinary interception on the scope ingress was lost")
 
 	probes := 0
-	if _, ok := d.reconcileTopologyLocked(t.Context(), eligible, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+	_, ok = d.reconcileTopologyLocked(t.Context(), eligible, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
 		probes++
-		if index != eligible.ScopeIfIndex {
-			t.Errorf("scoped TCP retried on index %d, want %d", index, eligible.ScopeIfIndex)
-		}
+		assert.Equal(t, eligible.ScopeIfIndex, index, "scoped TCP retry index")
 		return syscall.EADDRINUSE
-	}, noDNS); !ok || probes != 1 {
-		t.Fatalf("cleared carrier conflict did not allow a new bind attempt: ok=%t probes=%d", ok, probes)
-	}
+	}, noDNS)
+	require.True(t, ok, "cleared carrier conflict did not allow a new bind attempt")
+	require.Equal(t, 1, probes)
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, eligible)
 }
 
@@ -221,40 +210,36 @@ func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing
 	}
 	topo.ProtectedInterfaces = map[string]string{"br-work": "provider default route"}
 	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
-		t.Fatal("attempted to rebind scoped TCP on protected ingress")
+		require.FailNow(t, "attempted to rebind scoped TCP on protected ingress")
 		return nil
 	}
 	noDNS := func() error {
-		t.Fatal("attempted to bind scoped DNS before the scope was usable")
+		require.FailNow(t, "attempted to bind scoped DNS before the scope was usable")
 		return nil
 	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topo, noProbe, noDNS); !ok {
-		t.Fatal("protected ingress interrupted ordinary reconciliation")
-	}
+	_, ok := d.reconcileTopologyLocked(t.Context(), topo, noProbe, noDNS)
+	require.True(t, ok, "protected ingress interrupted ordinary reconciliation")
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topo)
 	_, applied, ok, scopeIngress := d.AppliedIngress()
-	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" ||
-		scopeIngress != "br-work" {
-		t.Fatalf("unexpected applied ingress for protected scope: %+v (known=%t, scope=%q)", applied, ok, scopeIngress)
-	}
+	require.True(t, ok, "unexpected applied ingress for protected scope")
+	require.Equal(t, []string{"br-home"}, applied.Interfaces)
+	require.NotEmpty(t, applied.Reason("br-work"))
+	require.Equal(t, "br-work", scopeIngress)
 
 	topo.ScopeIfIndex = ifIndex
 	topo.ProtectedInterfaces = nil
 	topo.Ingress = topology.IngressSelection{Interfaces: []string{"br-home", "br-work"}}
 	probes := 0
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topo, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+	_, ok = d.reconcileTopologyLocked(t.Context(), topo, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
 		probes++
-		if index != ifIndex {
-			t.Errorf("scoped TCP retried on index %d, want %d", index, ifIndex)
-		}
+		assert.Equal(t, ifIndex, index, "scoped TCP retry index")
 		return syscall.EADDRINUSE
-	}, noDNS); !ok || probes != 1 {
-		t.Fatalf("eligible scope did not retry TCP binding: ok=%t probes=%d", ok, probes)
-	}
+	}, noDNS)
+	require.True(t, ok, "eligible scope did not retry TCP binding")
+	require.Equal(t, 1, probes)
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topo)
-	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
-		t.Fatal("ordinary interception did not return on the now-eligible scope ingress")
-	}
+	require.Contains(t, runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT",
+		"ordinary interception did not return on the now-eligible scope ingress")
 }
 
 func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing.T) {
@@ -263,20 +248,15 @@ func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing
 	// Stop at the publication boundary, before opening new platform-specific sockets.
 	// Incoming traffic at that boundary must still hit the old ordinary entry jumps.
 	d.opt.RuleSetDir = d.opt.ARPPath
-	if err := os.WriteFile(d.opt.RuleSetDir, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.RuleSetDir, nil, 0o600))
 	err := d.applyProtectedLocked(t.Context(), d.cfg, topology, ndmsRouting{}, true)
 	var pathErr *os.PathError
-	if !errors.As(err, &pathErr) || pathErr.Path != d.opt.RuleSetDir {
-		t.Fatalf("Apply did not reach publication: %v", err)
-	}
-	if runner.detaches != 0 || runner.missing {
-		t.Fatalf("Apply detached ordinary entry jumps before publishing: detaches=%d", runner.detaches)
-	}
-	if !strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " dnat to ") {
-		t.Fatalf("Apply did not fence the old scope before rebinding:\n%s", runner.nft)
-	}
+	require.ErrorAs(t, err, &pathErr, "Apply did not reach publication")
+	require.Equal(t, d.opt.RuleSetDir, pathErr.Path)
+	require.Zero(t, runner.detaches, "Apply detached ordinary entry jumps before publishing")
+	require.False(t, runner.missing)
+	require.Contains(t, runner.nft, " drop", "Apply did not fence the old scope before rebinding")
+	require.NotContains(t, runner.nft, " dnat to ")
 }
 
 func TestScopeColdStartupAndApplyRejectUnavailableScope(t *testing.T) {
@@ -318,18 +298,17 @@ func checkScopeActivationRejectsUnavailable(t *testing.T, reason string, carrier
 		return activationErr
 	})
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !errors.Is(activationErr, compile.ErrOpenWrtScopeTopology) ||
-		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
-		t.Fatalf("startup with unavailable scope was not rejected before activation: blocked=%t err=%v activation=%v",
-			blocked != nil, err, activationErr)
-	}
-	if _, _, known, scopeIngress := d.AppliedIngress(); known || scopeIngress != "br-work" {
-		t.Fatalf("blocked startup hid configured scope ingress: known=%t scope=%q", known, scopeIngress)
-	}
-	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, compile.ErrOpenWrtScopeTopology) ||
-		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
-		t.Fatalf("Apply with unavailable scope was not rejected before activation: %v", err)
-	}
+	require.NoError(t, err, "startup with unavailable scope")
+	require.NotNil(t, blocked, "startup with unavailable scope was not rejected before activation")
+	require.ErrorIs(t, activationErr, compile.ErrOpenWrtScopeTopology)
+	require.Zero(t, runner.applyCalls)
+	require.Empty(t, d.Status(t.Context()).DNS)
+	_, _, known, scopeIngress := d.AppliedIngress()
+	require.False(t, known, "blocked startup hid configured scope ingress")
+	require.Equal(t, "br-work", scopeIngress)
+	require.ErrorIs(t, d.Apply(t.Context(), d.Config()), compile.ErrOpenWrtScopeTopology, "Apply with unavailable scope was not rejected before activation")
+	require.Zero(t, runner.applyCalls)
+	require.Empty(t, d.Status(t.Context()).DNS)
 }
 
 func TestScopeStartupRetriesOrphanCleanupBeforeManagementReadiness(t *testing.T) {
@@ -345,38 +324,39 @@ func TestScopeStartupRetriesOrphanCleanupBeforeManagementReadiness(t *testing.T)
 	}
 	signals := 0
 	d.opt.OnStartupBlocked = func() {
-		if runner.scopePresent {
-			t.Error("signaled management-only startup before the orphan table was removed")
-		}
+		assert.False(t, runner.scopePresent, "signaled management-only startup before the orphan table was removed")
 		signals++
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil || !runner.scopePresent || signals != 0 || runner.removeAttempts != 1 {
-		t.Fatalf("startup did not park without claiming cleanup: blocked=%t orphan=%t signals=%d attempts=%d err=%v",
-			blocked != nil, runner.scopePresent, signals, runner.removeAttempts, err)
-	}
-	if cfg := d.Config(); cfg == nil || cfg.Intercept.Mode != model.InterceptTProxy {
-		t.Fatal("management configuration was unavailable during cleanup")
-	}
+	require.NoError(t, err, "startup did not park without claiming cleanup")
+	require.NotNil(t, blocked)
+	require.True(t, runner.scopePresent)
+	require.Zero(t, signals)
+	require.Equal(t, 1, runner.removeAttempts)
+	savedCfg := d.Config()
+	require.NotNil(t, savedCfg, "management configuration was unavailable during cleanup")
+	require.Equal(t, model.InterceptTProxy, savedCfg.Intercept.Mode)
 	select {
 	case trigger := <-d.firewallWake:
 		d.checkFirewallEvent(t.Context(), trigger)
 	default:
-		t.Fatal("startup did not schedule prompt cleanup after the transient failure")
+		require.FailNow(t, "startup did not schedule prompt cleanup after the transient failure")
 	}
-	if !runner.scopePresent || signals != 0 || runner.removeAttempts != 2 {
-		t.Fatal("an unsuccessful retry reported the orphan table cleared")
-	}
+	require.True(t, runner.scopePresent, "an unsuccessful retry reported the orphan table cleared")
+	require.Zero(t, signals)
+	require.Equal(t, 2, runner.removeAttempts)
 	d.watch(t.Context())
 	d.watch(t.Context())
 	status := d.Status(t.Context())
-	if runner.scopePresent || signals != 1 || runner.removeAttempts != 3 || status.Firewall || status.DNS != "" ||
-		!d.TProxyReadiness(t.Context()).StartupBlocked || runner.applyCalls != 0 {
-		t.Fatalf("successful cleanup did not report management-only once: orphan=%t signals=%d attempts=%d status=%+v",
-			runner.scopePresent, signals, runner.removeAttempts, status)
-	}
+	require.False(t, runner.scopePresent, "successful cleanup did not report management-only once")
+	require.Equal(t, 1, signals)
+	require.Equal(t, 3, runner.removeAttempts)
+	require.False(t, status.Firewall)
+	require.Empty(t, status.DNS)
+	require.True(t, d.TProxyReadiness(t.Context()).StartupBlocked)
+	require.Zero(t, runner.applyCalls)
 }
 
 func TestScopeTopologyGuardedByProtectedOverlap(t *testing.T) {
@@ -386,45 +366,39 @@ func TestScopeTopologyGuardedByProtectedOverlap(t *testing.T) {
 	ordinaryCore := d.eng.Generation()
 	topology.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("10.77.0.8/32")}
 	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
-		t.Fatal("probed scoped TCP while a destination was protected")
+		require.FailNow(t, "probed scoped TCP while a destination was protected")
 		return nil
 	}
 	noDNS := func() error {
-		t.Fatal("opened scoped DNS before the scope was usable")
+		require.FailNow(t, "opened scoped DNS before the scope was usable")
 		return nil
 	}
 	for range 2 {
-		if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
-			t.Fatal("protected overlap interrupted topology reconciliation")
-		}
+		_, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS)
+		require.True(t, ok, "protected overlap interrupted topology reconciliation")
 		assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
 	}
-	if d.dns != ordinaryDNS || d.eng.Generation() != ordinaryCore ||
-		!slices.Equal(d.plan.OpenWrtScope.ExcludedSources, accepted) {
-		t.Fatal("scope guard replaced ordinary dependencies or changed accepted exclusions")
-	}
-	if !strings.Contains(runner.restoreInput, "-d 10.77.0.8/32 -j RETURN") {
-		t.Fatal("ordinary firewall did not adopt the protected prefix")
-	}
+	require.Same(t, ordinaryDNS, d.dns, "scope guard replaced ordinary dependencies or changed accepted exclusions")
+	require.Equal(t, ordinaryCore, d.eng.Generation())
+	require.True(t, slices.Equal(d.plan.OpenWrtScope.ExcludedSources, accepted))
+	require.Contains(t, runner.restoreInput, "-d 10.77.0.8/32 -j RETURN", "ordinary firewall did not adopt the protected prefix")
 
 	// Clearing the prefix is enough to retry recovery, even when the eligible
 	// interfaces and the scoped device have not changed.
 	topology.ProtectedPrefixes = nil
 	probes := 0
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
+	_, ok := d.reconcileTopologyLocked(t.Context(), topology, func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
 		probes++
 		return syscall.EADDRINUSE
-	}, noDNS); !ok || probes != 1 {
-		t.Fatalf("clearing overlap did not retry scoped TCP without reopening ordinary DNS: ok=%t probes=%d", ok, probes)
-	}
+	}, noDNS)
+	require.True(t, ok, "clearing overlap did not retry scoped TCP without reopening ordinary DNS")
+	require.Equal(t, 1, probes)
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
 }
 
 func TestScopeTopologyTCPRebindFailureRestoresOrdinaryCore(t *testing.T) {
 	occupied, err := net.Listen("tcp4", "0.0.0.0:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = occupied.Close() })
 	d, runner, topology := scopeRecoveryDaemon(t, uint16(occupied.Addr().(*net.TCPAddr).Port), true)
 	ordinaryDNS := d.dns
@@ -438,21 +412,19 @@ func TestScopeTopologyTCPRebindFailureRestoresOrdinaryCore(t *testing.T) {
 		return ln.Close()
 	}
 	noDNS := func() error {
-		t.Fatal("a known scoped TCP conflict must not open scoped DNS")
+		require.FailNow(t, "a known scoped TCP conflict must not open scoped DNS")
 		return nil
 	}
 	for range 2 {
-		if _, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS); !ok || d.eng.Generation() != oldCore {
-			t.Fatal("known scoped TCP conflict interrupted the ordinary core")
-		}
+		_, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS)
+		require.True(t, ok, "known scoped TCP conflict interrupted the ordinary core")
+		require.Equal(t, oldCore, d.eng.Generation())
 	}
 
 	// Let the probe succeed, then take the port before the replacement core
 	// attempts to bind. Its start fails after stopping the ordinary instance.
 	addr := occupied.Addr().String()
-	if err := occupied.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, occupied.Close())
 	var raced net.Listener
 	startDNS := func() error {
 		d.dnsScoped = startScopeRecoveryDNS(t, d)
@@ -462,15 +434,14 @@ func TestScopeTopologyTCPRebindFailureRestoresOrdinaryCore(t *testing.T) {
 		}
 		return err
 	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, startDNS); !ok || raced == nil {
-		t.Fatal("failed scoped core start did not restore the ordinary plan")
-	}
+	_, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, startDNS)
+	require.True(t, ok, "failed scoped core start did not restore the ordinary plan")
+	require.NotNil(t, raced)
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
 	restoredCore := d.eng.Generation()
-	if restoredCore == oldCore || d.dns != ordinaryDNS {
-		t.Fatal("bind race did not replace the stopped core while preserving ordinary DNS")
-	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS); !ok || d.eng.Generation() != restoredCore {
-		t.Fatal("watchdog restarted the restored ordinary core while the port was still held")
-	}
+	require.NotEqual(t, oldCore, restoredCore, "bind race did not replace the stopped core while preserving ordinary DNS")
+	require.Same(t, ordinaryDNS, d.dns)
+	_, ok = d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS)
+	require.True(t, ok, "watchdog restarted the restored ordinary core while the port was still held")
+	require.Equal(t, restoredCore, d.eng.Generation())
 }

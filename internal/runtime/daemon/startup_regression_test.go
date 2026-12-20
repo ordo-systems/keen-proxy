@@ -12,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStartupPreservesFirstBlockerWhileReportingMissingAssets(t *testing.T) {
@@ -30,19 +32,19 @@ func TestStartupPreservesFirstBlockerWhileReportingMissingAssets(t *testing.T) {
 
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(context.Context, *model.Config) error {
-		t.Error("startup called activation despite failed preflight")
+		assert.Fail(t, "startup called activation despite failed preflight")
 		return nil
 	})
 	d.mu.Unlock()
 
-	if err != nil || blocked == nil {
-		t.Fatalf("startup = blocked %t, %v; want management-only", blocked != nil, err)
-	}
-	if got := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(got, "target_not_registered") {
-		t.Errorf("startup audit lost the first blocker: %q", got)
-	}
-	if statuses := d.NativeSRSStatuses(); len(statuses) != 1 || !statuses[0].RecoveryRequired || statuses[0].ActiveDigest != "" {
-		t.Errorf("startup hid missing rule-set recovery: %+v", statuses)
+	require.NoError(t, err, "startup should enter management-only mode")
+	require.NotNil(t, blocked, "startup should enter management-only mode")
+	assert.Contains(t, lastAudit(t, d, "Start keenProxy without interception"), "target_not_registered",
+		"startup audit lost the first blocker")
+	statuses := d.NativeSRSStatuses()
+	if assert.Len(t, statuses, 1, "startup hid missing rule-set recovery: %+v", statuses) {
+		assert.True(t, statuses[0].RecoveryRequired)
+		assert.Empty(t, statuses[0].ActiveDigest)
 	}
 }
 
@@ -58,7 +60,7 @@ func TestStartupEnrollmentDoesNotMaskUnrelatedActivationFailure(t *testing.T) {
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
-	d.opt.OnStartupBlocked = func() { t.Error("reported readiness for an unrelated activation failure") }
+	d.opt.OnStartupBlocked = func() { assert.Fail(t, "reported readiness for an unrelated activation failure") }
 	failure := errors.New("DNS listener unavailable")
 
 	d.mu.Lock()
@@ -67,9 +69,9 @@ func TestStartupEnrollmentDoesNotMaskUnrelatedActivationFailure(t *testing.T) {
 	})
 	d.mu.Unlock()
 
-	if blocked != nil || !errors.Is(err, failure) || d.Config() != nil {
-		t.Fatalf("startup = blocked %t, %v; want fatal activation cause and no published configuration", blocked != nil, err)
-	}
+	require.Nil(t, blocked, "startup should return fatal activation cause")
+	require.ErrorIs(t, err, failure, "startup should return fatal activation cause")
+	require.Nil(t, d.Config(), "startup should not publish configuration")
 }
 
 func TestStartupCancellationDoesNotSkipBlockedCleanup(t *testing.T) {
@@ -89,8 +91,8 @@ func TestStartupCancellationDoesNotSkipBlockedCleanup(t *testing.T) {
 			stale := [3]string{"mangle", "PREROUTING", netfilter.ChainUDP}
 			firewall := &recoveryFirewall{deleteErr: tc.detachErr, jumps: map[[3]string]bool{stale: true}}
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), startupContextRunner{firewall})
-			d.opt.OnStartupBlocked = func() { t.Error("reported management readiness after cancellation") }
-			d.opt.OnStartupActive = func() { t.Error("reported active readiness after cancellation") }
+			d.opt.OnStartupBlocked = func() { assert.Fail(t, "reported management readiness after cancellation") }
+			d.opt.OnStartupActive = func() { assert.Fail(t, "reported active readiness after cancellation") }
 			t.Cleanup(d.shutdown)
 
 			d.mu.Lock()
@@ -100,12 +102,10 @@ func TestStartupCancellationDoesNotSkipBlockedCleanup(t *testing.T) {
 			})
 			d.mu.Unlock()
 
-			if blocked != nil || !errors.Is(err, tc.detachErr) || d.Config() != nil {
-				t.Fatalf("canceled startup = blocked %t, %v; want no publication and cleanup error %v", blocked != nil, err, tc.detachErr)
-			}
-			if want := tc.detachErr != nil; firewall.jumps[stale] != want {
-				t.Errorf("residual UDP jump present = %t; want %t", firewall.jumps[stale], want)
-			}
+			require.Nil(t, blocked, "canceled startup should not enter blocked mode")
+			require.ErrorIs(t, err, tc.detachErr, "canceled startup cleanup error")
+			require.Nil(t, d.Config(), "canceled startup should not publish configuration")
+			assert.Equal(t, tc.detachErr != nil, firewall.jumps[stale], "residual UDP jump presence")
 			// A later daemon shutdown may retry a transient cleanup failure.
 			firewall.deleteErr = nil
 		})

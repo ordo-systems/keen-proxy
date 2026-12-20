@@ -1,19 +1,19 @@
 package daemon
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSRSCollectRetention(t *testing.T) {
@@ -69,9 +69,8 @@ func TestNativeSRSCollectRetention(t *testing.T) {
 	writeNativeSRSCollectFixture(t, filepath.Join(dir, ".stage-directory"), "child", []byte("nested data"), old)
 
 	used, err := d.collectNativeSRSLocked(dir, digest("2"))
-	if used != 79 || err != nil {
-		t.Errorf("used bytes = %d, err = %v; want 79, nil", used, err)
-	}
+	assert.Equal(t, int64(79), used, "used bytes")
+	assert.NoError(t, err, "collect native SRS")
 	want := []string{
 		".stage", ".stage-directory", ".stage-fresh", ".stage-link",
 		digest("1") + ".srs", digest("2") + ".srs", digest("3") + ".srs.bak", strings.Repeat("AB", 32) + ".srs",
@@ -84,15 +83,13 @@ func TestNativeSRSCollectRetention(t *testing.T) {
 	for _, entry := range entries {
 		got = append(got, entry.Name())
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("remaining entries = %q; want %q", got, want)
-	}
+	assert.Equal(t, want, got, "remaining entries")
 	for _, file := range []struct{ path, want string }{
 		{target, "target data"}, {filepath.Join(dir, ".stage-directory", "child"), "nested data"},
 	} {
-		if got, err := os.ReadFile(file.path); string(got) != file.want || err != nil {
-			t.Errorf("%s contents = %q, err = %v; want %q", file.path, got, err, file.want)
-		}
+		got, err := os.ReadFile(file.path)
+		assert.NoError(t, err, "%s read", file.path)
+		assert.Equal(t, file.want, string(got), "%s contents", file.path)
 	}
 }
 
@@ -127,11 +124,14 @@ func TestNativeSRSCollectHistory(t *testing.T) {
 			used, err := d.collectNativeSRSLocked(blobs, "")
 			got, readErr := os.ReadFile(filepath.Join(blobs, name))
 			if tt.wantRetained {
-				if used != 3 || err != nil || readErr != nil || string(got) != "old" {
-					t.Errorf("unknown history: used=%d err=%v contents=%q readErr=%v", used, err, got, readErr)
-				}
-			} else if used != 0 || err != nil || !errors.Is(readErr, os.ErrNotExist) {
-				t.Errorf("absent history: used=%d err=%v readErr=%v", used, err, readErr)
+				assert.Equal(t, int64(3), used, "unknown history used bytes")
+				assert.NoError(t, err, "unknown history collect error")
+				assert.NoError(t, readErr, "unknown history read error")
+				assert.Equal(t, "old", string(got), "unknown history contents")
+			} else {
+				assert.Zero(t, used, "absent history used bytes")
+				assert.NoError(t, err, "absent history collect error")
+				assert.ErrorIs(t, readErr, os.ErrNotExist, "absent history read error")
 			}
 		})
 	}
@@ -142,9 +142,11 @@ func TestNativeSRSCollectErrors(t *testing.T) {
 		t.Helper()
 		used, err := (&Daemon{}).collectNativeSRSLocked(dir, replacing)
 		var pathErr *os.PathError
-		if used != 0 || !errors.Is(err, wantErr) || !errors.As(err, &pathErr) ||
-			pathErr.Op != wantOp || filepath.Base(pathErr.Path) != wantName {
-			t.Errorf("collect = %d, %v; want zero bytes and %s error for %s: %v", used, err, wantOp, wantName, wantErr)
+		assert.Zero(t, used, "collect bytes")
+		assert.ErrorIs(t, err, wantErr, "collect error")
+		if assert.ErrorAs(t, err, &pathErr, "collect path error") {
+			assert.Equal(t, wantOp, pathErr.Op, "collect path error op")
+			assert.Equal(t, wantName, filepath.Base(pathErr.Path), "collect path error name")
 		}
 	}
 	t.Run("read directory", func(t *testing.T) {
@@ -163,15 +165,15 @@ func TestNativeSRSCollectErrors(t *testing.T) {
 			t.Skipf("fixture cannot enumerate entries without search permission: %v", err)
 		}
 		mustNativeSRSCollectFixture(t, err)
-		if len(entries) != 2 || entries[0].Name() != "a.srs" || entries[1].Name() != "z" {
-			t.Fatalf("fixture entries = %v; want a.srs and z", entries)
-		}
+		require.Len(t, entries, 2, "fixture entries = %v; want a.srs and z", entries)
+		require.Equal(t, "a.srs", entries[0].Name(), "fixture entries = %v", entries)
+		require.Equal(t, "z", entries[1].Name(), "fixture entries = %v", entries)
 		metadataReadable := false
 		for _, entry := range entries {
 			if _, err := entry.Info(); err == nil {
 				metadataReadable = true
-			} else if !errors.Is(err, os.ErrPermission) {
-				t.Fatalf("fixture stat %s: %v", entry.Name(), err)
+			} else {
+				require.ErrorIs(t, err, os.ErrPermission, "fixture stat %s", entry.Name())
 			}
 		}
 		if metadataReadable {
@@ -207,21 +209,21 @@ func TestNativeSRSStageReplacesWithinQuota(t *testing.T) {
 	writeNativeSRSCollectFixture(t, dir, "foreign-bytes", nil, old)
 	available := int64((64 << 20) - len(data))
 	mustNativeSRSCollectFixture(t, os.Truncate(filler, available))
-	if got, err := d.StageNativeSRS(t.Context(), data); got != digest || err != nil {
-		t.Fatalf("replace at exact quota: digest=%q err=%v", got, err)
-	}
-	if got, err := os.ReadFile(filepath.Join(dir, name)); !bytes.Equal(got, data) || err != nil {
-		t.Fatalf("replacement not published: bytes=%x err=%v", got, err)
-	}
+	got, err := d.StageNativeSRS(t.Context(), data)
+	require.NoError(t, err, "replace at exact quota")
+	require.Equal(t, digest, got, "replace at exact quota")
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err, "replacement not published")
+	require.Equal(t, data, raw, "replacement not published")
 
 	writeNativeSRSCollectFixture(t, dir, name, garbage, old)
 	mustNativeSRSCollectFixture(t, os.Truncate(filler, available+1))
-	if got, err := d.StageNativeSRS(t.Context(), data); got != "" || err == nil || !strings.Contains(err.Error(), "storage limit") {
-		t.Errorf("replace one byte over quota: digest=%q err=%v", got, err)
-	}
-	if got, err := os.ReadFile(filepath.Join(dir, name)); !bytes.Equal(got, garbage) || err != nil {
-		t.Errorf("rejected replacement changed existing bytes: bytes=%q err=%v", got, err)
-	}
+	got, err = d.StageNativeSRS(t.Context(), data)
+	assert.Empty(t, got, "replace one byte over quota")
+	assert.ErrorContains(t, err, "storage limit", "replace one byte over quota")
+	raw, err = os.ReadFile(filepath.Join(dir, name))
+	assert.NoError(t, err, "rejected replacement read")
+	assert.Equal(t, garbage, raw, "rejected replacement changed existing bytes")
 }
 
 func writeNativeSRSCollectFixture(t *testing.T, dir, name string, data []byte, when time.Time) {
@@ -233,7 +235,5 @@ func writeNativeSRSCollectFixture(t *testing.T, dir, name string, data []byte, w
 
 func mustNativeSRSCollectFixture(t *testing.T, err error) {
 	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 }

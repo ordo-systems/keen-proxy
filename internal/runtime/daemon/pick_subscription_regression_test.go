@@ -1,9 +1,11 @@
 package daemon
 
 import (
-	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
@@ -84,9 +86,7 @@ func TestPickSubscriptionRegression(t *testing.T) {
 		{"only inconclusive backups keeps failed current", auto, "a", map[string]*health{"a": oldFailure, "b": unknownSuccess}, "a"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pickSubscription(tt.chain, tt.cur, tt.hs, now, down, up); got != tt.want {
-				t.Fatalf("selected %q, want %q", got, tt.want)
-			}
+			require.Equal(t, tt.want, pickSubscription(tt.chain, tt.cur, tt.hs, now, down, up), "selected")
 		})
 	}
 }
@@ -102,18 +102,14 @@ func TestPickSubscriptionRegressionPreservesInputs(t *testing.T) {
 	hs := map[string]*health{"slow": slow, "fast": fast}
 
 	chain := compile.SubscriptionChain{Mode: model.SubscriptionAuto, Members: members[:2]}
-	if got := pickSubscription(chain, "slow", hs, now, time.Minute, time.Minute); got != "fast" {
-		t.Errorf("auto selected %q, want fast", got)
-	}
+	assert.Equal(t, "fast", pickSubscription(chain, "slow", hs, now, time.Minute, time.Minute), "auto selected")
 	chain.Mode, chain.ManualOrder = model.SubscriptionManual, order[:2]
-	if got := pickSubscription(chain, "fast", hs, now, time.Minute, time.Minute); got != "slow" {
-		t.Errorf("manual selected %q, want slow", got)
-	}
-	if !slices.Equal(members, []string{"slow", "fast", "member-tail"}) ||
-		!slices.Equal(order, []string{"slow", "fast", "order-tail"}) {
-		t.Errorf("caller-owned backing arrays changed: members=%q order=%q", members, order)
-	}
-	if len(hs) != 2 || hs["slow"] != slow || hs["fast"] != fast || *slow != slowBefore || *fast != fastBefore {
-		t.Error("caller-owned health map, pointers, or probe records changed")
-	}
+	assert.Equal(t, "slow", pickSubscription(chain, "fast", hs, now, time.Minute, time.Minute), "manual selected")
+	assert.Equal(t, []string{"slow", "fast", "member-tail"}, members, "caller-owned members backing array changed")
+	assert.Equal(t, []string{"slow", "fast", "order-tail"}, order, "caller-owned order backing array changed")
+	assert.Len(t, hs, 2, "caller-owned health map changed")
+	assert.Same(t, slow, hs["slow"], "caller-owned slow health pointer changed")
+	assert.Same(t, fast, hs["fast"], "caller-owned fast health pointer changed")
+	assert.Equal(t, slowBefore, *slow, "caller-owned slow probe record changed")
+	assert.Equal(t, fastBefore, *fast, "caller-owned fast probe record changed")
 }

@@ -3,10 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
@@ -71,12 +73,15 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 			}
 			beforeConfig, beforeStatus := d.Config(), d.Status(t.Context())
 			err := d.ApplyPendingSubscription(t.Context(), tc.id, tc.config, tc.pending)
-			if err == nil || errors.Is(err, ErrStaleRevision) != tc.stale || !strings.HasSuffix(err.Error(), tc.diagnostic) {
-				t.Fatalf("confirmation error = %v, want stale=%v and diagnostic %q", err, tc.stale, tc.diagnostic)
+			require.Error(t, err, "confirmation error")
+			if tc.stale {
+				require.ErrorIs(t, err, ErrStaleRevision, "confirmation error")
+			} else {
+				require.NotErrorIs(t, err, ErrStaleRevision, "confirmation error")
 			}
-			if !reflect.DeepEqual(d.Config(), beforeConfig) || !reflect.DeepEqual(d.Status(t.Context()), beforeStatus) {
-				t.Fatal("rejected confirmation changed the applied configuration or status")
-			}
+			require.True(t, strings.HasSuffix(err.Error(), tc.diagnostic), "confirmation error = %v, want diagnostic %q", err, tc.diagnostic)
+			require.Equal(t, beforeConfig, d.Config(), "rejected confirmation changed the applied configuration")
+			require.Equal(t, beforeStatus, d.Status(t.Context()), "rejected confirmation changed the status")
 		})
 	}
 
@@ -84,18 +89,17 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 		t.Helper()
 		status := d.Status(t.Context())
 		feed, ok := status.Subscriptions["feed"]
-		if !ok {
-			t.Fatal("subscription feed disappeared after confirmation")
-		}
-		if !reflect.DeepEqual(feed.Members, []string{"feed-m-one"}) || feed.Active != "feed-m-one" {
-			t.Fatalf("confirmation changed the runtime subscription: members=%v active=%q, want [feed-m-one] and %q", feed.Members, feed.Active, "feed-m-one")
-		}
-		if feed.Pending || feed.PendingRevision != "" || !feed.PendingSince.IsZero() || feed.PendingReason != "" {
-			t.Fatalf("unchanged list must be consumed without leaving pending metadata: %+v", feed)
-		}
-		if !reflect.DeepEqual(d.Config(), before) || status.ConfigRevision != configToken || status.SavePending || feed.Error != "" {
-			t.Fatalf("unchanged list must not apply, schedule a save, or publish a failure: %+v", feed)
-		}
+		require.True(t, ok, "subscription feed disappeared after confirmation")
+		require.Equal(t, []string{"feed-m-one"}, feed.Members, "confirmation changed the runtime subscription")
+		require.Equal(t, "feed-m-one", feed.Active, "confirmation changed the runtime subscription")
+		require.False(t, feed.Pending, "unchanged list must be consumed without leaving pending metadata: %+v", feed)
+		require.Empty(t, feed.PendingRevision, "unchanged list must be consumed without leaving pending metadata: %+v", feed)
+		require.True(t, feed.PendingSince.IsZero(), "unchanged list must be consumed without leaving pending metadata: %+v", feed)
+		require.Empty(t, feed.PendingReason, "unchanged list must be consumed without leaving pending metadata: %+v", feed)
+		require.Equal(t, before, d.Config(), "unchanged list must not apply: %+v", feed)
+		require.Equal(t, configToken, status.ConfigRevision, "unchanged list must not change revision: %+v", feed)
+		require.False(t, status.SavePending, "unchanged list must not schedule a save: %+v", feed)
+		require.Empty(t, feed.Error, "unchanged list must not publish a failure: %+v", feed)
 	}
 
 	t.Run("unchanged list with canceled request", func(t *testing.T) {
@@ -103,13 +107,9 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 		before := d.Config()
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := d.ApplyPendingSubscription(ctx, "feed", configToken, pendingToken); err != nil {
-			t.Fatalf("unchanged list should be consumed without activation: %v", err)
-		}
+		require.NoError(t, d.ApplyPendingSubscription(ctx, "feed", configToken, pendingToken), "unchanged list should be consumed without activation")
 		checkConsumed(t, d, before)
-		if err := d.ApplyPendingSubscription(t.Context(), "feed", configToken, pendingToken); !errors.Is(err, ErrStaleRevision) {
-			t.Fatalf("used confirmation must be stale: %v", err)
-		}
+		require.ErrorIs(t, d.ApplyPendingSubscription(t.Context(), "feed", configToken, pendingToken), ErrStaleRevision, "used confirmation must be stale")
 	})
 
 	t.Run("concurrent confirmation consumes list once", func(t *testing.T) {
@@ -137,15 +137,14 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 				case errors.Is(err, ErrStaleRevision):
 					stale++
 				default:
-					t.Errorf("unexpected confirmation error: %v", err)
+					assert.NoError(t, err, "unexpected confirmation error")
 				}
 			case <-timer.C:
-				t.Fatal("concurrent confirmations did not complete")
+				require.FailNow(t, "concurrent confirmations did not complete")
 			}
 		}
-		if accepted != 1 || stale != 1 {
-			t.Fatalf("same revision accepted %d times and rejected as stale %d times, want one of each", accepted, stale)
-		}
+		require.Equal(t, 1, accepted, "same revision accepted count")
+		require.Equal(t, 1, stale, "same revision stale count")
 		checkConsumed(t, d, before)
 	})
 }

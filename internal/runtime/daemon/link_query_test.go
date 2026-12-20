@@ -10,6 +10,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -59,43 +61,32 @@ func checkLinkQueryRecovery(t *testing.T, connections []model.Connection, disabl
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil {
-		t.Fatalf("startup failed: %v", err)
-	}
+	require.NoError(t, err, "startup failed")
 	if disabled {
-		if blocked != nil || !d.Status(t.Context()).Firewall {
-			t.Fatal("a disabled malformed link blocked startup")
-		}
+		require.Nil(t, blocked, "a disabled malformed link blocked startup")
+		require.True(t, d.Status(t.Context()).Firewall, "a disabled malformed link blocked startup")
 	} else {
-		if blocked == nil {
-			t.Fatal("expected management-only startup")
-		}
-		if runner.jumps[stale] || d.Status(t.Context()).Firewall {
-			t.Fatal("malformed saved link left interception active")
-		}
-		if reason := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(reason, `"saved"`) || strings.Contains(reason, "a;b") {
-			t.Fatalf("management-only reason must name the connection without the query: %q", reason)
-		}
+		require.NotNil(t, blocked, "expected management-only startup")
+		require.False(t, runner.jumps[stale], "malformed saved link left interception active")
+		require.False(t, d.Status(t.Context()).Firewall, "malformed saved link left interception active")
+		reason := lastAudit(t, d, "Start keenProxy without interception")
+		require.Contains(t, reason, `"saved"`, "management-only reason must name the connection without the query: %q", reason)
+		require.NotContains(t, reason, "a;b", "management-only reason must name the connection without the query: %q", reason)
 	}
 	draft := d.Config()
 	draft.Connections[len(draft.Connections)-1].Link = correctedQueryLink
-	if err := d.Apply(t.Context(), draft); err != nil {
-		t.Fatalf("could not recover by correcting the link: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), draft), "could not recover by correcting the link")
 	if blocked != nil {
 		select {
 		case <-blocked:
 		default:
-			t.Fatal("successful Apply did not release management-only startup")
+			require.Fail(t, "successful Apply did not release management-only startup")
 		}
 	}
-	if !d.Status(t.Context()).Firewall {
-		t.Fatal("recovery did not activate the corrected configuration")
-	}
+	require.True(t, d.Status(t.Context()).Firewall, "recovery did not activate the corrected configuration")
 	saved, err := configstore.Load(path)
-	if err != nil || saved.Connections[len(saved.Connections)-1].Link != correctedQueryLink {
-		t.Fatalf("corrected configuration did not persist: %v", err)
-	}
+	require.NoError(t, err, "corrected configuration did not persist")
+	require.Equal(t, correctedQueryLink, saved.Connections[len(saved.Connections)-1].Link, "corrected configuration did not persist")
 }
 
 // Two enabled detoured links with malformed queries, one per carrier kind,
@@ -111,25 +102,18 @@ func TestSeveralMalformedDetouredLinksRecoverWithOneApply(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
-	}
-	if d.Status(t.Context()).Firewall {
-		t.Fatal("interception is active before the corrections are applied")
-	}
+	require.NoError(t, err, "expected management-only startup")
+	require.NotNil(t, blocked, "expected management-only startup")
+	require.False(t, d.Status(t.Context()).Firewall, "interception is active before the corrections are applied")
 	draft := d.Config()
 	draft.Connections = linkQueryRecoveryConnections(correctedQueryLink)
-	if err := d.Apply(t.Context(), draft); err != nil {
-		t.Fatalf("one Apply with both corrections failed: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), draft), "one Apply with both corrections failed")
 	select {
 	case <-blocked:
 	default:
-		t.Fatal("successful Apply did not release management-only startup")
+		require.Fail(t, "successful Apply did not release management-only startup")
 	}
-	if !d.Status(t.Context()).Firewall {
-		t.Fatal("recovery did not activate interception")
-	}
+	require.True(t, d.Status(t.Context()).Firewall, "recovery did not activate interception")
 	checkRecoveredSources(t, path, map[string]string{"via-native": "native", "via-iface": "iface"})
 }
 
@@ -138,9 +122,7 @@ func TestSeveralMalformedDetouredLinksRecoverWithOneApply(t *testing.T) {
 func checkRecoveredSources(t *testing.T, path string, carriers map[string]string) {
 	t.Helper()
 	saved, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	found := 0
 	for _, c := range saved.Connections {
 		carrier, ok := carriers[c.ID]
@@ -148,13 +130,11 @@ func checkRecoveredSources(t *testing.T, path string, carriers map[string]string
 			continue
 		}
 		found++
-		if c.Link != correctedQueryLink || c.Disabled || c.Detour != carrier {
-			t.Errorf("source %q did not keep its state: link=%q disabled=%t detour=%q", c.ID, c.Link, c.Disabled, c.Detour)
-		}
+		assert.Equal(t, correctedQueryLink, c.Link, "source %q link", c.ID)
+		assert.False(t, c.Disabled, "source %q disabled", c.ID)
+		assert.Equal(t, carrier, c.Detour, "source %q detour", c.ID)
 	}
-	if found != len(carriers) {
-		t.Fatalf("expected %d corrected sources after reload, found %d", len(carriers), found)
-	}
+	require.Equal(t, len(carriers), found, "corrected sources after reload")
 }
 
 // The panel's local detour check rejects any link with whitespace, even a
@@ -176,34 +156,21 @@ func TestMalformedRouterLinksRecoverThroughYAMLImport(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
-	}
-	if d.Status(t.Context()).Firewall {
-		t.Fatal("interception is active before the corrections are applied")
-	}
+	require.NoError(t, err, "expected management-only startup")
+	require.NotNil(t, blocked, "expected management-only startup")
+	require.False(t, d.Status(t.Context()).Firewall, "interception is active before the corrections are applied")
 	export, err := d.Config().Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(export), whitespaceLink) {
-		t.Fatal("the export does not contain the saved links to correct")
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(export), whitespaceLink, "the export does not contain the saved links to correct")
 	imported, err := model.Parse([]byte(strings.ReplaceAll(string(export), whitespaceLink, correctedQueryLink)))
-	if err != nil {
-		t.Fatalf("corrected export does not import: %v", err)
-	}
-	if err := d.Apply(t.Context(), imported); err != nil {
-		t.Fatalf("one Apply of the imported configuration failed: %v", err)
-	}
+	require.NoError(t, err, "corrected export does not import")
+	require.NoError(t, d.Apply(t.Context(), imported), "one Apply of the imported configuration failed")
 	select {
 	case <-blocked:
 	default:
-		t.Fatal("successful Apply did not release management-only startup")
+		require.Fail(t, "successful Apply did not release management-only startup")
 	}
-	if !d.Status(t.Context()).Firewall {
-		t.Fatal("recovery did not activate interception")
-	}
+	require.True(t, d.Status(t.Context()).Firewall, "recovery did not activate interception")
 	checkRecoveredSources(t, path, map[string]string{"via-a": "iface-a", "via-b": "iface-b"})
 }
 

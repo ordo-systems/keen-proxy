@@ -8,6 +8,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/assert"
 )
 
 const journalSnapshotMAC = "02:00:00:00:00:ab"
@@ -104,13 +105,10 @@ func TestJournalClientSnapshotPublication(t *testing.T) {
 			d.mu.Lock()
 			d.publishClientsLocked(publishAt)
 			d.mu.Unlock()
-			if got := d.clientName(ip); got != tt.want {
-				t.Errorf("journal name = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, d.clientName(ip), "journal name")
 			if tt.wantNoOwner {
-				if _, exists := d.journalClients.Load().owners[ip]; exists {
-					t.Error("published an owner for an ineligible address")
-				}
+				_, exists := d.journalClients.Load().owners[ip]
+				assert.False(t, exists, "published an owner for an ineligible address")
 			}
 		})
 	}
@@ -133,18 +131,16 @@ func TestJournalClientSnapshotConcurrentReads(t *testing.T) {
 		<-start
 		for range 128 {
 			if got := d.clientName(ip); got != "Router label" && got != "Replacement" {
-				t.Errorf("journal read returned an unpublished name %q", got)
+				assert.Failf(t, "unexpected journal read", "journal read returned an unpublished name %q", got)
 				return
 			}
 		}
 	}()
 	select {
 	case got := <-first:
-		if got != "Router label" {
-			t.Errorf("editing the source changed the published name to %q", got)
-		}
+		assert.Equal(t, "Router label", got, "editing the source changed the published name")
 	case <-time.After(5 * time.Second):
-		t.Error("journal read blocked while the publisher held the daemon lock")
+		assert.Fail(t, "journal read blocked while the publisher held the daemon lock")
 	}
 	d.mu.Unlock()
 	close(start)
@@ -159,7 +155,5 @@ func TestJournalClientSnapshotConcurrentReads(t *testing.T) {
 		d.mu.Unlock()
 	}
 	<-done
-	if got := d.clientName(ip); got != "Replacement" {
-		t.Errorf("latest publication has name %q, want Replacement", got)
-	}
+	assert.Equal(t, "Replacement", d.clientName(ip), "latest publication name")
 }

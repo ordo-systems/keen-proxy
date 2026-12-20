@@ -12,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestKernelModuleAutoloadFollowsExplicitOptInInBothModes(t *testing.T) {
@@ -52,23 +54,15 @@ func TestKernelModuleAutoloadFollowsExplicitOptInInBothModes(t *testing.T) {
 					return nil
 				})
 				d.mu.Unlock()
-				if err != nil || blocked != nil || activated != 1 {
-					t.Fatalf("startup = blocked %t, err %v, activated %d; want active", blocked != nil, err, activated)
-				}
-				if activatedMode != mode {
-					t.Fatalf("startup activation mode = %s, want %s", activatedMode, mode)
-				}
-				if !slices.Equal(calls, tc.want) {
-					t.Fatalf("autoload calls = %v, want %v", calls, tc.want)
-				}
+				require.NoError(t, err, "startup want active")
+				require.Nil(t, blocked, "startup want active")
+				require.Equal(t, 1, activated, "startup want active")
+				require.Equal(t, mode, activatedMode, "startup activation mode")
+				require.Equal(t, tc.want, calls, "autoload calls")
 				entries := d.Journal(journal.Audit).Find(journal.Query{Text: FirmwareModuleLoadAction}, nil).Entries
-				if len(entries) != len(tc.want) {
-					t.Fatalf("module load audits = %+v, want only %v", entries, tc.want)
-				}
+				require.Len(t, entries, len(tc.want), "module load audits = %+v, want only %v", entries, tc.want)
 				for _, feature := range tc.want {
-					if !hasModuleLoadAudit(d, feature, "ok", "registration verified") {
-						t.Errorf("missing verified autoload audit for %s", feature)
-					}
+					assert.True(t, hasModuleLoadAudit(d, feature, "ok", "registration verified"), "missing verified autoload audit for %s", feature)
 				}
 			})
 		}
@@ -124,31 +118,22 @@ func TestKernelModuleAutoloadFailureBehaviorByMode(t *testing.T) {
 				return nil
 			})
 			d.mu.Unlock()
-			if err != nil || (blocked != nil) != tc.wantBlocked || activated != tc.wantActivated {
-				t.Fatalf("startup = blocked %t, err %v, activated %d; want blocked %t, activated %d",
-					blocked != nil, err, activated, tc.wantBlocked, tc.wantActivated)
-			}
-			if !slices.Equal(calls, tc.markers) {
-				t.Fatalf("autoload calls = %v, want %v", calls, tc.markers)
-			}
+			require.NoError(t, err, "startup")
+			require.Equal(t, tc.wantBlocked, blocked != nil, "startup blocked")
+			require.Equal(t, tc.wantActivated, activated, "startup activated")
+			require.Equal(t, tc.markers, calls, "autoload calls")
 			wantProbes := 0
 			if tc.mode == model.InterceptTProxy {
 				wantProbes = 1
 			}
-			if probes != wantProbes {
-				t.Fatalf("tproxy probes = %d, want %d", probes, wantProbes)
-			}
-			if !hasModuleLoadAudit(d, tc.failFeature, "error", failure.Error()) {
-				t.Errorf("missing autoload failure audit for %s", tc.failFeature)
-			}
-			if !strings.Contains(logs.String(), "firmware module autoload failed") ||
-				!strings.Contains(logs.String(), "feature="+tc.failFeature) ||
-				!strings.Contains(logs.String(), failure.Error()) {
-				t.Errorf("missing autoload failure log for %s: %s", tc.failFeature, logs.String())
-			}
+			require.Equal(t, wantProbes, probes, "tproxy probes")
+			assert.True(t, hasModuleLoadAudit(d, tc.failFeature, "error", failure.Error()), "missing autoload failure audit for %s", tc.failFeature)
+			assert.Contains(t, logs.String(), "firmware module autoload failed", "missing autoload failure log for %s", tc.failFeature)
+			assert.Contains(t, logs.String(), "feature="+tc.failFeature, "missing autoload failure log for %s", tc.failFeature)
+			assert.Contains(t, logs.String(), failure.Error(), "missing autoload failure log for %s", tc.failFeature)
 			for _, feature := range tc.markers {
-				if feature != tc.failFeature && !hasModuleLoadAudit(d, feature, "ok", "registration verified") {
-					t.Errorf("missing verified autoload audit for %s", feature)
+				if feature != tc.failFeature {
+					assert.True(t, hasModuleLoadAudit(d, feature, "ok", "registration verified"), "missing verified autoload audit for %s", feature)
 				}
 			}
 		})
@@ -209,33 +194,29 @@ func TestKernelModuleAutoloadCancellationDuringGuardStopsNextModule(t *testing.T
 					return nil
 				})
 				d.mu.Unlock()
-				if err != nil || blocked != nil || activated != 0 {
-					t.Fatalf("canceled startup = blocked %t, err %v, activated %d; want no activation", blocked != nil, err, activated)
-				}
-				if want := []string{"guard"}; !slices.Equal(calls, want) {
-					t.Fatalf("autoload calls = %v, want %v", calls, want)
-				}
+				require.NoError(t, err, "canceled startup")
+				require.Nil(t, blocked, "canceled startup")
+				require.Zero(t, activated, "canceled startup want no activation")
+				require.Equal(t, []string{"guard"}, calls, "autoload calls")
 				entries := d.Journal(journal.Audit).Find(journal.Query{Text: FirmwareModuleLoadAction}, nil).Entries
 				if !tc.wantAudit {
-					if len(entries) != 0 {
-						t.Fatalf("canceled guard emitted firmware load audit: %+v", entries)
+					require.Empty(t, entries, "canceled guard emitted firmware load audit: %+v", entries)
+				} else {
+					require.Len(t, entries, 1, "module load audits = %+v, want one guard entry", entries)
+					require.Equal(t, "guard", entries[0].Target, "module load audits = %+v, want one guard entry", entries)
+					if tc.wantAuditErr {
+						require.Equal(t, "error", entries[0].Result, "guard audit = %+v", entries[0])
+						require.Contains(t, entries[0].Details, tc.guardErr.Error(), "guard audit = %+v", entries[0])
+					} else {
+						require.Equal(t, "ok", entries[0].Result, "guard audit = %+v", entries[0])
+						require.Contains(t, entries[0].Details, "registration verified", "guard audit = %+v", entries[0])
 					}
-				} else if len(entries) != 1 || entries[0].Target != "guard" {
-					t.Fatalf("module load audits = %+v, want one guard entry", entries)
-				} else if tc.wantAuditErr {
-					if entries[0].Result != "error" || !strings.Contains(entries[0].Details, tc.guardErr.Error()) {
-						t.Fatalf("guard audit = %+v, want error %v", entries[0], tc.guardErr)
-					}
-				} else if entries[0].Result != "ok" || !strings.Contains(entries[0].Details, "registration verified") {
-					t.Fatalf("guard audit = %+v, want verified success", entries[0])
 				}
-				hasFailureLog := strings.Contains(logs.String(), "firmware module autoload failed")
 				if tc.wantAuditErr {
-					if !hasFailureLog || !strings.Contains(logs.String(), tc.guardErr.Error()) {
-						t.Errorf("missing guard failure log: %s", logs.String())
-					}
-				} else if hasFailureLog {
-					t.Errorf("canceled startup emitted false failure log: %s", logs.String())
+					assert.Contains(t, logs.String(), "firmware module autoload failed", "missing guard failure log")
+					assert.Contains(t, logs.String(), tc.guardErr.Error(), "missing guard failure log")
+				} else {
+					assert.NotContains(t, logs.String(), "firmware module autoload failed", "canceled startup emitted false failure log")
 				}
 			})
 		}
@@ -261,7 +242,7 @@ func TestRedirectTProxyEnrollmentDoesNotClassifyActivationFailureAsRecoverable(t
 			t.Cleanup(d.shutdown)
 			d.moduleAutoload = func(context.Context, string) (bool, error) { return true, nil }
 			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
-				t.Error("REDIRECT startup probed TPROXY readiness")
+				assert.Fail(t, "REDIRECT startup probed TPROXY readiness")
 				return kmods.TProxyReadiness{State: kmods.TProxyReady}
 			}
 			reportedBlocked := false
@@ -274,10 +255,11 @@ func TestRedirectTProxyEnrollmentDoesNotClassifyActivationFailureAsRecoverable(t
 				return tc.cause
 			})
 			d.mu.Unlock()
-			if blocked != nil || !errors.Is(err, tc.cause) || reportedBlocked || activated != 1 || d.Config() != nil {
-				t.Fatalf("startup = blocked %t, err %v, reported %t, activated %d, config published %t; want fatal activation failure",
-					blocked != nil, err, reportedBlocked, activated, d.Config() != nil)
-			}
+			require.Nil(t, blocked, "want fatal activation failure")
+			require.ErrorIs(t, err, tc.cause, "want fatal activation failure")
+			require.False(t, reportedBlocked, "want fatal activation failure")
+			require.Equal(t, 1, activated, "want fatal activation failure")
+			require.Nil(t, d.Config(), "want fatal activation failure")
 		})
 	}
 }

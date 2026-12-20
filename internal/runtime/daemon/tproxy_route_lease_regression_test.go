@@ -2,11 +2,12 @@ package daemon
 
 import (
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTProxyRouteLeaseRegression(t *testing.T) {
@@ -81,16 +82,12 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 			initialRoute := d.route
 			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 				calls = append(calls, "inspect")
-				if route != wantRoute {
-					t.Errorf("inspected route = %+v, want %+v", route, wantRoute)
-				}
+				assert.Equal(t, wantRoute, route, "inspected route")
 				return tt.ready, tt.checkErr
 			}
 			d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
 				calls = append(calls, "acquire")
-				if route != wantRoute {
-					t.Errorf("acquired route = %+v, want %+v", route, wantRoute)
-				}
+				assert.Equal(t, wantRoute, route, "acquired route")
 				return func() error {
 					calls = append(calls, replacement)
 					return nil
@@ -99,34 +96,35 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 
 			err := d.ensureTProxyRouteLocked()
 			if tt.name == "configuration_required" {
-				if err == nil || err.Error() != "no configuration for the TPROXY route" {
-					t.Errorf("missing configuration diagnostic = %v", err)
-				}
-			} else if !errors.Is(err, tt.wantErr) {
-				t.Errorf("ensure route error = %v, want %v", err, tt.wantErr)
+				assert.EqualError(t, err, "no configuration for the TPROXY route", "missing configuration diagnostic")
+			} else if tt.wantErr == nil {
+				assert.NoError(t, err, "ensure route error")
+			} else {
+				assert.ErrorIs(t, err, tt.wantErr, "ensure route error")
 			}
-			if !slices.Equal(calls, tt.wantCalls) {
-				t.Errorf("route operations = %v, want %v", calls, tt.wantCalls)
+			if len(tt.wantCalls) == 0 {
+				assert.Empty(t, calls, "route operations")
+			} else {
+				assert.Equal(t, tt.wantCalls, calls, "route operations")
 			}
 			wantRecorded := initialRoute
 			if tt.wantOwner == replacement {
 				wantRecorded = wantRoute
 			}
-			if d.route != wantRecorded || d.routeReleasePending != tt.wantPending {
-				t.Errorf("recorded route = %+v, release pending = %t; want %+v, %t",
-					d.route, d.routeReleasePending, wantRecorded, tt.wantPending)
-			}
-			if (d.routeRelease != nil) != (tt.wantOwner != "") {
-				t.Fatalf("owned release present = %t, want owner %q", d.routeRelease != nil, tt.wantOwner)
+			assert.Equal(t, wantRecorded, d.route, "recorded route")
+			assert.Equal(t, tt.wantPending, d.routeReleasePending, "release pending")
+			if tt.wantOwner != "" {
+				require.NotNil(t, d.routeRelease, "owned release present, want owner %q", tt.wantOwner)
+			} else {
+				require.Nil(t, d.routeRelease, "owned release present, want no owner")
 			}
 			if tt.wantOwner != "" {
 				before := len(calls)
 				err := d.removeRouteLocked()
-				if err != nil || !slices.Equal(calls[before:], []string{tt.wantOwner}) ||
-					d.routeRelease != nil || d.routeReleasePending {
-					t.Errorf("cleanup of %q: calls=%v err=%v lease retained=%t pending=%t",
-						tt.wantOwner, calls[before:], err, d.routeRelease != nil, d.routeReleasePending)
-				}
+				assert.NoError(t, err, "cleanup of %q", tt.wantOwner)
+				assert.Equal(t, []string{tt.wantOwner}, calls[before:], "cleanup of %q", tt.wantOwner)
+				assert.Nil(t, d.routeRelease, "cleanup of %q: lease retained", tt.wantOwner)
+				assert.False(t, d.routeReleasePending, "cleanup of %q: pending", tt.wantOwner)
 			}
 		})
 	}

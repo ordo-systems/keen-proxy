@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +18,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type topologyTransactionRunner struct {
@@ -60,7 +61,7 @@ func topologyTransactionFixture(t *testing.T, run, capture func(string) error) (
 				strings.Contains(input, `iifname "br-scope"`) && strings.Contains(input, "th dport 53 drop"):
 				return run("guard")
 			default:
-				t.Errorf("unexpected firewall operation: %s %v", name, args)
+				assert.Failf(t, "unexpected firewall operation", "%s %v", name, args)
 				return errors.New("unexpected fixture firewall operation")
 			}
 		},
@@ -71,7 +72,7 @@ func topologyTransactionFixture(t *testing.T, run, capture func(string) error) (
 			case name == "nft" && slices.Equal(args, []string{"-j", "list", "table", "ip", "keenproxy_scope"}):
 				return nil, capture("verify")
 			default:
-				t.Errorf("unexpected firewall observation: %s %v", name, args)
+				assert.Failf(t, "unexpected firewall observation", "%s %v", name, args)
 				return nil, errors.New("unexpected fixture firewall observation")
 			}
 		},
@@ -142,10 +143,10 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 				record("read")
 				if d.mu.TryLock() {
 					d.mu.Unlock()
-					t.Error("topology read escaped the daemon lock")
+					assert.Fail(t, "topology read escaped the daemon lock")
 				}
-				if cfg != d.cfg || cfg == nil {
-					t.Error("refresh read did not use the installed configuration")
+				if !assert.NotNil(t, cfg, "refresh read did not use the installed configuration") ||
+					!assert.Same(t, d.cfg, cfg, "refresh read did not use the installed configuration") {
 					return topology.Topology{}, failure
 				}
 				if tt.duringRead {
@@ -164,16 +165,21 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 			if tt.ok {
 				want, accepted = next, next
 			}
-			if ok != tt.ok || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(d.topology, accepted) {
-				t.Errorf("refresh = %+v, %t; accepted = %+v, want %+v, %t; accepted %+v", got, ok, d.topology, want, tt.ok, accepted)
+			assert.Equal(t, tt.ok, ok, "refresh ok")
+			assert.Equal(t, want, got, "refresh topology")
+			assert.Equal(t, accepted, d.topology, "accepted topology")
+			if wantTrace := strings.Fields(tt.trace); len(wantTrace) == 0 {
+				assert.Empty(t, trace, "refresh steps")
+			} else {
+				assert.Equal(t, wantTrace, trace, "refresh steps")
 			}
-			if !slices.Equal(trace, strings.Fields(tt.trace)) || d.planOn != tt.wantOn ||
-				d.planPending != tt.wantPending || d.planDetachPending != tt.wantDetach {
-				t.Errorf("refresh steps/state = %v / on=%t retry=%t detach=%t, want %q / %t %t %t",
-					trace, d.planOn, d.planPending, d.planDetachPending, tt.trace, tt.wantOn, tt.wantPending, tt.wantDetach)
-			}
-			if tt.diagnostic == "" && logs.Len() != 0 || tt.diagnostic != "" && !strings.Contains(logs.String(), tt.diagnostic) {
-				t.Errorf("refresh diagnostic = %q, want %q", logs, tt.diagnostic)
+			assert.Equal(t, tt.wantOn, d.planOn, "planOn")
+			assert.Equal(t, tt.wantPending, d.planPending, "planPending")
+			assert.Equal(t, tt.wantDetach, d.planDetachPending, "planDetachPending")
+			if tt.diagnostic == "" {
+				assert.Empty(t, logs.String(), "refresh diagnostic")
+			} else {
+				assert.Contains(t, logs.String(), tt.diagnostic, "refresh diagnostic")
 			}
 		})
 	}
@@ -261,9 +267,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 				supplied = &confirmed
 			}
 			d.readTopology = func(got *model.Config) (topology.Topology, error) {
-				if got != &cfg {
-					t.Error("live discovery did not use the candidate configuration")
-				}
+				assert.Same(t, &cfg, got, "live discovery did not use the candidate configuration")
 				if tt.afterRead {
 					cancel()
 				}
@@ -280,9 +284,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 				{"startup", startup, wantStartup},
 				{"live", live, wantLive},
 			} {
-				if !reflect.DeepEqual(input.got, input.want) {
-					t.Errorf("preparation modified %s input: got %+v, want %+v", input.name, input.got, input.want)
-				}
+				assert.Equal(t, input.want, input.got, "preparation modified %s input", input.name)
 			}
 			want := wantLive
 			switch tt.source {
@@ -294,12 +296,15 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			switch {
 			case tt.cause != nil:
 				want = topology.Topology{}
-				if !errors.Is(err, tt.cause) || tt.secondary != nil && !errors.Is(err, tt.secondary) ||
-					tt.detail != "" && !strings.Contains(err.Error(), tt.detail) {
-					t.Errorf("error = %v, want %v / %v / %q", err, tt.cause, tt.secondary, tt.detail)
+				assert.ErrorIs(t, err, tt.cause)
+				if tt.secondary != nil {
+					assert.ErrorIs(t, err, tt.secondary)
+				}
+				if tt.detail != "" && err != nil {
+					assert.Contains(t, err.Error(), tt.detail)
 				}
 			case err != nil:
-				t.Errorf("unexpected preparation error: %v", err)
+				assert.NoError(t, err, "unexpected preparation error")
 			case tt.normalize:
 				want.Ingress.Interfaces = []string{"br-fixture"}
 			}
@@ -307,13 +312,22 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			if tt.wantStartup {
 				pending = &startup
 			}
-			if !reflect.DeepEqual(got, want) || d.apply.startupTopology != pending ||
-				!slices.Equal(trace, strings.Fields(tt.trace)) || d.planDetachPending != tt.wantDetach {
-				t.Errorf("prepared %+v, steps=%v, startup=%p, detach=%t; want %+v, %q, %p, %t",
-					got, trace, d.apply.startupTopology, d.planDetachPending, want, tt.trace, pending, tt.wantDetach)
+			assert.Equal(t, want, got, "prepared topology")
+			if pending == nil {
+				assert.Nil(t, d.apply.startupTopology, "startup topology")
+			} else {
+				assert.Same(t, pending, d.apply.startupTopology, "startup topology")
 			}
-			if tt.notice == "" && logs.Len() != 0 || tt.notice != "" && !strings.Contains(logs.String(), tt.notice) {
-				t.Errorf("preparation diagnostic = %q, want %q", logs, tt.notice)
+			if wantTrace := strings.Fields(tt.trace); len(wantTrace) == 0 {
+				assert.Empty(t, trace, "preparation steps")
+			} else {
+				assert.Equal(t, wantTrace, trace, "preparation steps")
+			}
+			assert.Equal(t, tt.wantDetach, d.planDetachPending, "planDetachPending")
+			if tt.notice == "" {
+				assert.Empty(t, logs.String(), "preparation diagnostic")
+			} else {
+				assert.Contains(t, logs.String(), tt.notice, "preparation diagnostic")
 			}
 		})
 	}
@@ -331,27 +345,21 @@ func TestTopologyRebuildRestoresAcceptedNeighborsOnFailure(t *testing.T) {
 			t.Parallel()
 			detaches := 0
 			d, logs := topologyTransactionFixture(t, func(step string) error {
-				if step != "detach" {
-					t.Errorf("failure path attempted %q", step)
-				}
+				assert.Equal(t, "detach", step, "failure path attempted %q", step)
 				detaches++
 				return nil
 			}, func(step string) error {
-				t.Errorf("failure path attempted observation %q", step)
+				assert.Failf(t, "failure path attempted observation", "%q", step)
 				return errors.New("unexpected observation")
 			})
 			dir := t.TempDir()
 			d.opt.ARPPath = filepath.Join(dir, "arp")
-			if err := os.WriteFile(d.opt.ARPPath, []byte("IP address HW type Flags HW address Mask Device\n192.0.2.22 0x1 0x2 02:00:00:00:00:22 * br-next\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte("IP address HW type Flags HW address Mask Device\n192.0.2.22 0x1 0x2 02:00:00:00:00:22 * br-next\n"), 0o600))
 			d.opt.RuleSetDir = filepath.Join(dir, "rule-sets")
 			if tt.publish {
 				// A regular file in place of the directory makes publication
 				// fail before the real engine could start.
-				if err := os.WriteFile(d.opt.RuleSetDir, []byte("accepted fixture"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(d.opt.RuleSetDir, []byte("accepted fixture"), 0o600))
 			} else {
 				d.cfg.OpenWrtScope = &model.OpenWrtScope{Group: "missing"}
 			}
@@ -363,26 +371,29 @@ func TestTopologyRebuildRestoresAcceptedNeighborsOnFailure(t *testing.T) {
 			got, ok := d.rebuildTopologyPlanLocked(t.Context(),
 				topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{Interfaces: []string{"br-next"}}}, scopeRefresh{}, true, false)
 			d.mu.Unlock()
-			if ok || !reflect.DeepEqual(got, topology.Topology{}) || d.eng.Generation() != generation {
-				t.Errorf("failed rebuild = %+v, %t; generation = %+v, want unchanged %+v", got, ok, d.eng.Generation(), generation)
-			}
-			if len(d.neighbors.Unique) != 1 || d.neighbors.Unique["02:00:00:00:00:11"].IP != acceptedIP ||
-				d.observedOwners[observedIP] != "02:00:00:00:00:22" ||
-				d.topology.PrimaryIfIndex != 41 || !slices.Equal(d.plan.Interfaces, []string{"br-fixture"}) {
-				t.Errorf("failed candidate changed accepted state or lost newer ownership evidence: neighbors=%+v observed=%v topology=%+v plan=%+v",
-					d.neighbors, d.observedOwners, d.topology, d.plan)
-			}
-			if detaches == 0 || d.planOn || d.ingressInstalled || !d.planPending || d.planDetachPending ||
-				d.dependenciesPending != tt.publish || !strings.Contains(logs.String(), tt.diagnostic) {
-				t.Errorf("rebuild cleanup: detaches=%d on=%t installed=%t retry=%t detach=%t dependencies=%t diagnostic=%q",
-					detaches, d.planOn, d.ingressInstalled, d.planPending, d.planDetachPending, d.dependenciesPending, logs)
-			}
+			assert.False(t, ok, "failed rebuild ok")
+			assert.Equal(t, topology.Topology{}, got, "failed rebuild topology")
+			assert.Equal(t, generation, d.eng.Generation(), "failed rebuild generation")
+			assert.Len(t, d.neighbors.Unique, 1, "failed candidate changed accepted state or lost newer ownership evidence")
+			assert.Equal(t, acceptedIP, d.neighbors.Unique["02:00:00:00:00:11"].IP, "failed candidate changed accepted state or lost newer ownership evidence")
+			assert.Equal(t, "02:00:00:00:00:22", d.observedOwners[observedIP], "failed candidate changed accepted state or lost newer ownership evidence")
+			assert.Equal(t, 41, d.topology.PrimaryIfIndex, "failed candidate changed accepted state or lost newer ownership evidence")
+			assert.Equal(t, []string{"br-fixture"}, d.plan.Interfaces, "failed candidate changed accepted state or lost newer ownership evidence")
+			assert.NotZero(t, detaches, "rebuild cleanup detaches")
+			assert.False(t, d.planOn, "rebuild cleanup planOn")
+			assert.False(t, d.ingressInstalled, "rebuild cleanup ingressInstalled")
+			assert.True(t, d.planPending, "rebuild cleanup planPending")
+			assert.False(t, d.planDetachPending, "rebuild cleanup planDetachPending")
+			assert.Equal(t, tt.publish, d.dependenciesPending, "rebuild cleanup dependenciesPending")
+			assert.Contains(t, logs.String(), tt.diagnostic, "rebuild cleanup diagnostic")
 			if tt.publish {
-				if raw, err := os.ReadFile(d.opt.RuleSetDir); err != nil || string(raw) != "accepted fixture" {
-					t.Errorf("failed publication changed accepted storage: %q, %v", raw, err)
+				raw, err := os.ReadFile(d.opt.RuleSetDir)
+				if assert.NoError(t, err, "failed publication changed accepted storage") {
+					assert.Equal(t, "accepted fixture", string(raw), "failed publication changed accepted storage")
 				}
-			} else if _, err := os.Stat(d.opt.RuleSetDir); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("uncompilable candidate touched rule-set storage: %v", err)
+			} else {
+				_, err := os.Stat(d.opt.RuleSetDir)
+				assert.ErrorIs(t, err, os.ErrNotExist, "uncompilable candidate touched rule-set storage")
 			}
 		})
 	}

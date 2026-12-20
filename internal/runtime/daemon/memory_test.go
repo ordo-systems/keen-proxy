@@ -25,6 +25,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const memoryMiB = 1024 * 1024
@@ -56,17 +58,13 @@ func holdMemoryLimit(t *testing.T) {
 
 func requireLimit(t *testing.T, want int64) {
 	t.Helper()
-	if got := debug.SetMemoryLimit(-1); got != want {
-		t.Fatalf("memory limit = %d bytes, want %d", got, want)
-	}
+	require.Equal(t, want, debug.SetMemoryLimit(-1), "memory limit bytes")
 }
 
 func freeTCPPort(t *testing.T) uint16 {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	return uint16(port)
@@ -135,31 +133,23 @@ func startMemoryDaemon(t *testing.T, path string, runner netfilter.Runner, want 
 func savedConfigDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Chmod(dir, 0o700))
 	return dir
 }
 
 func writeSavedConfig(t *testing.T, cfg *model.Config) string {
 	t.Helper()
 	raw, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	path := filepath.Join(savedConfigDir(t), "config.yaml")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	return path
 }
 
 func lastAudit(t *testing.T, d *Daemon, text string) string {
 	t.Helper()
 	page := d.Journal(journal.Audit).Find(journal.Query{Text: text}, nil)
-	if len(page.Entries) == 0 {
-		t.Fatalf("audit missing %q", text)
-	}
+	require.NotEmpty(t, page.Entries, "audit missing %q", text)
 	return page.Entries[0].Details
 }
 
@@ -170,7 +160,7 @@ func waitStarted(t *testing.T, d *Daemon, errc <-chan error, want int64) {
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-errc:
-			t.Fatalf("daemon stopped before the memory limit was applied: %v", err)
+			require.Failf(t, "daemon stopped early", "daemon stopped before the memory limit was applied: %v", err)
 		default:
 		}
 		dns = d.Status(context.Background()).DNS
@@ -179,7 +169,7 @@ func waitStarted(t *testing.T, d *Daemon, errc <-chan error, want int64) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("startup limit = %d, want %d, dns %q", debug.SetMemoryLimit(-1), want, dns)
+	require.Failf(t, "startup timeout", "startup limit = %d, want %d, dns %q", debug.SetMemoryLimit(-1), want, dns)
 }
 
 func stopDaemon(t *testing.T, cancel context.CancelFunc, errc <-chan error) {
@@ -187,11 +177,9 @@ func stopDaemon(t *testing.T, cancel context.CancelFunc, errc <-chan error) {
 	cancel()
 	select {
 	case err := <-errc:
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 	case <-time.After(15 * time.Second):
-		t.Fatal("daemon did not stop")
+		require.Fail(t, "daemon did not stop")
 	}
 }
 
@@ -209,27 +197,22 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 	t.Cleanup(closeInitial)
 	cfg := quietConfig(t)
 	cfg.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
-	if err := d.Apply(context.Background(), cfg); err != nil {
-		t.Fatalf("apply 400: %v", err)
-	}
+	require.NoError(t, d.Apply(context.Background(), cfg), "apply 400")
 	requireLimit(t, 400*memoryMiB)
-	if !d.planOn || d.planPending {
-		t.Fatal("successful activation did not commit the firewall plan")
-	}
+	require.True(t, d.planOn, "successful activation did not commit the firewall plan")
+	require.False(t, d.planPending, "successful activation did not commit the firewall plan")
 
 	blocked := t.TempDir()
 	d.opt.ConfigPath = blocked
 	unsaved := d.Config()
 	unsaved.System.MemoryLimitMiB = new(model.MemoryLimitMiB(250))
 	err := d.Apply(context.Background(), unsaved)
-	if !errors.Is(err, ErrConfigNotSaved) {
-		t.Fatalf("applied-but-unsaved: %v", err)
-	}
+	require.ErrorIs(t, err, ErrConfigNotSaved, "applied-but-unsaved")
 	requireLimit(t, 250*memoryMiB)
 	saved, err := configstore.Load(path)
-	if err != nil || saved.System.MemoryLimitMiB == nil || *saved.System.MemoryLimitMiB != 400 {
-		t.Fatalf("unsaved apply changed the file: %+v %v", saved, err)
-	}
+	require.NoError(t, err, "unsaved apply changed the file: %+v", saved)
+	require.NotNil(t, saved.System.MemoryLimitMiB, "unsaved apply changed the file: %+v", saved)
+	require.Equal(t, model.MemoryLimitMiB(400), *saved.System.MemoryLimitMiB, "unsaved apply changed the file: %+v", saved)
 
 	closeInitial()
 	requireLimit(t, baseline)
@@ -238,69 +221,50 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 
 	lower := d.Config()
 	lower.System.MemoryLimitMiB = new(model.MemoryLimitMiB(250))
-	if err := d.Apply(context.Background(), lower); err != nil {
-		t.Fatalf("apply 250: %v", err)
-	}
+	require.NoError(t, d.Apply(context.Background(), lower), "apply 250")
 	requireLimit(t, 250*memoryMiB)
-	if d.apply.coreRestarted {
-		t.Fatal("memory-only apply restarted the core")
-	}
-	if details := lastAudit(t, d, "Apply configuration"); !strings.Contains(details, "400 → 250") || !strings.Contains(details, "core not restarted") {
-		t.Fatalf("audit: %s", details)
-	}
+	require.False(t, d.apply.coreRestarted, "memory-only apply restarted the core")
+	details := lastAudit(t, d, "Apply configuration")
+	require.Contains(t, details, "400 → 250", "audit")
+	require.Contains(t, details, "core not restarted", "audit")
 
 	for _, bad := range []int64{0, -1, 8796093022208} {
 		rejected := d.Config()
 		rejected.System.MemoryLimitMiB = new(model.MemoryLimitMiB(bad))
-		if err := d.Apply(context.Background(), rejected); err == nil {
-			t.Fatalf("invalid limit %d accepted", bad)
-		}
+		require.Error(t, d.Apply(context.Background(), rejected), "invalid limit %d accepted", bad)
 		requireLimit(t, 250*memoryMiB)
-		if got := d.Config().System.MemoryLimitMiB; got == nil || *got != 250 {
-			t.Fatalf("invalid apply replaced the saved limit with %v", got)
-		}
+		got := d.Config().System.MemoryLimitMiB
+		require.NotNil(t, got, "invalid apply replaced the saved limit with %v", got)
+		require.Equal(t, model.MemoryLimitMiB(250), *got, "invalid apply replaced the saved limit")
 	}
 
 	gate.fail = true
 	failed := d.Config()
 	failed.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
-	if err := d.Apply(context.Background(), failed); err == nil {
-		t.Fatal("activation failure was accepted")
-	}
+	require.Error(t, d.Apply(context.Background(), failed), "activation failure was accepted")
 	requireLimit(t, 250*memoryMiB)
 	d.mu.Lock()
 	pending, installed := d.planPending, d.planOn
 	d.mu.Unlock()
-	if !pending || installed {
-		t.Fatal("failed activation and rollback did not leave the firewall plan pending")
-	}
-	if details := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(details, "rollback also failed") {
-		t.Fatalf("activation rollback audit: %s", details)
-	}
+	require.True(t, pending, "failed activation and rollback did not leave the firewall plan pending")
+	require.False(t, installed, "failed activation and rollback did not leave the firewall plan pending")
+	require.Contains(t, lastAudit(t, d, "Configuration apply failed"), "rollback also failed", "activation rollback audit")
 	gate.fail = false
 
 	cleared := d.Config()
 	cleared.System.MemoryLimitMiB = nil
-	if err := d.Apply(context.Background(), cleared); err != nil {
-		t.Fatalf("clear: %v", err)
-	}
+	require.NoError(t, d.Apply(context.Background(), cleared), "clear")
 	requireLimit(t, baseline)
 	d.mu.Lock()
 	pending, installed = d.planPending, d.planOn
 	d.mu.Unlock()
-	if pending || !installed {
-		t.Fatal("successful apply did not commit the pending firewall plan")
-	}
-	if d.apply.coreRestarted {
-		t.Fatal("clearing the memory limit restarted the core")
-	}
-	if details := lastAudit(t, d, "memory limit cleared"); !strings.Contains(details, "core not restarted") {
-		t.Fatalf("clear audit: %s", details)
-	}
+	require.False(t, pending, "successful apply did not commit the pending firewall plan")
+	require.True(t, installed, "successful apply did not commit the pending firewall plan")
+	require.False(t, d.apply.coreRestarted, "clearing the memory limit restarted the core")
+	require.Contains(t, lastAudit(t, d, "memory limit cleared"), "core not restarted", "clear audit")
 	reloaded, err := configstore.Load(path)
-	if err != nil || reloaded.System.MemoryLimitMiB != nil {
-		t.Fatalf("clear was not saved: %+v %v", reloaded, err)
-	}
+	require.NoError(t, err, "clear was not saved: %+v", reloaded)
+	require.Nil(t, reloaded.System.MemoryLimitMiB, "clear was not saved: %+v", reloaded)
 	stop()
 	requireLimit(t, baseline)
 }
@@ -313,9 +277,8 @@ func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
 	guardFailure := errors.New("synthetic scope guard failure")
 	var observed int64
 	runner := scopeRefreshRunnerFunc(func(_ context.Context, input, name string, _ ...string) error {
-		if name != "nft" || !strings.Contains(input, "th dport 53 drop") {
-			t.Errorf("unexpected command at scope guard: %s", name)
-		}
+		assert.Equal(t, "nft", name, "unexpected command at scope guard")
+		assert.Contains(t, input, "th dport 53 drop", "unexpected command at scope guard: %s", name)
 		observed = debug.SetMemoryLimit(-1)
 		return guardFailure
 	})
@@ -329,9 +292,7 @@ func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	accepted, err := d.compileConfigLocked(d.cfg, topology, ndmsRouting{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d.installedScope, d.scopeBoundIfIndex = accepted.Plan, topology.ScopeIfIndex
 	topology.ScopeIfIndex++
 	candidate := *d.cfg
@@ -339,16 +300,10 @@ func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
 
 	// Call the protected boundary directly, before rollback or cleanup can restore the limit.
 	err = d.applyProtectedLocked(t.Context(), &candidate, topology, ndmsRouting{}, false)
-	if !errors.Is(err, guardFailure) {
-		t.Fatalf("protected Apply did not reach scope guard: %v", err)
-	}
-	if want := int64(candidateMiB * memoryMiB); observed != want {
-		t.Errorf("memory limit at scope guard = %d bytes, want %d", observed, want)
-	}
+	require.ErrorIs(t, err, guardFailure, "protected Apply did not reach scope guard")
+	assert.Equal(t, int64(candidateMiB*memoryMiB), observed, "memory limit at scope guard")
 	requireLimit(t, prior)
-	if d.apply.memoryActive != prior {
-		t.Errorf("accepted memory limit = %d bytes, want %d", d.apply.memoryActive, prior)
-	}
+	assert.Equal(t, int64(prior), d.apply.memoryActive, "accepted memory limit")
 }
 
 // A failed start must not leave the saved recommendation installed in the process.
@@ -365,9 +320,7 @@ func TestMemoryLimitStartFailureRestoresBaseline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	err := d.Run(ctx)
-	if err == nil || !strings.Contains(err.Error(), "interception rules") {
-		t.Fatalf("start failure: %v", err)
-	}
+	require.ErrorContains(t, err, "interception rules", "start failure")
 	remaining := logs.String()
 	for _, phase := range []struct{ name, ok string }{
 		{`"geo databases"`, "false"},
@@ -379,15 +332,12 @@ func TestMemoryLimitStartFailureRestoresBaseline(t *testing.T) {
 	} {
 		_, after, found := strings.Cut(remaining, `"startup phase finished" phase=`+phase.name+` elapsed_ms=`)
 		result, rest, _ := strings.Cut(after, "\n")
-		if !found || !strings.HasSuffix(result, " ok="+phase.ok) {
-			t.Fatalf("wrong startup result for phase %s in:\n%s", phase.name, &logs)
-		}
+		require.True(t, found, "wrong startup result for phase %s in:\n%s", phase.name, &logs)
+		require.True(t, strings.HasSuffix(result, " ok="+phase.ok), "wrong startup result for phase %s in:\n%s", phase.name, &logs)
 		remaining = rest
 	}
-	if !strings.Contains(logs.String(), `"startup phase started" phase=firewall`) ||
-		strings.Contains(logs.String(), `msg="keenProxy started"`) {
-		t.Fatalf("failed firewall phase must record its start but not report readiness:\n%s", &logs)
-	}
+	require.Contains(t, logs.String(), `"startup phase started" phase=firewall`, "failed firewall phase must record its start:\n%s", &logs)
+	require.NotContains(t, logs.String(), `msg="keenProxy started"`, "failed firewall phase must not report readiness:\n%s", &logs)
 	requireLimit(t, baseline)
 }
 
@@ -397,29 +347,21 @@ func TestMemoryLimitInheritsExternalGOMEMLIMIT(t *testing.T) {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestMemoryLimitInheritsExternalGOMEMLIMIT$")
 		cmd.Env = append(os.Environ(), "KEENPROXY_MEMORY_CHILD=1", "GOMEMLIMIT=293601280")
 		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("child: %v\n%s", err, out)
-		}
+		require.NoError(t, err, "child:\n%s", out)
 		return
 	}
-	if got := debug.SetMemoryLimit(-1); got != 293601280 {
-		t.Fatalf("GOMEMLIMIT not visible to the runtime: %d", got)
-	}
+	require.Equal(t, int64(293601280), debug.SetMemoryLimit(-1), "GOMEMLIMIT not visible to the runtime")
 	cfg := quietConfig(t)
 	path := writeSavedConfig(t, cfg)
 	d, stop := startMemoryDaemon(t, path, &gateRunner{}, 293601280)
 
 	next := d.Config()
 	next.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
-	if err := d.Apply(context.Background(), next); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
+	require.NoError(t, d.Apply(context.Background(), next), "apply")
 	requireLimit(t, 400*memoryMiB)
 	cleared := d.Config()
 	cleared.System.MemoryLimitMiB = nil
-	if err := d.Apply(context.Background(), cleared); err != nil {
-		t.Fatalf("clear: %v", err)
-	}
+	require.NoError(t, d.Apply(context.Background(), cleared), "clear")
 	requireLimit(t, 293601280)
 	stop()
 }
@@ -445,19 +387,13 @@ func TestMemoryLimitDefaultAndExplicitOff(t *testing.T) {
 
 			explicit := d.Config()
 			explicit.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
-			if err := d.Apply(context.Background(), explicit); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(context.Background(), explicit))
 			requireLimit(t, 419430400)
 			cleared := d.Config()
 			cleared.System.MemoryLimitMiB = nil
-			if err := d.Apply(context.Background(), cleared); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(context.Background(), cleared))
 			requireLimit(t, tc.want)
-			if d.apply.coreRestarted {
-				t.Fatal("clearing the override restarted the core")
-			}
+			require.False(t, d.apply.coreRestarted, "clearing the override restarted the core")
 			stop()
 			requireLimit(t, math.MaxInt64)
 		})

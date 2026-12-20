@@ -9,6 +9,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestStartupActivationOutcomesRegression(t *testing.T) {
@@ -49,32 +50,23 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 			blocker, fatal := d.tryStartupActivationLocked(ctx, cfg, tt.nativeNFT, tt.enrolled, tt.blocked,
 				func(gotCtx context.Context, gotCfg *model.Config) error {
 					calls++
-					if gotCtx != ctx || gotCfg != cfg {
-						t.Error("activation did not receive the original context and configuration")
-					}
-					if !d.apply.startingInterception || d.apply.startupTopology != topology {
-						t.Error("activation did not own the pending startup topology during the callback")
-					}
+					assert.True(t, gotCtx == ctx, "activation did not receive the original context")
+					assert.Same(t, cfg, gotCfg, "activation did not receive the original configuration")
+					assert.True(t, d.apply.startingInterception, "activation did not own the pending startup interception during the callback")
+					assert.Same(t, topology, d.apply.startupTopology, "activation did not own the pending startup topology during the callback")
 					if tt.cancel {
 						cancel()
 						return gotCtx.Err()
 					}
 					return tt.activateErr
 				})
-			if blocker != tt.wantBlocker || fatal != tt.wantFatal {
-				t.Errorf("activation result = (blocker %v, fatal %v), want (blocker %v, fatal %v)",
-					blocker, fatal, tt.wantBlocker, tt.wantFatal)
-			}
-			if calls != tt.wantCalls {
-				t.Errorf("activation callback count = %d, want %d", calls, tt.wantCalls)
-			}
-			if d.apply.startingInterception || d.apply.startupTopology != nil {
-				t.Error("activation left startup topology or interception ownership behind")
-			}
-			if d.apply.startupGeoRecovery != tt.wantGeo || d.planPending != tt.pending {
-				t.Errorf("recovery state = (geo %t, pending %t), want (geo %t, pending %t)",
-					d.apply.startupGeoRecovery, d.planPending, tt.wantGeo, tt.pending)
-			}
+			assert.Equal(t, tt.wantBlocker, blocker, "activation blocker")
+			assert.Equal(t, tt.wantFatal, fatal, "activation fatal error")
+			assert.Equal(t, tt.wantCalls, calls, "activation callback count")
+			assert.False(t, d.apply.startingInterception, "activation left interception ownership behind")
+			assert.Nil(t, d.apply.startupTopology, "activation left startup topology ownership behind")
+			assert.Equal(t, tt.wantGeo, d.apply.startupGeoRecovery, "startup geo recovery state")
+			assert.Equal(t, tt.pending, d.planPending, "plan pending state")
 		})
 	}
 }

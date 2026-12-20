@@ -2,9 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
-	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +11,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSubscriptionRefreshAdmission(t *testing.T) {
@@ -37,23 +36,21 @@ func TestSubscriptionRefreshAdmission(t *testing.T) {
 			}
 			start := time.Now()
 			err := d.RefreshSubscription(t.Context(), tt.id)
-			if err == nil || err.Error() != tt.want {
-				t.Fatalf("refresh error = %v, want %q", err, tt.want)
-			}
+			require.EqualError(t, err, tt.want)
 			if !tt.wantFailure {
-				if len(d.subscriptions.subs) != 0 || len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
-					t.Fatal("admission rejection published feed state or a refresh failure")
-				}
+				require.Empty(t, d.subscriptions.subs, "admission rejection published feed state")
+				require.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries, "admission rejection published a refresh failure")
 				return
 			}
 			info := d.Status(t.Context()).Subscriptions["feed"]
 			st := d.subscriptions.subs["feed"]
-			if info.Error != tt.want || info.LastCheck.Before(start) || !info.LastUpdated.IsZero() || info.Pending {
-				t.Fatalf("bad URL did not publish only the safe failure: %+v", info)
-			}
-			if st.failures != 1 || st.nextRetry.Before(info.LastCheck.Add(30*time.Second)) || st.cancelFetch != nil {
-				t.Fatal("bad URL must release the fetch slot and back off its next fetch")
-			}
+			require.Equal(t, tt.want, info.Error, "bad URL did not publish only the safe failure: %+v", info)
+			require.False(t, info.LastCheck.Before(start), "bad URL did not publish only the safe failure: %+v", info)
+			require.True(t, info.LastUpdated.IsZero(), "bad URL did not publish only the safe failure: %+v", info)
+			require.False(t, info.Pending, "bad URL did not publish only the safe failure: %+v", info)
+			require.Equal(t, 1, st.failures, "bad URL must release the fetch slot and back off its next fetch")
+			require.False(t, st.nextRetry.Before(info.LastCheck.Add(30*time.Second)), "bad URL must release the fetch slot and back off its next fetch")
+			require.Nil(t, st.cancelFetch, "bad URL must release the fetch slot and back off its next fetch")
 			assertRefreshBoundaryAudit(t, d, "Subscription refresh failed", tt.want)
 		})
 	}
@@ -91,7 +88,7 @@ func TestSubscriptionRefreshCancellation(t *testing.T) {
 					select {
 					case <-refreshDone:
 					case <-timer.C:
-						t.Error("refresh workers did not finish during cleanup")
+						assert.Fail(t, "refresh workers did not finish during cleanup")
 						return
 					}
 				}
@@ -104,9 +101,9 @@ func TestSubscriptionRefreshCancellation(t *testing.T) {
 			select {
 			case <-entered:
 			case <-done:
-				t.Fatalf("refresh returned before preparing fetch context: %v", err)
+				require.FailNowf(t, "refresh returned before preparing fetch context", "%v", err)
 			case <-time.After(wait):
-				t.Fatal("refresh did not reach the fetch barrier")
+				require.FailNow(t, "refresh did not reach the fetch barrier")
 			}
 			competingDone = make(chan struct{})
 			var competingErr error
@@ -116,15 +113,11 @@ func TestSubscriptionRefreshCancellation(t *testing.T) {
 			}()
 			select {
 			case <-competingDone:
-				if competingErr == nil || competingErr.Error() != `subscription "feed" is already refreshing` {
-					t.Fatalf("concurrent refresh error = %v", competingErr)
-				}
+				require.EqualError(t, competingErr, `subscription "feed" is already refreshing`)
 			case <-time.After(wait):
-				t.Fatal("concurrent refresh blocked while the first refresh was paused")
+				require.FailNow(t, "concurrent refresh blocked while the first refresh was paused")
 			}
-			if !d.mu.TryLock() {
-				t.Fatal("daemon lock is not available after the competing refresh returned")
-			}
+			require.True(t, d.mu.TryLock(), "daemon lock is not available after the competing refresh returned")
 			sourceCanceled := false
 			switch action {
 			case "source replaced":
@@ -153,37 +146,34 @@ func TestSubscriptionRefreshCancellation(t *testing.T) {
 			select {
 			case <-done:
 			case <-time.After(wait):
-				t.Fatal("refresh did not finish after releasing the fetch barrier")
+				require.FailNow(t, "refresh did not finish after releasing the fetch barrier")
 			}
-			if !d.mu.TryLock() {
-				t.Fatal("refresh returned without releasing the daemon lock")
-			}
+			require.True(t, d.mu.TryLock(), "refresh returned without releasing the daemon lock")
 			d.mu.Unlock()
 			info := d.Status(t.Context()).Subscriptions["feed"]
 			switch action {
 			case "request canceled":
 				const want = "subscription download canceled"
-				if err == nil || err.Error() != want || info.Error != want || info.LastCheck.IsZero() {
-					t.Fatalf("request cancellation error = %v; status = %+v", err, info)
-				}
-				if !info.Pending || info.PendingRevision != "operator-token" || info.LastUpdated != lastUpdated || st.cancelFetch != nil {
-					t.Fatalf("request cancellation disturbed pending/live status or left a fetch in progress: %+v", info)
-				}
+				require.EqualError(t, err, want, "status = %+v", info)
+				require.Equal(t, want, info.Error, "status = %+v", info)
+				require.False(t, info.LastCheck.IsZero(), "status = %+v", info)
+				require.True(t, info.Pending, "request cancellation disturbed pending/live status or left a fetch in progress: %+v", info)
+				require.Equal(t, "operator-token", info.PendingRevision, "request cancellation disturbed pending/live status or left a fetch in progress: %+v", info)
+				require.Equal(t, lastUpdated, info.LastUpdated, "request cancellation disturbed pending/live status or left a fetch in progress: %+v", info)
+				require.Nil(t, st.cancelFetch, "request cancellation disturbed pending/live status or left a fetch in progress: %+v", info)
 				assertRefreshBoundaryAudit(t, d, "Subscription refresh failed", want)
 			default:
-				if !errors.Is(err, ErrStaleRevision) || !info.LastCheck.IsZero() || info.Error != "" {
-					t.Fatalf("stale result displaced current status: err=%v status=%+v", err, info)
+				require.ErrorIs(t, err, ErrStaleRevision, "stale result displaced current status: status=%+v", info)
+				require.True(t, info.LastCheck.IsZero(), "stale result displaced current status: status=%+v", info)
+				require.Empty(t, info.Error, "stale result displaced current status: status=%+v", info)
+				if action == "source replaced" {
+					require.True(t, sourceCanceled, "replaced source was not canceled and discarded: status=%+v", info)
+					require.False(t, info.Pending, "replaced source was not canceled and discarded: status=%+v", info)
+					require.True(t, info.LastUpdated.IsZero(), "replaced source was not canceled and discarded: status=%+v", info)
 				}
-				if action == "source replaced" && (!sourceCanceled || info.Pending || !info.LastUpdated.IsZero()) {
-					t.Fatalf("replaced source was not canceled and discarded: canceled=%v status=%+v", sourceCanceled, info)
-				}
-				if len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
-					t.Fatal("stale refresh was audited as a download failure")
-				}
+				require.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries, "stale refresh was audited as a download failure")
 			}
-			if got := d.Config().SubscriptionMembers("feed"); !slices.Equal(got, []string{"feed-m-a", "feed-m-b"}) {
-				t.Fatalf("canceled refresh changed the live list: %v", got)
-			}
+			require.Equal(t, []string{"feed-m-a", "feed-m-b"}, d.Config().SubscriptionMembers("feed"), "canceled refresh changed the live list")
 		})
 	}
 }
@@ -203,19 +193,18 @@ func (c refreshBoundaryContext) Deadline() (time.Time, bool) {
 func TestSubscriptionRefreshFeedBoundaries(t *testing.T) {
 	d := refreshBoundaryDaemon("https://example.invalid/feed")
 	servers, err := subscription.Parse([]byte("provider notice\n" + linkA + "\nunsupported://synthetic\n" + linkA))
-	if err != nil || len(servers) != 1 || servers[0].Name != "A" || servers[0].Link != linkA {
-		t.Fatalf("mixed feed did not retain only the supported profile: %+v, %v", servers, err)
-	}
+	require.NoError(t, err, "mixed feed did not retain only the supported profile")
+	require.Len(t, servers, 1, "mixed feed did not retain only the supported profile: %+v", servers)
+	require.Equal(t, "A", servers[0].Name, "mixed feed did not retain only the supported profile: %+v", servers)
+	require.Equal(t, linkA, servers[0].Link, "mixed feed did not retain only the supported profile: %+v", servers)
 	next, changed := members.Refresh(d.cfg, "feed", servers)
-	if got := next.SubscriptionMembers("feed"); !changed || !slices.Equal(got, []string{"feed-m-a"}) {
-		t.Fatalf("partial feed should stage the removal of its unreadable member: changed=%v members=%v", changed, got)
-	}
-	if got := d.Config().SubscriptionMembers("feed"); !slices.Equal(got, []string{"feed-m-a", "feed-m-b"}) {
-		t.Fatalf("staging mutated the last-known-good live list: %v", got)
-	}
-	if parsed, err := subscription.Parse([]byte("unsupported://synthetic")); err == nil || len(parsed) != 0 || strings.Contains(err.Error(), "synthetic") {
-		t.Fatalf("unreadable feed must be rejected without exposing raw input: %v, %v", parsed, err)
-	}
+	require.True(t, changed, "partial feed should stage the removal of its unreadable member")
+	require.Equal(t, []string{"feed-m-a"}, next.SubscriptionMembers("feed"), "partial feed should stage the removal of its unreadable member")
+	require.Equal(t, []string{"feed-m-a", "feed-m-b"}, d.Config().SubscriptionMembers("feed"), "staging mutated the last-known-good live list")
+	parsed, err := subscription.Parse([]byte("unsupported://synthetic"))
+	require.Error(t, err, "unreadable feed must be rejected without exposing raw input")
+	require.Empty(t, parsed, "unreadable feed must be rejected without exposing raw input")
+	require.NotContains(t, err.Error(), "synthetic", "unreadable feed must be rejected without exposing raw input")
 }
 
 func TestSubscriptionRefreshCompileRejection(t *testing.T) {
@@ -224,9 +213,7 @@ func TestSubscriptionRefreshCompileRejection(t *testing.T) {
 	// Use a synthetic legacy link outside the feed to force that boundary
 	// before any engine call, independently of the parser's accepted subset.
 	d.cfg.Connections[0].Link = "trojan://placeholder@example.invalid:443?synthetic-marker=%zz"
-	if err := d.cfg.Validate(); err != nil {
-		t.Fatalf("legacy fixture must reach compilation: %v", err)
-	}
+	require.NoError(t, d.cfg.Validate(), "legacy fixture must reach compilation")
 	st := d.subStateLocked("feed")
 	since, updated := time.Unix(200, 0), time.Unix(100, 0)
 	st.pending = &pendingSubscriptionUpdate{
@@ -239,29 +226,27 @@ func TestSubscriptionRefreshCompileRejection(t *testing.T) {
 	d.mu.Lock()
 	deferred := d.applyPendingLocked(t.Context(), "feed", false)
 	d.mu.Unlock()
-	if deferred != nil {
-		t.Fatalf("automatic activation should honor apply backoff: %v", deferred)
-	}
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", "config-v1", "stale-token"); !errors.Is(err, ErrStaleRevision) {
-		t.Fatalf("old token must not authorize activation: %v", err)
-	}
-	if current := d.Status(t.Context()).Subscriptions["feed"]; !current.Pending || current.PendingRevision != "operator-token" ||
-		current.PendingSince != since || current.LastUpdated != updated || current.Error != before.Error {
-		t.Fatalf("automatic backoff or stale authorization lost the current staging: %+v", current)
-	}
+	require.NoError(t, deferred, "automatic activation should honor apply backoff")
+	require.ErrorIs(t, d.ApplyPendingSubscription(t.Context(), "feed", "config-v1", "stale-token"), ErrStaleRevision, "old token must not authorize activation")
+	current := d.Status(t.Context()).Subscriptions["feed"]
+	require.True(t, current.Pending, "automatic backoff or stale authorization lost the current staging: %+v", current)
+	require.Equal(t, "operator-token", current.PendingRevision, "automatic backoff or stale authorization lost the current staging: %+v", current)
+	require.Equal(t, since, current.PendingSince, "automatic backoff or stale authorization lost the current staging: %+v", current)
+	require.Equal(t, updated, current.LastUpdated, "automatic backoff or stale authorization lost the current staging: %+v", current)
+	require.Equal(t, before.Error, current.Error, "automatic backoff or stale authorization lost the current staging: %+v", current)
 	err := d.ApplyPendingSubscription(t.Context(), "feed", "config-v1", "operator-token")
 	const want = "invalid subscription revision: the refreshed server list does not compile"
-	if !errors.Is(err, errInvalidRevision) || err.Error() != want {
-		t.Fatalf("compile rejection must return a generic diagnostic: %v", err)
-	}
+	require.ErrorIs(t, err, errInvalidRevision, "compile rejection must return a generic diagnostic")
+	require.EqualError(t, err, want, "compile rejection must return a generic diagnostic")
 	info := d.Status(t.Context()).Subscriptions["feed"]
-	if info.Error != want || info.Pending || info.PendingRevision != "" || info.LastUpdated != updated ||
-		!slices.Equal(info.Members, []string{"feed-m-a", "feed-m-b"}) {
-		t.Fatalf("compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
-	}
-	if cfg := d.Config(); cfg.Revision != "config-v1" || !slices.Equal(cfg.SubscriptionMembers("feed"), []string{"feed-m-a", "feed-m-b"}) {
-		t.Fatal("compile rejection changed the applied configuration")
-	}
+	require.Equal(t, want, info.Error, "compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
+	require.False(t, info.Pending, "compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
+	require.Empty(t, info.PendingRevision, "compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
+	require.Equal(t, updated, info.LastUpdated, "compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
+	require.Equal(t, []string{"feed-m-a", "feed-m-b"}, info.Members, "compile rejection must preserve live service and publish a safe diagnostic: %+v", info)
+	cfg := d.Config()
+	require.Equal(t, "config-v1", cfg.Revision, "compile rejection changed the applied configuration")
+	require.Equal(t, []string{"feed-m-a", "feed-m-b"}, cfg.SubscriptionMembers("feed"), "compile rejection changed the applied configuration")
 	assertRefreshBoundaryAudit(t, d, "Subscription update rejected", want)
 }
 
@@ -286,8 +271,10 @@ func refreshBoundaryDaemon(url string) *Daemon {
 func assertRefreshBoundaryAudit(t *testing.T, d *Daemon, action, details string) {
 	t.Helper()
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Actor != "subscription" || entries[0].Target != "feed" ||
-		entries[0].Action != action || entries[0].Result != "error" || entries[0].Details != details {
-		t.Fatalf("expected one safe subscription audit entry, got %+v", entries)
-	}
+	require.Len(t, entries, 1, "expected one safe subscription audit entry, got %+v", entries)
+	require.Equal(t, "subscription", entries[0].Actor, "expected one safe subscription audit entry, got %+v", entries)
+	require.Equal(t, "feed", entries[0].Target, "expected one safe subscription audit entry, got %+v", entries)
+	require.Equal(t, action, entries[0].Action, "expected one safe subscription audit entry, got %+v", entries)
+	require.Equal(t, "error", entries[0].Result, "expected one safe subscription audit entry, got %+v", entries)
+	require.Equal(t, details, entries[0].Details, "expected one safe subscription audit entry, got %+v", entries)
 }

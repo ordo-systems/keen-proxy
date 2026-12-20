@@ -6,10 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 const ndmsFixtureURL = "http://ndms.invalid/rci/show/example"
@@ -47,17 +48,16 @@ func (f ndmsFixtureReadFunc) Read(p []byte) (int, error) { return f(p) }
 
 func assertNDMSObjectResult(t *testing.T, object map[string]json.RawMessage, reason string, want map[string]json.RawMessage, wantReason string) {
 	t.Helper()
-	if reason != wantReason || !reflect.DeepEqual(object, want) {
-		t.Errorf("result = (%q, %q), want (%q, %q)", object, reason, want, wantReason)
-	}
+	assert.Equal(t, wantReason, reason)
+	assert.Equal(t, want, object)
 }
 
 func readNDMSFixture(t *testing.T, ctx context.Context, status int, length int64, body *ndmsFixtureBody) (map[string]json.RawMessage, string) {
 	t.Helper()
 	client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodGet || req.URL.String() != ndmsFixtureURL || req.Body != nil {
-			t.Errorf("request = %s %s, body present: %t", req.Method, req.URL, req.Body != nil)
-		}
+		assert.Equal(t, http.MethodGet, req.Method)
+		assert.Equal(t, ndmsFixtureURL, req.URL.String())
+		assert.Nil(t, req.Body)
 		return &http.Response{
 			StatusCode:    status,
 			Status:        "synthetic-status-detail",
@@ -66,9 +66,7 @@ func readNDMSFixture(t *testing.T, ctx context.Context, status int, length int64
 		}, nil
 	})}
 	object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
-	if body.closes != 1 {
-		t.Errorf("response body closed %d times, want 1", body.closes)
-	}
+	assert.Equal(t, 1, body.closes, "response body close count")
 	return object, reason
 }
 
@@ -86,9 +84,7 @@ func TestReadNDMSObjectStatus(t *testing.T) {
 			// Status takes precedence over both the advertised size and body.
 			object, reason := readNDMSFixture(t, context.Background(), tt.status, 1048577, body)
 			assertNDMSObjectResult(t, object, reason, nil, tt.reason)
-			if body.reads != 0 {
-				t.Errorf("non-OK response body read %d times, want 0", body.reads)
-			}
+			assert.Zero(t, body.reads, "non-OK response body should not be read")
 		})
 	}
 }
@@ -152,8 +148,9 @@ func TestReadNDMSObjectSize(t *testing.T) {
 				want = map[string]json.RawMessage{}
 			}
 			assertNDMSObjectResult(t, object, reason, want, tt.reason)
-			if body.bytes != tt.wantBytes || (tt.wantBytes == 0 && body.reads != 0) {
-				t.Errorf("body consumed %d bytes in %d reads, want %d bytes", body.bytes, body.reads, tt.wantBytes)
+			assert.Equal(t, tt.wantBytes, body.bytes)
+			if tt.wantBytes == 0 {
+				assert.Zero(t, body.reads)
 			}
 		})
 	}
@@ -162,7 +159,7 @@ func TestReadNDMSObjectSize(t *testing.T) {
 func TestReadNDMSObjectLifetime(t *testing.T) {
 	t.Run("bad URL does not reach transport", func(t *testing.T) {
 		client := &http.Client{Transport: ndmsFixtureTransport(func(*http.Request) (*http.Response, error) {
-			t.Error("malformed URL reached transport")
+			assert.Fail(t, "malformed URL reached transport")
 			return nil, errors.New("synthetic transport detail")
 		})}
 		object, reason := readNDMSObject(context.Background(), client, "http://%")
@@ -180,9 +177,7 @@ func TestReadNDMSObjectLifetime(t *testing.T) {
 		defer cancel()
 		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
 			cancel()
-			if err := req.Context().Err(); err != context.Canceled {
-				t.Errorf("request context error = %v, want canceled", err)
-			}
+			assert.Equal(t, context.Canceled, req.Context().Err(), "request context error")
 			return nil, context.Canceled
 		})}
 		object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
@@ -195,18 +190,14 @@ func TestReadNDMSObjectLifetime(t *testing.T) {
 		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
 			body.reader = ndmsFixtureReadFunc(func(p []byte) (int, error) {
 				cancel()
-				if err := req.Context().Err(); err != context.Canceled {
-					t.Errorf("request context error during body read = %v, want canceled", err)
-				}
+				assert.Equal(t, context.Canceled, req.Context().Err(), "request context error during body read")
 				return copy(p, `{}`), context.Canceled
 			})
 			return &http.Response{StatusCode: 200, ContentLength: -1, Body: body}, nil
 		})}
 		object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
 		assertNDMSObjectResult(t, object, reason, nil, "read")
-		if body.closes != 1 {
-			t.Errorf("canceled response body closed %d times, want 1", body.closes)
-		}
+		assert.Equal(t, 1, body.closes, "canceled response body close count")
 	})
 	t.Run("read error takes precedence over partial bytes and close error", func(t *testing.T) {
 		body := &ndmsFixtureBody{

@@ -6,7 +6,6 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTopologyFakeIPGuardFailureDetachesOnlyIneligibleIngress(t *testing.T) {
@@ -36,9 +36,7 @@ func TestTopologyFakeIPGuardFailureDetachesOnlyIneligibleIngress(t *testing.T) {
 			d.plan.FakeIP = true
 			d.dnsBoundIfIndex = 42
 			listener := dnsfront.New(dnsfront.Config{Listen: "127.0.0.1:0", Admission: &d.dnsAdmission})
-			if err := listener.Start(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, listener.Start())
 			t.Cleanup(func() { _ = listener.Close() })
 			d.dnsAdmission.Resume()
 			d.dns = listener
@@ -52,22 +50,16 @@ func TestTopologyFakeIPGuardFailureDetachesOnlyIneligibleIngress(t *testing.T) {
 			}
 
 			d.checkFirewallEvent(t.Context(), "netfilter_hook")
-			if runner.missing != tc.wantDetach || runner.applyCalls != 0 {
-				t.Fatalf("failed pool guard: detached TCP entry jump = %t, want %t; restores = %d, want 0",
-					runner.missing, tc.wantDetach, runner.applyCalls)
-			}
-			if got := d.Status(t.Context()); got.DNS != "" || got.Firewall {
-				t.Fatalf("failed pool guard reported services ready: DNS=%q firewall=%t", got.DNS, got.Firewall)
-			}
+			require.Equal(t, tc.wantDetach, runner.missing, "failed pool guard: detached TCP entry jump")
+			require.Equal(t, 0, runner.applyCalls, "failed pool guard: restores")
+			got := d.Status(t.Context())
+			require.Empty(t, got.DNS, "failed pool guard reported services ready: DNS=%q firewall=%t", got.DNS, got.Firewall)
+			require.False(t, got.Firewall, "failed pool guard reported services ready: DNS=%q firewall=%t", got.DNS, got.Firewall)
 			packet, err := net.ListenPacket("udp4", addr)
-			if err != nil {
-				t.Fatalf("stale UDP DNS socket was not released: %v", err)
-			}
+			require.NoError(t, err, "stale UDP DNS socket was not released")
 			defer packet.Close()
 			stream, err := net.Listen("tcp4", addr)
-			if err != nil {
-				t.Fatalf("stale TCP DNS socket was not released: %v", err)
-			}
+			require.NoError(t, err, "stale TCP DNS socket was not released")
 			defer stream.Close()
 		})
 	}
@@ -103,28 +95,25 @@ func TestTopologyBudgetRejectionDetachesRulesForRetiredIngress(t *testing.T) {
 	d.readTopology = func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if runner.missing || !strings.Contains(runner.restoreInput, "-i br1 ") {
-		t.Fatal("fixture did not install interception for br1")
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	require.False(t, runner.missing, "fixture did not install interception for br1")
+	require.Contains(t, runner.restoreInput, "-i br1 ", "fixture did not install interception for br1")
 
 	applies := runner.applyCalls
 	eligible = []string{"br0"}
 	d.checkFirewallEvent(t.Context(), "netfilter_hook")
 	_, _, known, _ := d.AppliedIngress()
-	if !runner.missing || known || runner.applyCalls != applies {
-		t.Fatalf("budget rejection kept retired ingress or installed a partial plan: jump present=%t known=%t restores=%d, want %d",
-			!runner.missing, known, runner.applyCalls, applies)
-	}
+	require.True(t, runner.missing, "budget rejection kept retired ingress or installed a partial plan")
+	require.False(t, known, "budget rejection kept retired ingress or installed a partial plan")
+	require.Equal(t, applies, runner.applyCalls, "budget rejection kept retired ingress or installed a partial plan")
 
 	d.opt.ARPPath = filepath.Join(t.TempDir(), "no-neighbors")
 	d.checkFirewallEvent(t.Context(), "netfilter_hook")
 	_, applied, known, _ := d.AppliedIngress()
-	if !known || !slices.Equal(applied.Interfaces, []string{"br0"}) || runner.missing || runner.applyCalls != applies+1 ||
-		!strings.Contains(runner.restoreInput, "-i br0 ") || strings.Contains(runner.restoreInput, "-i br1 ") {
-		t.Fatalf("recovery did not install only current br0 ingress: ingress=%+v known=%t restores=%d rules:\n%s",
-			applied, known, runner.applyCalls, runner.restoreInput)
-	}
+	require.True(t, known, "recovery did not install only current br0 ingress: ingress=%+v", applied)
+	require.Equal(t, []string{"br0"}, applied.Interfaces, "recovery did not install only current br0 ingress: ingress=%+v", applied)
+	require.False(t, runner.missing, "recovery did not install only current br0 ingress: ingress=%+v", applied)
+	require.Equal(t, applies+1, runner.applyCalls, "recovery did not install only current br0 ingress: ingress=%+v", applied)
+	require.Contains(t, runner.restoreInput, "-i br0 ", "recovery did not install only current br0 ingress")
+	require.NotContains(t, runner.restoreInput, "-i br1 ", "recovery did not install only current br0 ingress")
 }

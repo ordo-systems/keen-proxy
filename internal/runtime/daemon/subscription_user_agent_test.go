@@ -1,12 +1,9 @@
 package daemon
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +12,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDaemonFetchSubscriptionUserAgent(t *testing.T) {
@@ -33,39 +31,32 @@ func TestDaemonFetchSubscriptionUserAgent(t *testing.T) {
 		{"default", "", "KeenProxy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := d.FetchSubscription(t.Context(), feed.URL, false, tc.input, subscription.AllowLocalLiteral); err != nil {
-				t.Fatal(err)
-			}
+			_, _, err := d.FetchSubscription(t.Context(), feed.URL, false, tc.input, subscription.AllowLocalLiteral)
+			require.NoError(t, err)
 			select {
 			case got := <-headers:
-				if got != tc.want {
-					t.Fatalf("User-Agent = %q, want %q", got, tc.want)
-				}
+				require.Equal(t, tc.want, got, "User-Agent")
 			case <-time.After(2 * time.Second):
-				t.Fatal("feed received no request")
+				require.FailNow(t, "feed received no request")
 			}
 		})
 	}
 
 	before := calls.Load()
-	if _, _, err := d.FetchSubscription(t.Context(), feed.URL, false, "Provider\r\nX-Injected: yes", subscription.AllowLocalLiteral); err == nil ||
-		!strings.Contains(err.Error(), "control characters") || !strings.Contains(err.Error(), "user_agent") {
-		t.Fatalf("invalid User-Agent preview error = %v", err)
-	}
-	if calls.Load() != before {
-		t.Fatal("invalid User-Agent contacted the feed")
-	}
+	_, _, err := d.FetchSubscription(t.Context(), feed.URL, false, "Provider\r\nX-Injected: yes", subscription.AllowLocalLiteral)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "control characters")
+	require.Contains(t, err.Error(), "user_agent")
+	require.Equal(t, before, calls.Load(), "invalid User-Agent contacted the feed")
 }
 
 func expectFeedHeader(t *testing.T, headers <-chan string, want string) {
 	t.Helper()
 	select {
 	case got := <-headers:
-		if got != want {
-			t.Fatalf("User-Agent = %q, want %q", got, want)
-		}
+		require.Equal(t, want, got, "User-Agent")
 	case <-time.After(2 * time.Second):
-		t.Fatalf("feed received no request; want User-Agent %q", want)
+		require.FailNowf(t, "feed received no request", "want User-Agent %q", want)
 	}
 }
 
@@ -91,30 +82,22 @@ func TestSubscriptionUserAgentLifecycle(t *testing.T) {
 		{ID: "feed-a", URL: feedA.URL, Mode: model.SubscriptionManual, AutoUpdate: true, RefreshInterval: 600, UserAgent: "  ProviderA/1.0  "},
 		{ID: "feed-b", URL: feedB.URL, Mode: model.SubscriptionAuto},
 	}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if got := d.Config().Subscriptions[0].UserAgent; got != "ProviderA/1.0" {
-		t.Fatalf("Apply did not trim User-Agent: %q", got)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	require.Equal(t, "ProviderA/1.0", d.Config().Subscriptions[0].UserAgent, "Apply did not trim User-Agent")
 	saved, err := configstore.Load(path)
-	if err != nil || saved.Subscriptions[0].UserAgent != "ProviderA/1.0" {
-		t.Fatalf("saved subscription User-Agent lost: %+v, %v", saved, err)
-	}
+	require.NoError(t, err, "saved subscription User-Agent lost")
+	require.Equal(t, "ProviderA/1.0", saved.Subscriptions[0].UserAgent, "saved subscription User-Agent lost")
 
 	// The scheduled first download uses each feed's own header.
 	d.subscriptionTick(t.Context())
 	expectFeedHeader(t, headersA, "ProviderA/1.0")
 	expectFeedHeader(t, headersB, "KeenProxy")
 	subA := d.Config().SubscriptionByID("feed-a")
-	if subA.Mode != model.SubscriptionManual || subA.Selected == "" {
-		t.Fatalf("first manual download did not select a member: %+v", subA)
-	}
+	require.Equal(t, model.SubscriptionManual, subA.Mode, "first manual download did not select a member: %+v", subA)
+	require.NotEmpty(t, subA.Selected, "first manual download did not select a member: %+v", subA)
 	selected := subA.Selected
 	memberIDs := d.Config().SubscriptionMembers("feed-a")
-	if len(memberIDs) != 1 {
-		t.Fatalf("first download members = %v", memberIDs)
-	}
+	require.Len(t, memberIDs, 1, "first download members = %v", memberIDs)
 
 	// A periodic update also uses the configured header.
 	d.mu.Lock()
@@ -123,14 +106,12 @@ func TestSubscriptionUserAgentLifecycle(t *testing.T) {
 		st.lastCheck = time.Now().Add(-time.Hour)
 	}
 	d.mu.Unlock()
-	if st == nil {
-		t.Fatal("first download left no subscription state")
-	}
+	require.NotNil(t, st, "first download left no subscription state")
 	d.subscriptionTick(t.Context())
 	expectFeedHeader(t, headersA, "ProviderA/1.0")
 	select {
 	case got := <-headersB:
-		t.Fatalf("feed-b fetched when auto-update was due only for feed-a: %s", got)
+		require.FailNowf(t, "feed-b fetched when auto-update was due only for feed-a", "%s", got)
 	default:
 	}
 
@@ -138,43 +119,30 @@ func TestSubscriptionUserAgentLifecycle(t *testing.T) {
 	// invalidating the old fetch generation.
 	next := d.Config()
 	next.Subscriptions[0].UserAgent = "ProviderA/2.0"
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 	applied := d.Config()
-	if got := applied.SubscriptionByID("feed-a"); got.UserAgent != "ProviderA/2.0" ||
-		got.Selected != selected || !slices.Equal(applied.SubscriptionMembers("feed-a"), memberIDs) {
-		t.Fatalf("User-Agent-only Apply changed selection or members: %+v, members=%v", got, applied.SubscriptionMembers("feed-a"))
-	}
+	gotSub := applied.SubscriptionByID("feed-a")
+	require.Equal(t, "ProviderA/2.0", gotSub.UserAgent, "User-Agent-only Apply changed selection or members: %+v", gotSub)
+	require.Equal(t, selected, gotSub.Selected, "User-Agent-only Apply changed selection or members: %+v", gotSub)
+	require.Equal(t, memberIDs, applied.SubscriptionMembers("feed-a"), "User-Agent-only Apply changed selection or members")
 	d.mu.Lock()
 	_, retained := d.subscriptions.subs["feed-a"]
 	d.mu.Unlock()
-	if retained {
-		t.Fatal("User-Agent-only Apply retained old subscription generation state")
-	}
-	if err := d.RefreshSubscription(t.Context(), "feed-a"); err != nil {
-		t.Fatal(err)
-	}
+	require.False(t, retained, "User-Agent-only Apply retained old subscription generation state")
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed-a"))
 	expectFeedHeader(t, headersA, "ProviderA/2.0")
 
 	// Clearing the override restores the default header and keeps the feed.
 	reset := d.Config()
 	reset.Subscriptions[0].UserAgent = ""
-	if err := d.Apply(t.Context(), reset); err != nil {
-		t.Fatal(err)
-	}
-	if got := d.Config().Subscriptions[0].UserAgent; got != "" {
-		t.Fatalf("reset retained User-Agent %q", got)
-	}
-	if err := d.RefreshSubscription(t.Context(), "feed-a"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), reset))
+	require.Empty(t, d.Config().Subscriptions[0].UserAgent, "reset retained User-Agent")
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed-a"))
 	expectFeedHeader(t, headersA, "KeenProxy")
 	after := d.Config()
-	if after.Subscriptions[0].UserAgent != "" || after.SubscriptionByID("feed-a").Selected != selected ||
-		!slices.Equal(after.SubscriptionMembers("feed-a"), memberIDs) {
-		t.Fatalf("reset changed subscription settings, selection, or members: %+v", after.Subscriptions[0])
-	}
+	require.Empty(t, after.Subscriptions[0].UserAgent, "reset changed subscription settings, selection, or members: %+v", after.Subscriptions[0])
+	require.Equal(t, selected, after.SubscriptionByID("feed-a").Selected, "reset changed subscription settings, selection, or members: %+v", after.Subscriptions[0])
+	require.Equal(t, memberIDs, after.SubscriptionMembers("feed-a"), "reset changed subscription settings, selection, or members: %+v", after.Subscriptions[0])
 }
 
 func TestSubscriptionUserAgentChangeCancelsRefreshAndStagedUpdate(t *testing.T) {
@@ -202,9 +170,7 @@ func TestSubscriptionUserAgentChangeCancelsRefreshAndStagedUpdate(t *testing.T) 
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, Mode: model.SubscriptionAuto, UserAgent: "OldClient/1.0"}}
 	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	originalMember := cfg.ActiveSubscriptionMembers("feed")[0]
 
 	// Stage a list so the User-Agent-only Apply must discard it with the old
@@ -213,61 +179,49 @@ func TestSubscriptionUserAgentChangeCancelsRefreshAndStagedUpdate(t *testing.T) 
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkB), since: time.Now(), reason: "manual", revision: "staged"}
 	d.mu.Unlock()
-	if !d.Status(t.Context()).Subscriptions["feed"].Pending {
-		t.Fatal("fixture did not stage an update")
-	}
+	require.True(t, d.Status(t.Context()).Subscriptions["feed"].Pending, "fixture did not stage an update")
 
 	result := make(chan error, 1)
 	go func() { result <- d.RefreshSubscription(t.Context(), "feed") }()
 	select {
 	case got := <-requests:
-		if got != "OldClient/1.0" {
-			t.Fatalf("in-flight refresh User-Agent = %q", got)
-		}
+		require.Equal(t, "OldClient/1.0", got, "in-flight refresh User-Agent")
 	case err := <-result:
-		t.Fatalf("refresh ended before contacting the provider: %v", err)
+		require.FailNowf(t, "refresh ended before contacting the provider", "%v", err)
 	case <-time.After(2 * time.Second):
-		t.Fatal("refresh did not contact the provider")
+		require.FailNow(t, "refresh did not contact the provider")
 	}
 
 	next := d.Config()
 	next.Subscriptions[0].UserAgent = "NewClient/2.0"
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 	select {
 	case <-canceled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("provider did not observe cancellation after User-Agent change")
+		require.FailNow(t, "provider did not observe cancellation after User-Agent change")
 	}
 	select {
 	case err := <-result:
-		if !errors.Is(err, ErrStaleRevision) {
-			t.Fatalf("old User-Agent refresh error = %v, want stale revision", err)
-		}
+		require.ErrorIs(t, err, ErrStaleRevision, "old User-Agent refresh error want stale revision")
 	case <-time.After(2 * time.Second):
-		t.Fatal("canceled refresh did not return")
+		require.FailNow(t, "canceled refresh did not return")
 	}
 	info := d.Status(t.Context()).Subscriptions["feed"]
-	if info.Pending || info.PendingRevision != "" || info.Error != "" {
-		t.Fatalf("User-Agent change retained stale staged update or error: %+v", info)
-	}
-	if got := d.Config().ActiveSubscriptionMembers("feed"); len(got) != 1 || got[0] != originalMember {
-		t.Fatalf("User-Agent change replaced the active member: %v", got)
-	}
+	require.False(t, info.Pending, "User-Agent change retained stale staged update or error: %+v", info)
+	require.Empty(t, info.PendingRevision, "User-Agent change retained stale staged update or error: %+v", info)
+	require.Empty(t, info.Error, "User-Agent change retained stale staged update or error: %+v", info)
+	activeMembers := d.Config().ActiveSubscriptionMembers("feed")
+	require.Len(t, activeMembers, 1, "User-Agent change replaced the active member: %v", activeMembers)
+	require.Equal(t, originalMember, activeMembers[0], "User-Agent change replaced the active member: %v", activeMembers)
 
-	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.RefreshSubscription(t.Context(), "feed"))
 	select {
 	case got := <-requests:
-		if got != "NewClient/2.0" {
-			t.Fatalf("post-change refresh User-Agent = %q", got)
-		}
+		require.Equal(t, "NewClient/2.0", got, "post-change refresh User-Agent")
 	case <-time.After(2 * time.Second):
-		t.Fatal("post-change refresh did not contact the provider")
+		require.FailNow(t, "post-change refresh did not contact the provider")
 	}
-	if got := d.Config().ActiveSubscriptionMembers("feed"); len(got) != 1 || got[0] != originalMember {
-		t.Fatalf("refresh after User-Agent change replaced the active member: %v", got)
-	}
+	activeMembers = d.Config().ActiveSubscriptionMembers("feed")
+	require.Len(t, activeMembers, 1, "refresh after User-Agent change replaced the active member: %v", activeMembers)
+	require.Equal(t, originalMember, activeMembers[0], "refresh after User-Agent change replaced the active member: %v", activeMembers)
 }

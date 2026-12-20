@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
@@ -120,9 +122,9 @@ func TestProtectedFirewallPreparationRegression(t *testing.T) {
 			if tc.wantRoute {
 				d.routeRelease = func() error {
 					releases++
-					if r.nativeInstalled || d.plan.Backend != "" || d.planDetachPending {
-						t.Error("route released before the residual native table was retired")
-					}
+					assert.False(t, r.nativeInstalled, "route released before the residual native table was retired")
+					assert.Empty(t, d.plan.Backend, "route released before the residual native table was retired")
+					assert.False(t, d.planDetachPending, "route released before the residual native table was retired")
 					return nil
 				}
 			}
@@ -130,23 +132,31 @@ func TestProtectedFirewallPreparationRegression(t *testing.T) {
 			d.mu.Lock()
 			err := d.prepareProtectedFirewallLocked(t.Context(), candidate, plan, tc.preflight)
 			d.mu.Unlock()
-			if !errors.Is(err, tc.wantErr) || (tc.wantCause != nil && !errors.Is(err, tc.wantCause)) {
-				t.Errorf("preparation error = %v, want cause %v and classification %v", err, tc.wantErr, tc.wantCause)
+			if tc.wantErr == nil {
+				assert.NoError(t, err, "preparation error")
+			} else {
+				assert.ErrorIs(t, err, tc.wantErr, "preparation error cause")
+			}
+			if tc.wantCause != nil {
+				assert.ErrorIs(t, err, tc.wantCause, "preparation error classification")
 			}
 			var staged *configStageError
-			if errors.As(err, &staged) != (tc.wantStage != "") || (staged != nil && staged.reason != tc.wantStage) {
-				t.Errorf("preparation stage = %v, want %q", staged, tc.wantStage)
+			if tc.wantStage != "" {
+				if assert.ErrorAs(t, err, &staged, "preparation stage") {
+					assert.Equal(t, tc.wantStage, staged.reason, "preparation stage")
+				}
+			} else {
+				assert.False(t, errors.As(err, &staged), "unexpected preparation stage %v", staged)
 			}
-			if !slices.Equal(r.calls, tc.wantCalls) {
-				t.Errorf("firewall operations = %v, want %v", r.calls, tc.wantCalls)
-			}
-			if r.nativeInstalled != (tc.reverse && !tc.wantDetach) || d.planOn != (tc.reverse && !tc.wantDetach) ||
-				d.planDetachPending != (tc.pending && !tc.wantDetach) || ((len(d.plan.Interfaces) == 0) != tc.wantForget) ||
-				((releases == 1) != tc.wantRoute) || ((d.routeRelease == nil) != tc.wantRoute) ||
-				d.routeReleasePending != (tc.blocked && !tc.wantRoute) || d.cfg != previous {
-				t.Errorf("native installation or cleanup ownership changed: installed=%t on=%t pending=%t interfaces=%v releases=%d routePending=%t",
-					r.nativeInstalled, d.planOn, d.planDetachPending, d.plan.Interfaces, releases, d.routeReleasePending)
-			}
+			assert.Equal(t, tc.wantCalls, r.calls, "firewall operations")
+			assert.Equal(t, tc.reverse && !tc.wantDetach, r.nativeInstalled, "nativeInstalled")
+			assert.Equal(t, tc.reverse && !tc.wantDetach, d.planOn, "planOn")
+			assert.Equal(t, tc.pending && !tc.wantDetach, d.planDetachPending, "planDetachPending")
+			assert.Equal(t, tc.wantForget, len(d.plan.Interfaces) == 0, "plan.Interfaces cleared: %v", d.plan.Interfaces)
+			assert.Equal(t, tc.wantRoute, releases == 1, "route releases = %d", releases)
+			assert.Equal(t, tc.wantRoute, d.routeRelease == nil, "routeRelease cleared")
+			assert.Equal(t, tc.blocked && !tc.wantRoute, d.routeReleasePending, "routeReleasePending")
+			assert.Same(t, previous, d.cfg, "cfg changed")
 		})
 	}
 }

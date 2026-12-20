@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestProbeAnswerIPRegression(t *testing.T) {
@@ -59,9 +60,9 @@ func TestProbeAnswerIPRegression(t *testing.T) {
 		{name: "alias_cycle_returns_no_address_or_lifetime", rr: []dns.RR{alias(root, end, 30), alias(end, root, 40)}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got, ttl := probeAnswerIP(q, tt.rr); got != tt.want || ttl != tt.ttl {
-				t.Errorf("probeAnswerIP = (%v, %d), want (%v, %d)", got, ttl, tt.want, tt.ttl)
-			}
+			got, ttl := probeAnswerIP(q, tt.rr)
+			assert.Equal(t, tt.want, got, "probeAnswerIP address")
+			assert.Equal(t, tt.ttl, ttl, "probeAnswerIP TTL")
 		})
 	}
 }

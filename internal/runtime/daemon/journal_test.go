@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigChangesLANConsentAndWANExclusions(t *testing.T) {
@@ -18,37 +20,25 @@ func TestConfigChangesLANConsentAndWANExclusions(t *testing.T) {
 		StrictIngress: true, ConfirmedLANs: map[string]string{"private-added": a, "private-replaced": b, "private-unchanged": b},
 	}}
 	want := "primary WAN exclusion changed; additional WAN exclusions changed; strict ingress enabled; LAN confirmations: 1 granted, 1 changed, 1 revoked"
-	if got := configChanges(before, after); got != want {
-		t.Fatalf("audit summary = %q, want %q", got, want)
-	}
+	require.Equal(t, want, configChanges(before, after), "audit summary")
 	same := *after
 	same.LAN = after.Clone().LAN
-	if got := configChanges(after, &same); got != "no changes" {
-		t.Fatalf("unchanged consent and WAN exclusions reported as %q", got)
-	}
-	if got := configChanges(nil, &model.Config{LAN: model.LAN{
+	require.Equal(t, "no changes", configChanges(after, &same), "unchanged consent and WAN exclusions")
+	require.Equal(t, "first start; LAN confirmations: 1 granted, 0 changed, 0 revoked", configChanges(nil, &model.Config{LAN: model.LAN{
 		ConfirmedLANs: map[string]string{"private-added": a},
-	}}); got != "first start; LAN confirmations: 1 granted, 0 changed, 0 revoked" {
-		t.Fatalf("initial confirmation reported as %q", got)
-	}
-	if got := configChanges(&model.Config{}, &model.Config{LAN: model.LAN{
+	}}), "initial confirmation")
+	require.Equal(t, "no changes", configChanges(&model.Config{}, &model.Config{LAN: model.LAN{
 		ConfirmedLANs: map[string]string{}, AdditionalWANs: []string{},
-	}}); got != "no changes" {
-		t.Fatalf("empty consent and WAN exclusions reported as %q", got)
-	}
+	}}), "empty consent and WAN exclusions")
 }
 
 func TestConfigChangesSubscriptionOrder(t *testing.T) {
 	before := &model.Config{}
 	after := &model.Config{Subscriptions: []model.Subscription{}}
-	if got := configChanges(before, after); got != "no changes" {
-		t.Fatalf("empty subscriptions reported as %q", got)
-	}
+	require.Equal(t, "no changes", configChanges(before, after), "empty subscriptions")
 	before.Subscriptions = []model.Subscription{{ManualBackups: []string{"a", "b"}}}
 	after.Subscriptions = []model.Subscription{{ManualBackups: []string{"b", "a"}}}
-	if got := configChanges(before, after); got != "subscriptions changed" {
-		t.Fatalf("reorder reported as %q", got)
-	}
+	require.Equal(t, "subscriptions changed", configChanges(before, after), "reorder")
 }
 
 func TestConfigChangesFirewallBackend(t *testing.T) {
@@ -63,9 +53,7 @@ func TestConfigChangesFirewallBackend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := &model.Config{Firewall: model.Firewall{Backend: tc.from}}
 			next := &model.Config{Firewall: model.Firewall{Backend: tc.to}}
-			if details := configChanges(prev, next); details != tc.want {
-				t.Errorf("audit summary = %q, want %q", details, tc.want)
-			}
+			assert.Equal(t, tc.want, configChanges(prev, next), "audit summary")
 		})
 	}
 }
@@ -81,9 +69,7 @@ func TestConfigChangesJournalLevel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := &model.Config{System: model.System{LogLevel: tc.from}}
 			next := &model.Config{System: model.System{LogLevel: tc.to}}
-			if details := configChanges(prev, next); details != tc.want {
-				t.Errorf("audit summary = %q, want %q", details, tc.want)
-			}
+			assert.Equal(t, tc.want, configChanges(prev, next), "audit summary")
 		})
 	}
 }
@@ -95,7 +81,5 @@ func TestConfigChangesInterceptionBypass(t *testing.T) {
 	}}}
 	next := &model.Config{InterceptionBypass: cfg.Clone().InterceptionBypass}
 	next.InterceptionBypass[0].Enabled = false
-	if got := configChanges(cfg, next); got != "interception bypass changed" {
-		t.Fatalf("audit summary = %q", got)
-	}
+	require.Equal(t, "interception bypass changed", configChanges(cfg, next), "audit summary")
 }

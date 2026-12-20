@@ -15,6 +15,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type blockingHealthRunner struct {
@@ -75,9 +77,7 @@ func buildScopeTableJSON(t *testing.T, plan netfilter.Plan) []byte {
 	} else {
 		err = fw.InstallOpenWrtScope(t.Context(), plan)
 	}
-	if err != nil {
-		t.Fatalf("render OpenWrt scope batch: %v", err)
-	}
+	require.NoError(t, err, "render OpenWrt scope batch")
 
 	type object = map[string]any
 	dump := []object{
@@ -93,9 +93,8 @@ func buildScopeTableJSON(t *testing.T, plan netfilter.Plan) []byte {
 		case strings.HasPrefix(trimmed, "type ") && currentChain != "":
 			var kind, hook string
 			var prio int
-			if _, err := fmt.Sscanf(trimmed, "type %s hook %s priority %d;", &kind, &hook, &prio); err != nil {
-				t.Fatalf("parse chain header %q: %v", trimmed, err)
-			}
+			_, err := fmt.Sscanf(trimmed, "type %s hook %s priority %d;", &kind, &hook, &prio)
+			require.NoError(t, err, "parse chain header %q", trimmed)
 			dump = append(dump, object{"chain": object{
 				"family": "ip", "table": "keenproxy_scope", "name": currentChain,
 				"hook": hook, "type": kind, "prio": prio, "policy": "accept",
@@ -106,9 +105,7 @@ func buildScopeTableJSON(t *testing.T, plan netfilter.Plan) []byte {
 				continue
 			}
 			comment, err := strconv.Unquote(quoted)
-			if err != nil {
-				t.Fatalf("unquote rule comment %q: %v", quoted, err)
-			}
+			require.NoError(t, err, "unquote rule comment %q", quoted)
 			dump = append(dump, object{"rule": object{
 				"family": "ip", "table": "keenproxy_scope", "chain": currentChain,
 				"comment": comment, "expr": []object{{"match": object{}}},
@@ -118,9 +115,7 @@ func buildScopeTableJSON(t *testing.T, plan netfilter.Plan) []byte {
 		}
 	}
 	raw, err := json.Marshal(object{"nftables": dump})
-	if err != nil {
-		t.Fatalf("marshal scope dump: %v", err)
-	}
+	require.NoError(t, err, "marshal scope dump")
 	return raw
 }
 
@@ -172,7 +167,7 @@ func TestStatusDoesNotHoldLockDuringFirewallHealthy(t *testing.T) {
 	select {
 	case <-runner.entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Status did not invoke Firewall.Healthy before deadline")
+		require.FailNow(t, "Status did not invoke Firewall.Healthy before deadline")
 	}
 
 	cfgCh := make(chan *model.Config, 1)
@@ -182,23 +177,20 @@ func TestStatusDoesNotHoldLockDuringFirewallHealthy(t *testing.T) {
 
 	select {
 	case cfg := <-cfgCh:
-		if cfg == nil || cfg.Revision != "rev-1" {
-			t.Fatalf("Config() = %+v, want revision rev-1", cfg)
-		}
+		require.NotNil(t, cfg)
+		require.Equal(t, "rev-1", cfg.Revision)
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("Config() blocked while Firewall.Healthy was running inside Status")
+		require.FailNow(t, "Config() blocked while Firewall.Healthy was running inside Status")
 	}
 
 	release()
 
 	select {
 	case st := <-statusCh:
-		if !st.Firewall || st.ConfigRevision != "rev-1" {
-			t.Fatalf("Status = {Firewall:%t, ConfigRevision:%q}, want {Firewall:true, ConfigRevision:%q}",
-				st.Firewall, st.ConfigRevision, "rev-1")
-		}
+		require.True(t, st.Firewall)
+		require.Equal(t, "rev-1", st.ConfigRevision)
 	case <-time.After(2 * time.Second):
-		t.Fatal("Status did not return after Firewall.Healthy unblocked")
+		require.FailNow(t, "Status did not return after Firewall.Healthy unblocked")
 	}
 }
 
@@ -231,9 +223,7 @@ func TestStatusFirewallSnapshotConsistencyOnConcurrentUpdate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d, applied := scopeProjectionFixtures()
 			dnsSrv := dnsfront.New(dnsfront.Config{Listen: "127.0.0.1:0"})
-			if err := dnsSrv.Start(); err != nil {
-				t.Fatalf("start ephemeral DNS server: %v", err)
-			}
+			require.NoError(t, dnsSrv.Start(), "start ephemeral DNS server")
 			t.Cleanup(func() { _ = dnsSrv.Close() })
 			d.dns = dnsSrv
 			d.cfg = applied
@@ -274,7 +264,7 @@ func TestStatusFirewallSnapshotConsistencyOnConcurrentUpdate(t *testing.T) {
 			select {
 			case <-runner.entered:
 			case <-time.After(2 * time.Second):
-				t.Fatal("Status did not invoke Firewall.Healthy before deadline")
+				require.FailNow(t, "Status did not invoke Firewall.Healthy before deadline")
 			}
 
 			// Mutate daemon state under d.mu while Status is inside Firewall.Healthy.
@@ -289,12 +279,11 @@ func TestStatusFirewallSnapshotConsistencyOnConcurrentUpdate(t *testing.T) {
 
 			select {
 			case st := <-statusCh:
-				if st.ConfigRevision != "applied" || st.Firewall != tc.wantFW || st.OpenWrtScope != tc.wantScope {
-					t.Fatalf("Status = {Rev:%q Firewall:%t Scope:%q}, want {Rev:%q Firewall:%t Scope:%q}",
-						st.ConfigRevision, st.Firewall, st.OpenWrtScope, "applied", tc.wantFW, tc.wantScope)
-				}
+				require.Equal(t, "applied", st.ConfigRevision)
+				require.Equal(t, tc.wantFW, st.Firewall)
+				require.Equal(t, tc.wantScope, st.OpenWrtScope)
 			case <-time.After(2 * time.Second):
-				t.Fatal("Status did not return after Firewall.Healthy unblocked")
+				require.FailNow(t, "Status did not return after Firewall.Healthy unblocked")
 			}
 		})
 	}
@@ -309,12 +298,8 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 		d.opt.Firewall = nil
 
 		st := d.Status(t.Context())
-		if st.Firewall {
-			t.Fatal("Status.Firewall = true, want false when Firewall is nil")
-		}
-		if st.OpenWrtScope != openWrtScopeUnavailable {
-			t.Fatalf("Status.OpenWrtScope = %q, want %q", st.OpenWrtScope, openWrtScopeUnavailable)
-		}
+		require.False(t, st.Firewall, "Status.Firewall should be false when Firewall is nil")
+		require.Equal(t, openWrtScopeUnavailable, st.OpenWrtScope)
 	})
 
 	t.Run("nil firewall runner does not panic and reports false", func(t *testing.T) {
@@ -325,12 +310,8 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 		d.opt.Firewall = &netfilter.Firewall{}
 
 		st := d.Status(t.Context())
-		if st.Firewall {
-			t.Fatal("Status.Firewall = true, want false when Firewall.Run is nil")
-		}
-		if st.OpenWrtScope != openWrtScopeUnavailable {
-			t.Fatalf("Status.OpenWrtScope = %q, want %q", st.OpenWrtScope, openWrtScopeUnavailable)
-		}
+		require.False(t, st.Firewall, "Status.Firewall should be false when Firewall.Run is nil")
+		require.Equal(t, openWrtScopeUnavailable, st.OpenWrtScope)
 	})
 
 	t.Run("inactive plan skips Healthy probe", func(t *testing.T) {
@@ -342,12 +323,8 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 		}
 
 		st := d.Status(t.Context())
-		if st.Firewall {
-			t.Fatal("Status.Firewall = true, want false when plan is inactive")
-		}
-		if runner.callCount() != 0 {
-			t.Fatalf("Healthy probe called %d times, want 0", runner.callCount())
-		}
+		require.False(t, st.Firewall, "Status.Firewall should be false when plan is inactive")
+		require.Zero(t, runner.callCount(), "Healthy probe calls")
 	})
 
 	t.Run("native nft tproxy route checked only when Healthy passes", func(t *testing.T) {
@@ -423,21 +400,15 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 					daemonHooks: daemonHooks{
 						checkTProxyRoute: func(route netfilter.TProxyRoute) (bool, error) {
 							routeChecks++
-							if route != (netfilter.TProxyRoute{Mark: 0x100, Table: 100}) {
-								t.Errorf("route = %+v, want {Mark:0x100 Table:100}", route)
-							}
+							assert.Equal(t, netfilter.TProxyRoute{Mark: 0x100, Table: 100}, route)
 							return tc.routeReady, tc.routeErr
 						},
 					},
 				}
 
 				st := d.Status(t.Context())
-				if st.Firewall != tc.wantFW {
-					t.Fatalf("Status.Firewall = %t, want %t", st.Firewall, tc.wantFW)
-				}
-				if routeChecks != tc.wantRouteChecks {
-					t.Fatalf("route checks = %d, want %d", routeChecks, tc.wantRouteChecks)
-				}
+				require.Equal(t, tc.wantFW, st.Firewall)
+				require.Equal(t, tc.wantRouteChecks, routeChecks)
 			})
 		}
 	})

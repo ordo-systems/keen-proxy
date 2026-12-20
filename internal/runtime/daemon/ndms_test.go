@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
@@ -47,9 +48,7 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	firewall := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), firewall)
 	t.Cleanup(d.shutdown)
-	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600))
 
 	catalog := []NDMSPolicy{{ID: "Policy0", Name: "Selected"}, {ID: "Policy1", Name: "Other"}}
 	snapshot := ndmsSnapshot{}
@@ -59,53 +58,51 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 		t.Helper()
 		for _, dev := range d.Devices() {
 			if dev.MAC == mac {
-				if dev.RoutingSource != source || dev.Mode != mode || (len(name) != 0 && dev.Client != name[0]) {
-					t.Fatalf("device %s: client=%s source=%s mode=%s, want %s %s %s", mac, dev.Client, dev.RoutingSource, dev.Mode, name, source, mode)
+				require.Equal(t, source, dev.RoutingSource, "device %s: %+v", mac, dev)
+				require.Equal(t, mode, dev.Mode, "device %s: %+v", mac, dev)
+				if len(name) != 0 {
+					require.Equal(t, name[0], dev.Client, "device %s: %+v", mac, dev)
 				}
 				return
 			}
 		}
-		t.Fatalf("device %s not found", mac)
+		require.FailNowf(t, "device not found", "device %s not found", mac)
 	}
 	assertStatus := func(state, reason string) {
 		t.Helper()
 		status := d.NDMSPolicy()
-		if status.State != state || status.Reason != reason || status.Policies == nil {
-			t.Fatalf("status=%+v, want %s/%s and an array", status, state, reason)
-		}
+		require.Equal(t, state, status.State, "status=%+v", status)
+		require.Equal(t, reason, status.Reason, "status=%+v", status)
+		require.NotNil(t, status.Policies, "status=%+v, want an array", status)
 	}
 	assertArtifacts := func(excluded ...string) {
 		t.Helper()
-		want := make([]netip.Addr, len(excluded))
-		for i, addr := range excluded {
-			want[i] = netip.MustParseAddr(addr)
-		}
-		if !slices.Equal(d.plan.Excluded, want) {
-			t.Fatalf("firewall exclusions %v, want %v", d.plan.Excluded, want)
+		if len(excluded) == 0 {
+			require.Empty(t, d.plan.Excluded, "firewall exclusions")
+		} else {
+			want := make([]netip.Addr, len(excluded))
+			for i, addr := range excluded {
+				want[i] = netip.MustParseAddr(addr)
+			}
+			require.Equal(t, want, d.plan.Excluded, "firewall exclusions")
 		}
 		for _, addr := range excluded {
-			if !strings.Contains(firewall.restoreInput, "-s "+addr+" ") && !strings.Contains(firewall.restoreInput, "-s "+addr+"/32 ") {
-				t.Fatalf("firewall restore lacks excluded address %s", addr)
-			}
+			require.True(t, strings.Contains(firewall.restoreInput, "-s "+addr+" ") || strings.Contains(firewall.restoreInput, "-s "+addr+"/32 "),
+				"firewall restore lacks excluded address %s", addr)
 		}
 	}
 	assertSplit := func(addr string) {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "clients-split.json"))
-		if err != nil || !strings.Contains(string(raw), `"`+addr+`/32"`) {
-			t.Fatalf("split rule set for %s: %s (%v)", addr, raw, err)
-		}
+		require.NoError(t, err, "split rule set for %s", addr)
+		require.Contains(t, string(raw), `"`+addr+`/32"`, "split rule set for %s", addr)
 	}
 
 	// No positive evidence on startup or Apply, so ordinary subnet routing wins.
 	d.watch(ctx)
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	before, err := d.compileConfigLocked(d.cfg, d.topology, d.ndms.accepted)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	assertStatus("unavailable", ndmsRead)
 	assertDevice(selectedMAC, "network", "")
 	assertArtifacts()
@@ -116,9 +113,8 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	assertStatus("ready", "")
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
 	after, err := d.compileConfigLocked(d.cfg, d.topology, d.ndms.accepted)
-	if err != nil || !bytes.Equal(before.SingBox, after.SingBox) {
-		t.Fatalf("NDMS membership changed the engine configuration: %v", err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, before.SingBox, after.SingBox, "NDMS membership changed the engine configuration")
 	assertDevice(defaultMAC, "ndms", model.ModeOff)
 	assertDevice(unknownMAC, "network", "")
 	assertDevice(manualMAC, "manual", model.ModeFull, "Manual")
@@ -132,16 +128,12 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	assertStatus("stale", ndmsFormat)
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
 	assertArtifacts("192.0.2.2")
-	if firewall.applyCalls != applies {
-		t.Fatalf("malformed response reinstalled the firewall: %d → %d", applies, firewall.applyCalls)
-	}
+	require.Equal(t, applies, firewall.applyCalls, "malformed response reinstalled the firewall")
 	reason = ""
 	snapshot = ndmsSnapshot{policies: catalog[1:], hosts: map[string]string{selectedMAC: ""}}
 	d.watch(ctx)
 	assertStatus("stale", ndmsMissing)
-	if policies := d.NDMSPolicy().Policies; !slices.Equal(policies, catalog[1:]) {
-		t.Fatalf("current catalog should allow choosing a remaining policy: %v", policies)
-	}
+	require.Equal(t, catalog[1:], d.NDMSPolicy().Policies, "current catalog should allow choosing a remaining policy")
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
 	assertArtifacts("192.0.2.2")
 
@@ -151,12 +143,9 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	d.watch(ctx)
 	assertStatus("stale", ndmsRead)
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
-	if !firewall.missing || firewall.applyCalls != applies {
-		t.Fatal("a partial publication must stay detached until the accepted plan is republished")
-	}
-	if err := os.Remove(blocked); err != nil {
-		t.Fatal(err)
-	}
+	require.True(t, firewall.missing, "a partial publication must stay detached until the accepted plan is republished")
+	require.Equal(t, applies, firewall.applyCalls, "a partial publication must stay detached until the accepted plan is republished")
+	require.NoError(t, os.Remove(blocked))
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	assertSplit("192.0.2.1")
 	assertArtifacts("192.0.2.2")
@@ -166,9 +155,7 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	d.watch(ctx)
 	assertStatus("stale", ndmsRead)
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
-	if !firewall.missing {
-		t.Fatal("failed NDMS firewall update did not detach the rejected plan")
-	}
+	require.True(t, firewall.missing, "failed NDMS firewall update did not detach the rejected plan")
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	assertSplit("192.0.2.1")
 	assertArtifacts("192.0.2.2")
@@ -187,12 +174,8 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	draft := d.Config()
 	draft.NDMSPolicy = "Policy1"
 	firewall.applyErrAt = firewall.applyCalls + 1
-	if err := d.Apply(ctx, draft); err == nil {
-		t.Fatal("expected draft apply to fail")
-	}
-	if got := d.Config().NDMSPolicy; got != "Policy0" {
-		t.Fatalf("rejected draft replaced the applied policy: %q", got)
-	}
+	require.Error(t, d.Apply(ctx, draft), "expected draft apply to fail")
+	require.Equal(t, "Policy0", d.Config().NDMSPolicy, "rejected draft replaced the applied policy")
 	assertStatus("ready", "")
 	assertDevice(defaultMAC, "ndms", model.ModeSplit)
 	assertArtifacts("192.0.2.1")
@@ -201,27 +184,21 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	// the retained catalog keeps the selection usable.
 	reason = ndmsRead
 	d.watch(ctx)
-	if err := d.Apply(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, draft))
 	assertStatus("stale", ndmsRead)
 	assertDevice(defaultMAC, "network", "")
 	assertArtifacts()
 	applies = firewall.applyCalls
 	d.watch(ctx)
-	if firewall.applyCalls != applies {
-		t.Fatal("outage duplicated firewall work")
-	}
+	require.Equal(t, applies, firewall.applyCalls, "outage duplicated firewall work")
 	draft = d.Config()
 	draft.NDMSPolicy = ""
-	if err := d.Apply(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, draft))
 	assertDevice(defaultMAC, "network", "")
 	saved, err := configstore.Load(d.opt.ConfigPath)
-	if err != nil || saved.NDMSPolicy != "" || !slices.Equal(saved.Clients, cfg.Clients) {
-		t.Fatalf("NDMS runtime changes were persisted: %v (%v)", saved, err)
-	}
+	require.NoError(t, err)
+	require.Empty(t, saved.NDMSPolicy, "NDMS runtime changes were persisted")
+	require.Equal(t, cfg.Clients, saved.Clients, "NDMS runtime changes were persisted")
 }
 
 func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
@@ -253,9 +230,7 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 		firstIP + " 0x1 0x2 " + firstMAC + " * br0\n" +
 		nextIP + " 0x1 0x2 " + nextMAC + " * br0\n" +
 		emptyIP + " 0x1 0x2 " + emptyMAC + " * br0\n"
-	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600))
 	catalog := []NDMSPolicy{{ID: "Policy0"}, {ID: "Policy1"}, {ID: "Policy2"}, {ID: "Unmapped"}}
 	snapshot := ndmsSnapshot{policies: catalog, hosts: map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: ""}}
 	reason := ""
@@ -268,26 +243,20 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 		t.Helper()
 		before := polls
 		d.watch(ctx)
-		if polls != before+1 {
-			t.Fatalf("watch made %d NDMS reads, want one", polls-before)
-		}
+		require.Equal(t, before+1, polls, "watch NDMS reads")
 	}
 	apply := func(draft *model.Config) {
 		t.Helper()
 		before := polls
-		if err := d.Apply(ctx, draft); err != nil {
-			t.Fatal(err)
-		}
-		if polls != before {
-			t.Fatal("Apply queried NDMS instead of using cached evidence")
-		}
+		require.NoError(t, d.Apply(ctx, draft))
+		require.Equal(t, before, polls, "Apply queried NDMS instead of using cached evidence")
 	}
 	assertClass := func(file, want, other string) {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, file))
-		if err != nil || !bytes.Contains(raw, []byte(`"`+want+`/32"`)) || bytes.Contains(raw, []byte(`"`+other+`/32"`)) {
-			t.Fatalf("%s = %s (%v), want %s and not %s", file, raw, err, want, other)
-		}
+		require.NoError(t, err, "%s", file)
+		require.Contains(t, string(raw), `"`+want+`/32"`, "%s", file)
+		require.NotContains(t, string(raw), `"`+other+`/32"`, "%s", file)
 	}
 	assertExcluded := func(want ...string) {
 		t.Helper()
@@ -295,16 +264,12 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 		for _, addr := range d.plan.Excluded {
 			got = append(got, addr.String())
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("firewall exclusions = %v, want %v", got, want)
-		}
+		require.Equal(t, want, got, "firewall exclusions")
 	}
 	coreConfig := func() []byte {
 		t.Helper()
 		out, err := d.compileConfigLocked(d.cfg, d.topology, d.ndms.accepted)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return out.SingBox
 	}
 
@@ -316,9 +281,8 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 
 	assertInheritanceAudit := func(state string) {
 		t.Helper()
-		if page := d.Journal(journal.Audit).Find(journal.Query{Text: "NDMS subnet inheritance " + state}, nil); len(page.Entries) == 0 {
-			t.Fatalf("audit journal did not report NDMS subnet inheritance %s", state)
-		}
+		page := d.Journal(journal.Audit).Find(journal.Query{Text: "NDMS subnet inheritance " + state}, nil)
+		require.NotEmpty(t, page.Entries, "audit journal did not report NDMS subnet inheritance %s", state)
 	}
 
 	// Applying the preference must reproject the retained raw assignments
@@ -332,11 +296,10 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	assertExcluded()
 	assertClass(firstSet, firstIP, nextIP)
 	assertClass(nextSet, nextIP, firstIP)
-	if devices := d.Devices(); !slices.ContainsFunc(devices, func(dev Device) bool {
+	allDevices := d.Devices()
+	require.True(t, slices.ContainsFunc(allDevices, func(dev Device) bool {
 		return dev.MAC == emptyMAC && dev.RoutingSource == "network"
-	}) {
-		t.Fatalf("unassigned device did not inherit its network: %+v", devices)
-	}
+	}), "unassigned device did not inherit its network: %+v", allDevices)
 
 	reason = ""
 	snapshot.hosts = map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: "Policy2"}
@@ -348,9 +311,7 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	snapshot.hosts = map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: ""}
 	watch()
 	assertExcluded()
-	if status := d.NDMSPolicy(); status.State != "ready" {
-		t.Fatalf("unassigned host left NDMS stale: %+v", status)
-	}
+	require.Equal(t, "ready", d.NDMSPolicy().State, "unassigned host left NDMS stale")
 	inherit = d.Config()
 	inherit.NDMSInheritUnassigned = false
 	apply(inherit)
@@ -362,9 +323,7 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	watch() // Both devices stay Split, but must pick up the other profile's groups.
 	assertClass(firstSet, nextIP, firstIP)
 	assertClass(nextSet, firstIP, nextIP)
-	if !bytes.Equal(coreConfig(), beforeMove) {
-		t.Fatal("runtime profile changes rewrote the engine configuration")
-	}
+	require.Equal(t, beforeMove, coreConfig(), "runtime profile changes rewrote the engine configuration")
 
 	applies := firewall.applyCalls
 	snapshot.hosts = map[string]string{firstMAC: "Policy1", nextMAC: "Policy0", emptyMAC: "Policy2"}
@@ -372,28 +331,24 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	assertExcluded(emptyIP)
 	snapshot = ndmsSnapshot{policies: catalog[:1], hosts: map[string]string{firstMAC: "Policy0"}}
 	watch()
-	if status := d.NDMSPolicy(); status.State != "stale" || status.Reason != ndmsMissing || !slices.Equal(status.Policies, catalog[:1]) {
-		t.Fatalf("partial catalog status = %+v, want stale/%s with remaining policies", status, ndmsMissing)
-	}
+	status := d.NDMSPolicy()
+	require.Equal(t, "stale", status.State, "partial catalog status = %+v", status)
+	require.Equal(t, ndmsMissing, status.Reason, "partial catalog status = %+v", status)
+	require.Equal(t, catalog[:1], status.Policies, "partial catalog status = %+v", status)
 	assertClass(firstSet, nextIP, firstIP)
 	assertClass(nextSet, firstIP, nextIP)
 	assertExcluded(emptyIP)
-	if firewall.applyCalls != applies {
-		t.Fatal("unchanged or rejected projection reinstalled the firewall")
-	}
+	require.Equal(t, applies, firewall.applyCalls, "unchanged or rejected projection reinstalled the firewall")
 
 	draft := d.Config()
 	draft.Groups[0].NDMSProfiles, draft.Groups[1].NDMSProfiles = draft.Groups[1].NDMSProfiles, draft.Groups[0].NDMSProfiles
 	listener := d.dns
 	apply(draft)
-	if listener == nil || d.dns != listener {
-		t.Fatal("changing only NDMS group assignments restarted the DNS listener")
-	}
+	require.NotNil(t, listener, "changing only NDMS group assignments restarted the DNS listener")
+	require.Same(t, listener, d.dns, "changing only NDMS group assignments restarted the DNS listener")
 	assertClass(firstSet, nextIP, firstIP)
 	assertClass(nextSet, firstIP, nextIP)
-	if bytes.Equal(coreConfig(), beforeMove) {
-		t.Fatal("stale discovery prevented the new group assignments from compiling")
-	}
+	require.NotEqual(t, beforeMove, coreConfig(), "stale discovery prevented the new group assignments from compiling")
 
 	reason = ndmsRead
 	watch()
@@ -401,35 +356,28 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	slices.Reverse(draft.NDMSProfiles)
 	draft.Groups[1].NDMSProfiles = []string{"Policy2"}
 	firewall.applyErr, firewall.applyErrAt = errors.New("synthetic firewall failure"), firewall.applyCalls+1
-	if err := d.Apply(ctx, draft); err == nil {
-		t.Fatal("expected scoped draft apply to fail")
-	}
+	require.Error(t, d.Apply(ctx, draft), "expected scoped draft apply to fail")
 	assertClass(firstSet, nextIP, firstIP)
 	assertClass(nextSet, firstIP, nextIP)
 	assertExcluded(emptyIP)
-	if !slices.Equal(d.Config().NDMSProfiles, cfg.NDMSProfiles) {
-		t.Fatal("rejected draft replaced the original profile order")
-	}
+	require.Equal(t, cfg.NDMSProfiles, d.Config().NDMSProfiles, "rejected draft replaced the original profile order")
 
 	apply(draft)
 	assertClass(firstSet, emptyIP, nextIP)
 	assertClass(nextSet, firstIP, nextIP)
 	assertExcluded(nextIP)
-	if status := d.NDMSPolicy(); status.State != "stale" || status.Reason != ndmsRead {
-		t.Fatalf("read failure status = %+v, want stale/%s", status, ndmsRead)
-	}
+	status = d.NDMSPolicy()
+	require.Equal(t, "stale", status.State, "read failure status = %+v", status)
+	require.Equal(t, ndmsRead, status.Reason, "read failure status = %+v", status)
 	devices := d.Devices()
-	if len(devices) != 3 {
-		t.Fatalf("expected three devices, got %+v", devices)
-	}
+	require.Len(t, devices, 3, "expected three devices, got %+v", devices)
 	for _, dev := range devices {
 		want := model.ModeSplit
 		if dev.MAC == nextMAC {
 			want = model.ModeOff
 		}
-		if dev.RoutingSource != "ndms" || dev.Mode != want {
-			t.Fatalf("device %s = %s/%s, want ndms/%s", dev.MAC, dev.RoutingSource, dev.Mode, want)
-		}
+		require.Equal(t, "ndms", dev.RoutingSource, "device %s", dev.MAC)
+		require.Equal(t, want, dev.Mode, "device %s", dev.MAC)
 	}
 
 	draft = d.Config()
@@ -452,15 +400,12 @@ func TestNDMSValidCatalogWithoutAcceptedOverlay(t *testing.T) {
 		hosts:    map[string]string{"02:00:00:00:00:01": "Policy1"},
 	}, "")
 	status := d.NDMSPolicy()
-	if status.State != "stale" || status.Reason != ndmsMissing {
-		t.Fatalf("status = %+v, want stale/%s", status, ndmsMissing)
-	}
-	if !slices.Equal(status.Policies, []NDMSPolicy{{ID: "Policy1", Name: "Other"}}) {
-		t.Fatalf("catalog = %+v", status.Policies)
-	}
-	if got, changed := d.ndms.candidate(cfg); len(got.profiles) != 0 || changed {
-		t.Fatalf("a missing selection must not inherit another overlay: %+v", got)
-	}
+	require.Equal(t, "stale", status.State, "status = %+v", status)
+	require.Equal(t, ndmsMissing, status.Reason, "status = %+v", status)
+	require.Equal(t, []NDMSPolicy{{ID: "Policy1", Name: "Other"}}, status.Policies, "catalog")
+	got, changed := d.ndms.candidate(cfg)
+	require.Empty(t, got.profiles, "a missing selection must not inherit another overlay: %+v", got)
+	require.False(t, changed, "a missing selection must not inherit another overlay: %+v", got)
 }
 
 // TestDevicesPinnedIdentityKeepsNDMSPolicyOnAmbiguousBindings checks that
@@ -495,15 +440,17 @@ func TestDevicesPinnedIdentityKeepsNDMSPolicyOnAmbiguousBindings(t *testing.T) {
 	for _, dev := range d.Devices() {
 		got[dev.MAC] = dev
 	}
-	if dev := got["02:00:00:00:00:01"]; dev.RoutingSource != "ndms" || dev.Mode != model.ModeSplit || dev.Client != "Pinned" {
-		t.Fatalf("pinned identity should keep NDMS Split despite the conflict: %+v", dev)
-	}
-	if dev := got["02:00:00:00:00:02"]; dev.RoutingSource != "network" || dev.Mode != model.ModeInherit {
-		t.Fatalf("learned NDMS Split must stay suppressed on a conflict: %+v", dev)
-	}
-	if dev := got["02:00:00:00:00:03"]; dev.RoutingSource != "ndms" || dev.Mode != model.ModeSplit || dev.Client != "Named" {
-		t.Fatalf("named identity should follow NDMS: %+v", dev)
-	}
+	pinned := got["02:00:00:00:00:01"]
+	require.Equal(t, "ndms", pinned.RoutingSource, "pinned identity should keep NDMS Split despite the conflict: %+v", pinned)
+	require.Equal(t, model.ModeSplit, pinned.Mode, "pinned identity should keep NDMS Split despite the conflict: %+v", pinned)
+	require.Equal(t, "Pinned", pinned.Client, "pinned identity should keep NDMS Split despite the conflict: %+v", pinned)
+	learned := got["02:00:00:00:00:02"]
+	require.Equal(t, "network", learned.RoutingSource, "learned NDMS Split must stay suppressed on a conflict: %+v", learned)
+	require.Equal(t, model.ModeInherit, learned.Mode, "learned NDMS Split must stay suppressed on a conflict: %+v", learned)
+	named := got["02:00:00:00:00:03"]
+	require.Equal(t, "ndms", named.RoutingSource, "named identity should follow NDMS: %+v", named)
+	require.Equal(t, model.ModeSplit, named.Mode, "named identity should follow NDMS: %+v", named)
+	require.Equal(t, "Named", named.Client, "named identity should follow NDMS: %+v", named)
 }
 
 // TestDevicesProjectPinnedNDMSPolicyWithoutNeighbor guards the panel contract:
@@ -549,41 +496,34 @@ func TestDevicesProjectPinnedNDMSPolicyWithoutNeighbor(t *testing.T) {
 		got[dev.MAC] = append(got[dev.MAC], dev)
 	}
 	for _, mac := range []string{splitMAC, offMAC, seenMAC} {
-		if len(got[mac]) != 1 {
-			t.Fatalf("%s rows = %+v, want exactly one", mac, got[mac])
-		}
+		require.Len(t, got[mac], 1, "%s rows = %+v", mac, got[mac])
 	}
 	split := got[splitMAC][0]
-	if split.IP != "192.0.2.10" || split.Client != "Split" || split.Mode != model.ModeSplit || split.RoutingSource != "ndms" ||
-		split.Online == nil || *split.Online || split.Hostname != "" {
-		t.Fatalf("pinned Split projection = %+v", split)
-	}
+	require.Equal(t, "192.0.2.10", split.IP, "pinned Split projection = %+v", split)
+	require.Equal(t, "Split", split.Client, "pinned Split projection = %+v", split)
+	require.Equal(t, model.ModeSplit, split.Mode, "pinned Split projection = %+v", split)
+	require.Equal(t, "ndms", split.RoutingSource, "pinned Split projection = %+v", split)
+	require.NotNil(t, split.Online, "pinned Split projection = %+v", split)
+	require.False(t, *split.Online, "pinned Split projection = %+v", split)
+	require.Empty(t, split.Hostname, "pinned Split projection = %+v", split)
 	raw, err := json.Marshal(split)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"online":false`)) || !bytes.Contains(raw, []byte(`"ip":"192.0.2.10"`)) {
-		t.Fatalf("pinned projection JSON = %s", raw)
-	}
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"online":false`, "pinned projection JSON")
+	require.Contains(t, string(raw), `"ip":"192.0.2.10"`, "pinned projection JSON")
 	off := got[offMAC][0]
-	if off.IP != "192.0.2.11" || off.Mode != model.ModeOff || off.RoutingSource != "ndms" || off.Online == nil || *off.Online {
-		t.Fatalf("pinned Off projection = %+v", off)
-	}
+	require.Equal(t, "192.0.2.11", off.IP, "pinned Off projection = %+v", off)
+	require.Equal(t, model.ModeOff, off.Mode, "pinned Off projection = %+v", off)
+	require.Equal(t, "ndms", off.RoutingSource, "pinned Off projection = %+v", off)
+	require.NotNil(t, off.Online, "pinned Off projection = %+v", off)
+	require.False(t, *off.Online, "pinned Off projection = %+v", off)
 	seen := got[seenMAC][0]
-	if seen.Online != nil || seen.IP != seenIP || seen.Mode != model.ModeSplit || seen.RoutingSource != "ndms" {
-		t.Fatalf("observed row must keep discovery semantics: %+v", seen)
-	}
+	require.Nil(t, seen.Online, "observed row must keep discovery semantics: %+v", seen)
+	require.Equal(t, seenIP, seen.IP, "observed row must keep discovery semantics: %+v", seen)
+	require.Equal(t, model.ModeSplit, seen.Mode, "observed row must keep discovery semantics: %+v", seen)
+	require.Equal(t, "ndms", seen.RoutingSource, "observed row must keep discovery semantics: %+v", seen)
 	raw, err = json.Marshal(seen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte(`"online"`)) {
-		t.Fatalf("observed row must omit online: %s", raw)
-	}
-	if _, ok := got[manualMAC]; ok {
-		t.Fatalf("explicit override must not gain a synthetic row: %+v", got[manualMAC])
-	}
-	if _, ok := got[unknownMAC]; ok {
-		t.Fatalf("MAC outside the accepted overlay must not gain a synthetic row: %+v", got[unknownMAC])
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), `"online"`, "observed row must omit online")
+	require.NotContains(t, got, manualMAC, "explicit override must not gain a synthetic row")
+	require.NotContains(t, got, unknownMAC, "MAC outside the accepted overlay must not gain a synthetic row")
 }

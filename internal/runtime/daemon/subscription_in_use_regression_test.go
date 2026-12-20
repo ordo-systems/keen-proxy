@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 // The split-network and off-client cases characterize current reference
@@ -83,9 +84,7 @@ func TestSubscriptionInUseReferences(t *testing.T) {
 			d := &Daemon{cfg: &tt.cfg}
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if got := d.subscriptionInUseLocked(feed); got != tt.want {
-				t.Errorf("subscription in use = %t, want %t", got, tt.want)
-			}
+			assert.Equal(t, tt.want, d.subscriptionInUseLocked(feed), "subscription in use")
 		})
 	}
 }

@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -11,6 +10,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeRoutePreflightPreservesActiveDependencies(t *testing.T) {
@@ -34,9 +35,7 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	cfg.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(port))
 	path := writeSavedConfig(t, cfg)
 	saved, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	runner := &nativeLifecycleRunner{watchdogRunner: watchdogRunner{missing: true}, dnsPort: port}
 	d := newMemoryDaemon(t, path, runner)
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
@@ -48,9 +47,11 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
 	before := d.FirewallStatus(ctx)
-	if blocked != nil || err != nil || before.State != "active" || before.Backend != from || before.Generation == nil {
-		t.Fatalf("start %s: blocked=%t error=%v status=%+v", from, blocked != nil, err, before)
-	}
+	require.Nil(t, blocked, "start %s blocked", from)
+	require.NoError(t, err, "start %s", from)
+	require.Equal(t, "active", before.State)
+	require.Equal(t, from, before.Backend)
+	require.NotNil(t, before.Generation)
 	core, dns := d.eng.Generation(), d.Status(ctx).DNS
 	dnsListener := d.dns
 	nftCommits, legacyApplies := runner.nftCommits, runner.applyCalls
@@ -66,9 +67,7 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	checks, acquisitions, saves := 0, 0, 0
 	d.preflightTProxyRoute = func(route netfilter.TProxyRoute) error {
 		checks++
-		if route != want {
-			t.Errorf("checked policy route = %+v, want %+v", route, want)
-		}
+		assert.Equal(t, want, route, "checked policy route")
 		return failure
 	}
 	d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
@@ -77,20 +76,26 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	}
 	d.saveConfig = func(string, *model.Config) error { saves++; return nil }
 	err = d.Apply(ctx, next)
-	if !errors.Is(err, failure) {
-		t.Errorf("Apply error = %v, want conflict", err)
-	}
-	if checks != 1 || acquisitions != 0 || saves != 0 {
-		t.Errorf("policy checks=%d acquisitions=%d saves=%d, want 1/0/0", checks, acquisitions, saves)
-	}
+	assert.ErrorIs(t, err, failure, "Apply error")
+	assert.Equal(t, 1, checks, "policy checks")
+	assert.Zero(t, acquisitions, "policy acquisitions")
+	assert.Zero(t, saves, "config saves")
 	got := d.FirewallStatus(ctx)
-	if got.State != "active" || got.Backend != from || got.Generation == nil || *got.Generation != *before.Generation ||
-		runner.installed != installed || runner.missing != missing || runner.applyCalls != legacyApplies || runner.nftCommits != nftCommits ||
-		d.eng.Generation() != core || d.dns != dnsListener || d.Status(ctx).DNS != dns || d.Config().Revision != next.Revision {
-		t.Errorf("route rejection disturbed active runtime: status=%+v legacy applies=%d nft commits=%d core generations=%v/%v",
-			got, runner.applyCalls, runner.nftCommits, core, d.eng.Generation())
+	assert.Equal(t, "active", got.State, "route rejection disturbed active runtime")
+	assert.Equal(t, from, got.Backend)
+	if assert.NotNil(t, got.Generation) {
+		assert.Equal(t, *before.Generation, *got.Generation)
 	}
-	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, saved) {
-		t.Errorf("rejected migration changed saved configuration: %v", err)
+	assert.Equal(t, installed, runner.installed)
+	assert.Equal(t, missing, runner.missing)
+	assert.Equal(t, legacyApplies, runner.applyCalls)
+	assert.Equal(t, nftCommits, runner.nftCommits)
+	assert.Equal(t, core, d.eng.Generation())
+	assert.Same(t, dnsListener, d.dns)
+	assert.Equal(t, dns, d.Status(ctx).DNS)
+	assert.Equal(t, next.Revision, d.Config().Revision)
+	raw, err := os.ReadFile(path)
+	if assert.NoError(t, err, "read saved configuration") {
+		assert.Equal(t, saved, raw, "rejected migration changed saved configuration")
 	}
 }

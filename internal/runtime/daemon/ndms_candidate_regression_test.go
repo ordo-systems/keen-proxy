@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"maps"
-	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -171,19 +173,15 @@ func TestNDMSCandidateProjection(t *testing.T) {
 			d.mu.Lock()
 			got, changed := d.runtimeNDMSCandidateLocked(cfg)
 			d.mu.Unlock()
-			if changed != tc.changed || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("candidate = (%+v, %t), want (%+v, %t)", got, changed, tc.want, tc.changed)
-			}
-			if !reflect.DeepEqual(d.ndms, before) || !slices.Equal(cfg.NDMSProfiles, profileOrder) {
-				t.Fatal("candidate modified cached state or configured profile order before Apply")
-			}
+			require.Equal(t, tc.changed, changed, "candidate changed")
+			require.Equal(t, tc.want, got, "candidate")
+			require.Equal(t, before, d.ndms, "candidate modified cached state before Apply")
+			require.Equal(t, profileOrder, cfg.NDMSProfiles, "candidate modified configured profile order before Apply")
 			wantStatus := NDMSPolicyStatus{State: tc.status, Reason: tc.reason, Policies: before.latest.policies}
 			if wantStatus.Policies == nil {
 				wantStatus.Policies = []NDMSPolicy{}
 			}
-			if status := d.NDMSPolicy(); !reflect.DeepEqual(status, wantStatus) {
-				t.Errorf("policy status = %+v, want %+v", status, wantStatus)
-			}
+			assert.Equal(t, wantStatus, d.NDMSPolicy(), "policy status")
 			assertNDMSCandidateMapSource(t, "profiles", got.profiles, d.ndms.accepted.profiles, nil, true, tc.profilesFrom)
 			assertNDMSCandidateMapSource(t, "hosts", got.hosts, d.ndms.accepted.hosts, d.ndms.latest.hosts, "probe", tc.hostsFrom)
 			assertNDMSCandidateMapSource(t, "members", got.members, d.ndms.accepted.members, nil, "probe", tc.membersFrom)
@@ -201,7 +199,6 @@ func assertNDMSCandidateMapSource[V comparable](t *testing.T, name string, got, 
 	}
 	_, sharesAccepted := accepted[probe]
 	_, sharesLatest := latest[probe]
-	if sharesAccepted != (want == "accepted") || sharesLatest != (want == "latest") {
-		t.Errorf("%s shares accepted=%t, latest=%t; want %q", name, sharesAccepted, sharesLatest, want)
-	}
+	assert.Equal(t, want == "accepted", sharesAccepted, "%s shares accepted (want %q)", name, want)
+	assert.Equal(t, want == "latest", sharesLatest, "%s shares latest (want %q)", name, want)
 }

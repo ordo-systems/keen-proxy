@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeSRSRuleCountPruningAtLimit(t *testing.T) {
@@ -27,29 +28,17 @@ func TestNativeSRSRuleCountPruningAtLimit(t *testing.T) {
 	wantAtLimit := maps.Clone(d.nativeSRSRuleCounts)
 
 	older, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "first.example", "second.example", "third.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	wantAtLimit[older] = 3
-	if !maps.Equal(d.nativeSRSRuleCounts, wantAtLimit) {
-		t.Errorf("staging at the limit changed cached counts: got %d entries, want %d", len(d.nativeSRSRuleCounts), len(wantAtLimit))
-	}
+	assert.Equal(t, wantAtLimit, d.nativeSRSRuleCounts, "staging at the limit changed cached counts")
 
 	newest, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "newest.example"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := map[string]int{active: 2, newest: 1}; !maps.Equal(d.nativeSRSRuleCounts, want) {
-		t.Errorf("staging above the limit kept the wrong counts: got %v, want %v", d.nativeSRSRuleCounts, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{active: 2, newest: 1}, d.nativeSRSRuleCounts, "staging above the limit kept the wrong counts")
 	// Evicting a staged count must not remove the binary from backup access.
 	blob, err := d.OpenNativeSRS(older)
-	if err != nil {
-		t.Fatalf("pruning a count removed its staged asset: %v", err)
-	}
-	if err := blob.Close(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err, "pruning a count removed its staged asset")
+	require.NoError(t, blob.Close())
 }
 
 func TestNativeSRSRuleCountPruningAfterRejectedCandidate(t *testing.T) {
@@ -69,9 +58,7 @@ func TestNativeSRSRuleCountPruningAfterRejectedCandidate(t *testing.T) {
 	}
 	d.nativeSRSRuleCounts[active] = 1
 	d.nativeSRSRuleCounts[missing] = 0
-	if err := os.WriteFile(model.NativeRuleSetPath(d.nativeSRSDir, valid), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(model.NativeRuleSetPath(d.nativeSRSDir, valid), data, 0o600))
 	draft := &model.Config{NativeRuleSets: []model.NativeRuleSet{
 		{ID: "valid", Name: "Valid", Digest: valid},
 		{ID: "missing", Name: "Missing", Digest: missing},
@@ -80,16 +67,14 @@ func TestNativeSRSRuleCountPruningAfterRejectedCandidate(t *testing.T) {
 	d.mu.Lock()
 	err := d.checkNativeSRS(draft)
 	d.mu.Unlock()
-	if !errors.Is(err, ErrNativeSRSMissing) {
-		t.Fatalf("candidate with a missing asset returned %v, want ErrNativeSRSMissing", err)
-	}
+	require.ErrorIs(t, err, ErrNativeSRSMissing, "candidate with a missing asset")
 	// The draft count is not exposed by status until activation. Check the
 	// cache to distinguish retained counts from absent or zero-value entries.
-	if want := map[string]int{active: 1, valid: 2}; !maps.Equal(d.nativeSRSRuleCounts, want) {
-		t.Errorf("candidate pruning kept the wrong counts: got %v, want %v", d.nativeSRSRuleCounts, want)
-	}
-	if status := d.NativeSRSStatuses(); len(status) != 1 || status[0].ActiveDigest != active || status[0].ActiveRuleCount != 1 {
-		t.Errorf("candidate pruning changed the active rule-count status: %+v", status)
+	assert.Equal(t, map[string]int{active: 1, valid: 2}, d.nativeSRSRuleCounts, "candidate pruning kept the wrong counts")
+	status := d.NativeSRSStatuses()
+	if assert.Len(t, status, 1, "candidate pruning changed the active rule-count status: %+v", status) {
+		assert.Equal(t, active, status[0].ActiveDigest, "candidate pruning changed the active rule-count status: %+v", status)
+		assert.Equal(t, 1, status[0].ActiveRuleCount, "candidate pruning changed the active rule-count status: %+v", status)
 	}
 }
 

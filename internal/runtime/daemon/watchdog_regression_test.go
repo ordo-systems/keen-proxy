@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +18,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWatchdogDropsDiscoveryCanceledBeforeReconciliation(t *testing.T) {
@@ -56,14 +57,12 @@ func TestWatchdogDropsDiscoveryCanceledBeforeReconciliation(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("canceled watchdog did not return after releasing the management lock")
+		require.FailNow(t, "canceled watchdog did not return after releasing the management lock")
 	}
-	if !polledWhileLocked {
-		t.Fatal("management lock prevented NDMS discovery")
-	}
-	if status := d.NDMSPolicy(); status.State != "ready" || !slices.Equal(status.Policies, accepted) {
-		t.Fatalf("canceled discovery replaced the previous catalog: %+v", status)
-	}
+	require.True(t, polledWhileLocked, "management lock prevented NDMS discovery")
+	status := d.NDMSPolicy()
+	require.Equal(t, "ready", status.State, "canceled discovery replaced the previous catalog: %+v", status)
+	require.Equal(t, accepted, status.Policies, "canceled discovery replaced the previous catalog: %+v", status)
 }
 
 func TestWatchdogKeepsDiscoveryDuringManagementOnlyCleanup(t *testing.T) {
@@ -79,20 +78,17 @@ func TestWatchdogKeepsDiscoveryDuringManagementOnlyCleanup(t *testing.T) {
 	var ready int
 	d.opt.OnStartupBlocked = func() {
 		ready++
-		if !runner.missing {
-			t.Error("management readiness preceded removal of stale interception")
-		}
+		assert.True(t, runner.missing, "management readiness preceded removal of stale interception")
 	}
 	d.watch(t.Context())
 	d.watch(t.Context())
 
-	if status := d.NDMSPolicy(); status.State != "ready" || !slices.Equal(status.Policies, policies) {
-		t.Fatalf("management-only watchdog did not publish discovery: %+v", status)
-	}
-	if ready != 1 || runner.applyCalls != 0 || !runner.missing {
-		t.Fatalf("management-only cleanup did not remove interception once: ready=%d restores=%d missing=%t",
-			ready, runner.applyCalls, runner.missing)
-	}
+	status := d.NDMSPolicy()
+	require.Equal(t, "ready", status.State, "management-only watchdog did not publish discovery: %+v", status)
+	require.Equal(t, policies, status.Policies, "management-only watchdog did not publish discovery: %+v", status)
+	require.Equal(t, 1, ready, "management-only cleanup did not remove interception once")
+	require.Equal(t, 0, runner.applyCalls, "management-only cleanup did not remove interception once")
+	require.True(t, runner.missing, "management-only cleanup did not remove interception once")
 }
 
 func TestWatchdogRetriesPendingRollbackBeforeActiveTopology(t *testing.T) {
@@ -110,12 +106,9 @@ func TestWatchdogRetriesPendingRollbackBeforeActiveTopology(t *testing.T) {
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
 	d.watch(t.Context())
 	d.watch(t.Context())
-	if !slices.Equal(interfaces, []string{"previous-lan", "previous-lan"}) || runner.applyCalls != 0 {
-		t.Fatalf("watchdog bypassed the pending rollback: topology=%v restores=%d", interfaces, runner.applyCalls)
-	}
-	if count := strings.Count(logs.String(), "msg=\"retry previous configuration\""); count != 2 {
-		t.Fatalf("missing diagnostics for unavailable rollback topology: %s", &logs)
-	}
+	require.Equal(t, []string{"previous-lan", "previous-lan"}, interfaces, "watchdog bypassed the pending rollback")
+	require.Equal(t, 0, runner.applyCalls, "watchdog bypassed the pending rollback")
+	require.Equal(t, 2, strings.Count(logs.String(), "msg=\"retry previous configuration\""), "missing diagnostics for unavailable rollback topology: %s", &logs)
 }
 
 const (
@@ -151,9 +144,7 @@ func watchdogAddressFixture(t *testing.T, withNDMS bool) (*Daemon, *watchdogRunn
 	writeARP := func(ip string) {
 		t.Helper()
 		rows := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 " + watchdogMAC + " * lan0\n"
-		if err := os.WriteFile(d.opt.ARPPath, []byte(rows), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(rows), 0o600))
 	}
 	writeARP(watchdogOriginalIP)
 	d.cfg = cfg
@@ -161,17 +152,12 @@ func watchdogAddressFixture(t *testing.T, withNDMS bool) (*Daemon, *watchdogRunn
 	d.topology.Ingress.Interfaces = []string{"lan0"}
 	d.neighbors = d.readNeighbors(d.topology.Ingress.Interfaces, false)
 	out, err := d.compileLocked(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d.plan, d.planOn = out.Plan, true
-	if _, err := d.eng.ApplyCtx(t.Context(), []byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
-		t.Fatal(err)
-	}
+	_, err = d.eng.ApplyCtx(t.Context(), []byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`))
+	require.NoError(t, err)
 	d.publishClientsLocked(time.Now())
-	if got := d.clientName(netip.MustParseAddr(watchdogOriginalIP)); got != watchdogClientName {
-		t.Fatalf("initial journal attribution = %q, want %q", got, watchdogClientName)
-	}
+	require.Equal(t, watchdogClientName, d.clientName(netip.MustParseAddr(watchdogOriginalIP)), "initial journal attribution")
 	// Force construction (not compilation) to reject the candidate without
 	// disturbing the active core or starting its wildcard listeners.
 	d.cfg.Connections[0].Outbound["type"] = "invalid-test-outbound"
@@ -194,51 +180,42 @@ func TestWatchdogInstallsOrdinaryAddressUpdateDespiteCoreRejection(t *testing.T)
 	writeARP(after)
 	runner.onRestore = func(context.Context) {
 		raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "clients-split.json"))
-		if err != nil || !bytes.Contains(raw, []byte(after+"/32")) || bytes.Contains(raw, []byte(before+"/32")) {
-			t.Errorf("restore preceded publication of the moved address: %s (%v)", raw, err)
+		if assert.NoError(t, err, "restore preceded publication of the moved address") {
+			assert.Contains(t, string(raw), after+"/32", "restore preceded publication of the moved address")
+			assert.NotContains(t, string(raw), before+"/32", "restore preceded publication of the moved address")
 		}
 		entries := d.Journal(journal.Audit).Find(journal.Query{Filters: map[string]string{"target": "clients"}}, nil).Entries
-		if len(entries) != 1 || entries[0].Actor != "watchdog" ||
-			!strings.Contains(entries[0].Details, "added: "+after) {
-			t.Errorf("restore preceded the ordinary address audit: %+v", entries)
+		if assert.Len(t, entries, 1, "restore preceded the ordinary address audit: %+v", entries) {
+			assert.Equal(t, "watchdog", entries[0].Actor, "restore preceded the ordinary address audit")
+			assert.Contains(t, entries[0].Details, "added: "+after, "restore preceded the ordinary address audit")
 		}
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	if runner.applyCalls != applies+1 || !strings.Contains(runner.restoreInput, "-s "+after+"/32") || runner.missing {
-		t.Fatalf("core rejection prevented ordinary firewall update: applies=%d, missing=%t\n%s",
-			runner.applyCalls-applies, runner.missing, runner.restoreInput)
-	}
-	if d.eng.Generation() != generation {
-		t.Fatal("rejected core replaced the previous generation")
-	}
-	if !strings.Contains(logs.String(), "msg=\"restart sing-box\"") || !strings.Contains(logs.String(), "invalid-test-outbound") {
-		t.Fatalf("watchdog did not diagnose the rejected core: %s", &logs)
-	}
-	if old, moved := d.clientName(netip.MustParseAddr(before)), d.clientName(netip.MustParseAddr(after)); old != "" || moved != watchdogClientName {
-		t.Fatalf("journal attribution did not follow installed address: old=%q moved=%q", old, moved)
-	}
+	require.Equal(t, applies+1, runner.applyCalls, "core rejection prevented ordinary firewall update")
+	require.Contains(t, runner.restoreInput, "-s "+after+"/32", "core rejection prevented ordinary firewall update")
+	require.False(t, runner.missing, "core rejection prevented ordinary firewall update")
+	require.Equal(t, generation, d.eng.Generation(), "rejected core replaced the previous generation")
+	require.Contains(t, logs.String(), "msg=\"restart sing-box\"", "watchdog did not diagnose the rejected core")
+	require.Contains(t, logs.String(), "invalid-test-outbound", "watchdog did not diagnose the rejected core")
+	require.Empty(t, d.clientName(netip.MustParseAddr(before)), "journal attribution did not follow installed address")
+	require.Equal(t, watchdogClientName, d.clientName(netip.MustParseAddr(after)), "journal attribution did not follow installed address")
 	d.watch(t.Context())
-	if runner.applyCalls != applies+1 {
-		t.Fatal("watchdog reinstalled an already published address")
-	}
+	require.Equal(t, applies+1, runner.applyCalls, "watchdog reinstalled an already published address")
 
 	writeARP(before)
 	runner.applyErr = errors.New("synthetic restore failure")
 	logs.Reset()
 	d.watch(t.Context())
-	if runner.applyCalls != applies+2 || runner.missing {
-		t.Fatal("failed ordinary update disturbed the previously installed entry jump")
-	}
-	if !strings.Contains(logs.String(), "msg=\"rule update\"") || !strings.Contains(logs.String(), "synthetic restore failure") {
-		t.Fatalf("firewall failure was not diagnosed: %s", &logs)
-	}
+	require.Equal(t, applies+2, runner.applyCalls, "failed ordinary update disturbed the previously installed entry jump")
+	require.False(t, runner.missing, "failed ordinary update disturbed the previously installed entry jump")
+	require.Contains(t, logs.String(), "msg=\"rule update\"", "firewall failure was not diagnosed")
+	require.Contains(t, logs.String(), "synthetic restore failure", "firewall failure was not diagnosed")
 	runner.applyErr = nil
 	d.watch(t.Context())
-	if runner.applyCalls != applies+3 || !strings.Contains(runner.restoreInput, "-s "+before+"/32") || runner.missing {
-		t.Fatalf("watchdog did not retry the pending firewall with unchanged ARP: applies=%d, missing=%t\n%s",
-			runner.applyCalls-applies, runner.missing, runner.restoreInput)
-	}
+	require.Equal(t, applies+3, runner.applyCalls, "watchdog did not retry the pending firewall with unchanged ARP")
+	require.Contains(t, runner.restoreInput, "-s "+before+"/32", "watchdog did not retry the pending firewall with unchanged ARP")
+	require.False(t, runner.missing, "watchdog did not retry the pending firewall with unchanged ARP")
 
 	writeARP(after)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -247,23 +224,21 @@ func TestWatchdogInstallsOrdinaryAddressUpdateDespiteCoreRejection(t *testing.T)
 	logs.Reset()
 	d.watch(ctx)
 	runner.onRestore = nil
-	if ctx.Err() != context.Canceled || runner.applyCalls != applies+4 {
-		t.Fatal("fixture did not cancel an in-flight restore")
-	}
-	if strings.Contains(logs.String(), "msg=\"rule update\"") {
-		t.Fatalf("canceled restore was reported as a firewall error: %s", &logs)
-	}
+	require.ErrorIs(t, ctx.Err(), context.Canceled, "fixture did not cancel an in-flight restore")
+	require.Equal(t, applies+4, runner.applyCalls, "fixture did not cancel an in-flight restore")
+	require.NotContains(t, logs.String(), "msg=\"rule update\"", "canceled restore was reported as a firewall error")
 
 	// A new ARP change while installation is pending must still use the
 	// verified repair path, not an ordinary install that skips its audit.
 	writeARP(before)
 	d.watch(t.Context())
 	entries := d.Journal(journal.Audit).Find(journal.Query{Filters: map[string]string{"target": "firewall"}}, nil).Entries
-	if runner.applyCalls != applies+5 || runner.missing || !strings.Contains(runner.restoreInput, "-s "+before+"/32") ||
-		len(entries) != 2 || entries[0].Firewall == nil || entries[0].Firewall.Outcome != "restored" {
-		t.Fatalf("ARP change bypassed pending firewall recovery: applies=%d missing=%t audit=%+v",
-			runner.applyCalls-applies, runner.missing, entries)
-	}
+	require.Equal(t, applies+5, runner.applyCalls, "ARP change bypassed pending firewall recovery")
+	require.False(t, runner.missing, "ARP change bypassed pending firewall recovery")
+	require.Contains(t, runner.restoreInput, "-s "+before+"/32", "ARP change bypassed pending firewall recovery")
+	require.Len(t, entries, 2, "ARP change bypassed pending firewall recovery: %+v", entries)
+	require.NotNil(t, entries[0].Firewall, "ARP change bypassed pending firewall recovery: %+v", entries)
+	require.Equal(t, "restored", entries[0].Firewall.Outcome, "ARP change bypassed pending firewall recovery: %+v", entries)
 }
 
 func TestWatchdogRejectsUnsafeNeighborUpdate(t *testing.T) {
@@ -281,24 +256,22 @@ func TestWatchdogRejectsUnsafeNeighborUpdate(t *testing.T) {
 			}
 			generation, applies := d.eng.Generation(), runner.applyCalls
 			d.watch(t.Context())
-			if !runner.missing || runner.applyCalls != applies || d.eng.Generation() != generation {
-				t.Fatalf("unsafe update was not detached with the old core retained: missing=%t applies=%d",
-					runner.missing, runner.applyCalls-applies)
-			}
+			require.True(t, runner.missing, "unsafe update was not detached with the old core retained")
+			require.Equal(t, applies, runner.applyCalls, "unsafe update was not detached with the old core retained")
+			require.Equal(t, generation, d.eng.Generation(), "unsafe update was not detached with the old core retained")
 			if ndms {
-				if got := d.NDMSPolicy(); got.State != "stale" || got.Reason != ndmsRead {
-					t.Fatalf("watchdog promoted the rejected NDMS projection: %+v", got)
-				}
-				if rows := d.Devices(); len(rows) != 1 || rows[0].Mode != model.ModeSplit || rows[0].RoutingSource != "ndms" {
-					t.Fatalf("device view lost the accepted NDMS policy: %+v", rows)
-				}
+				got := d.NDMSPolicy()
+				require.Equal(t, "stale", got.State, "watchdog promoted the rejected NDMS projection: %+v", got)
+				require.Equal(t, ndmsRead, got.Reason, "watchdog promoted the rejected NDMS projection: %+v", got)
+				rows := d.Devices()
+				require.Len(t, rows, 1, "device view lost the accepted NDMS policy: %+v", rows)
+				require.Equal(t, model.ModeSplit, rows[0].Mode, "device view lost the accepted NDMS policy: %+v", rows)
+				require.Equal(t, "ndms", rows[0].RoutingSource, "device view lost the accepted NDMS policy: %+v", rows)
 			}
 			// A firewall-only notification cannot publish rejected dependencies.
 			d.checkFirewallEvent(t.Context(), "netfilter_hook")
-			if !runner.missing || runner.applyCalls != applies {
-				t.Fatalf("firewall-only event reopened interception after %s: missing=%t applies=%d",
-					failure, runner.missing, runner.applyCalls-applies)
-			}
+			require.True(t, runner.missing, "firewall-only event reopened interception after %s", failure)
+			require.Equal(t, applies, runner.applyCalls, "firewall-only event reopened interception after %s", failure)
 		})
 	}
 }
@@ -335,21 +308,15 @@ func TestWatchdogNeighborCoreStageRejectsUnsafeCandidate(t *testing.T) {
 				d.cfg.Clients[0].DirectSourceIPv4 = "192.0.2.78"
 			}
 			accepted, err := d.compileLocked(nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			d.plan = accepted.Plan
 			previous := d.neighbors
 			d.neighbors = watchdogStageNeighbors(watchdogMovedIP)
 			candidate, err := d.compileConfigLocked(d.cfg, d.topology, ndmsRouting{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if candidate.Plan.OpenWrtScope != nil || candidate.Plan.FakeIP != (stage == "FakeIP") ||
-				candidate.InlineClientRules != (stage == "inline") {
-				t.Fatalf("unexpected dependency types: scoped=%t FakeIP=%t inline=%t",
-					candidate.Plan.OpenWrtScope != nil, candidate.Plan.FakeIP, candidate.InlineClientRules)
-			}
+			require.NoError(t, err)
+			require.Nil(t, candidate.Plan.OpenWrtScope, "unexpected dependency types")
+			require.Equal(t, stage == "FakeIP", candidate.Plan.FakeIP, "unexpected dependency types")
+			require.Equal(t, stage == "inline", candidate.InlineClientRules, "unexpected dependency types")
 			if stage == "publication" {
 				blockRuleSetDestination(t, filepath.Join(d.opt.RuleSetDir, "clients-split.json"))
 			}
@@ -359,15 +326,13 @@ func TestWatchdogNeighborCoreStageRejectsUnsafeCandidate(t *testing.T) {
 			d.mu.Lock()
 			proceed := d.applyWatchdogNeighborCoreLocked(t.Context(), candidate, previous, false)
 			d.mu.Unlock()
-			if proceed || !d.dependenciesPending {
-				t.Fatalf("unsafe %s candidate escaped dependency retry: proceed=%t pending=%t", stage, proceed, d.dependenciesPending)
-			}
-			if rows := d.Devices(); len(rows) != 1 || rows[0].IP != watchdogOriginalIP {
-				t.Fatalf("unsafe candidate replaced the accepted neighbor view: %+v", rows)
-			}
-			if runner.applyCalls != 0 || runner.missing != (stage != "inline") {
-				t.Fatalf("wrong interception outcome after %s rejection: restore calls=%d detached=%t", stage, runner.applyCalls, runner.missing)
-			}
+			require.False(t, proceed, "unsafe %s candidate escaped dependency retry", stage)
+			require.True(t, d.dependenciesPending, "unsafe %s candidate escaped dependency retry", stage)
+			rows := d.Devices()
+			require.Len(t, rows, 1, "unsafe candidate replaced the accepted neighbor view: %+v", rows)
+			require.Equal(t, watchdogOriginalIP, rows[0].IP, "unsafe candidate replaced the accepted neighbor view: %+v", rows)
+			require.Equal(t, 0, runner.applyCalls, "wrong interception outcome after %s rejection", stage)
+			require.Equal(t, stage != "inline", runner.missing, "wrong interception outcome after %s rejection", stage)
 		})
 	}
 }
@@ -388,15 +353,14 @@ func TestWatchdogCompileRejectionSchedulesNeighborRetry(t *testing.T) {
 			d.mu.Lock()
 			d.rejectWatchdogNeighborCompileLocked(t.Context(), tc.err)
 			d.mu.Unlock()
-			if !d.neighborUpdatePending {
-				t.Fatal("compile rejection did not schedule an ARP retry")
-			}
+			require.True(t, d.neighborUpdatePending, "compile rejection did not schedule an ARP retry")
 			if tc.wantRestore {
-				if runner.applyCalls != 1 || runner.missing || runner.restoreInput != d.plan.Render() {
-					t.Fatal("budget rejection did not repair the unchanged accepted plan")
-				}
-			} else if runner.applyCalls != 0 || !runner.missing {
-				t.Fatal("ordinary compile rejection unexpectedly restored interception")
+				require.Equal(t, 1, runner.applyCalls, "budget rejection did not repair the unchanged accepted plan")
+				require.False(t, runner.missing, "budget rejection did not repair the unchanged accepted plan")
+				require.Equal(t, d.plan.Render(), runner.restoreInput, "budget rejection did not repair the unchanged accepted plan")
+			} else {
+				require.Equal(t, 0, runner.applyCalls, "ordinary compile rejection unexpectedly restored interception")
+				require.True(t, runner.missing, "ordinary compile rejection unexpectedly restored interception")
 			}
 		})
 	}
@@ -410,37 +374,29 @@ func TestWatchdogNDMSInstallStageRetainsAcceptedPlanOnFailure(t *testing.T) {
 	d.ndms.observe(watchdogNDMSSnapshot("selected"), "")
 	d.ndms.accepted, _ = d.ndms.candidate(d.cfg)
 	accepted, err := d.compileLocked(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d.plan = accepted.Plan
 	previous := d.neighbors
 	d.neighbors = watchdogStageNeighbors(watchdogMovedIP)
 	d.ndms.observe(watchdogNDMSSnapshot(""), "")
 	routing, changed := d.ndms.candidate(d.cfg)
-	if !changed {
-		t.Fatal("fixture did not withdraw the selected device")
-	}
+	require.True(t, changed, "fixture did not withdraw the selected device")
 	candidate, err := d.compileConfigLocked(d.cfg, d.topology, routing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.publishCompiledLocked(candidate); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, d.publishCompiledLocked(candidate))
 	runner.applyErr = errors.New("synthetic NDMS firewall install failure")
 	d.mu.Lock()
 	d.commitWatchdogNeighborPlanLocked(t.Context(), candidate.Plan, previous, routing, true, true)
 	d.mu.Unlock()
-	if runner.applyCalls != 1 || !runner.missing || !strings.Contains(runner.restoreInput, "-s "+watchdogMovedIP+"/32 -j RETURN") {
-		t.Fatalf("rejected overlay was not attempted then detached: calls=%d detached=%t\n%s",
-			runner.applyCalls, runner.missing, runner.restoreInput)
-	}
-	if d.plan.Render() != accepted.Plan.Render() || !d.planPending || !d.dependenciesPending {
-		t.Fatalf("failed install did not restore the accepted plan for retry: firewall=%t dependencies=%t", d.planPending, d.dependenciesPending)
-	}
-	if rows := d.Devices(); len(rows) != 1 || rows[0].IP != watchdogOriginalIP ||
-		rows[0].RoutingSource != "ndms" || rows[0].Mode != model.ModeSplit {
-		t.Fatalf("failed install promoted the rejected neighbor or NDMS policy: %+v", rows)
-	}
+	require.Equal(t, 1, runner.applyCalls, "rejected overlay was not attempted then detached")
+	require.True(t, runner.missing, "rejected overlay was not attempted then detached")
+	require.Contains(t, runner.restoreInput, "-s "+watchdogMovedIP+"/32 -j RETURN", "rejected overlay was not attempted then detached")
+	require.Equal(t, accepted.Plan.Render(), d.plan.Render(), "failed install did not restore the accepted plan for retry")
+	require.True(t, d.planPending, "failed install did not restore the accepted plan for retry")
+	require.True(t, d.dependenciesPending, "failed install did not restore the accepted plan for retry")
+	rows := d.Devices()
+	require.Len(t, rows, 1, "failed install promoted the rejected neighbor or NDMS policy: %+v", rows)
+	require.Equal(t, watchdogOriginalIP, rows[0].IP, "failed install promoted the rejected neighbor or NDMS policy: %+v", rows)
+	require.Equal(t, "ndms", rows[0].RoutingSource, "failed install promoted the rejected neighbor or NDMS policy: %+v", rows)
+	require.Equal(t, model.ModeSplit, rows[0].Mode, "failed install promoted the rejected neighbor or NDMS policy: %+v", rows)
 }

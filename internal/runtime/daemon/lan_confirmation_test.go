@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyPersistsStrictIngressTransitions(t *testing.T) {
@@ -51,32 +52,24 @@ func TestApplyPersistsStrictIngressTransitions(t *testing.T) {
 			d.mu.Lock()
 			blocked, err := d.startLocked(ctx, d.applyLocked)
 			d.mu.Unlock()
-			if err != nil || blocked != nil {
-				t.Fatalf("startup: blocked=%t error=%v", blocked != nil, err)
-			}
+			require.NoError(t, err, "startup")
+			require.Nil(t, blocked, "startup blocked")
 			draft := d.Config()
 			draft.DNS.FirefoxCanary = !draft.DNS.FirefoxCanary
 			if tc.edit != nil {
 				tc.edit(&draft.LAN)
 			}
 			d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
-				if candidate.LAN.StrictIngress != tc.wantStrict {
-					t.Errorf("topology read got strict_ingress=%t, want %t", candidate.LAN.StrictIngress, tc.wantStrict)
-				}
+				assert.Equal(t, tc.wantStrict, candidate.LAN.StrictIngress, "topology read strict_ingress")
 				return topology.Topology{Ingress: topology.IngressSelection{Interfaces: candidate.LAN.IngressInterfaces()}}, nil
 			}
-			if err := d.Apply(ctx, draft); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, draft))
 			saved, err := configstore.Load(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if draft.LAN.StrictIngress != tc.wantStrict || d.Config().LAN.StrictIngress != tc.wantStrict ||
-				saved.LAN.StrictIngress != tc.wantStrict || draft.Revision != d.Config().Revision {
-				t.Fatalf("noncanonical response/runtime/disk: strict_ingress=%t/%t/%t, want %t",
-					draft.LAN.StrictIngress, d.Config().LAN.StrictIngress, saved.LAN.StrictIngress, tc.wantStrict)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStrict, draft.LAN.StrictIngress, "noncanonical response strict_ingress")
+			require.Equal(t, tc.wantStrict, d.Config().LAN.StrictIngress, "noncanonical runtime strict_ingress")
+			require.Equal(t, tc.wantStrict, saved.LAN.StrictIngress, "noncanonical disk strict_ingress")
+			require.Equal(t, d.Config().Revision, draft.Revision, "noncanonical revision")
 		})
 	}
 }
@@ -106,26 +99,22 @@ func TestApplyNativeToLegacyDoesNotGrantImplicitLANConsent(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("native startup: blocked=%t error=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "native startup")
+	require.Nil(t, blocked, "native startup blocked")
 	d.opt.Firewall.IPTables = availableIPTablesLegacy(t)
 
 	draft := d.Config()
 	draft.Firewall.Backend = model.FirewallBackendIPTables
-	if err := d.Apply(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, draft))
 	persisted, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	lan, ingress, known, _ := d.AppliedIngress()
-	if !draft.LAN.StrictIngress || !persisted.LAN.StrictIngress || !lan.StrictIngress || !known ||
-		len(ingress.Interfaces) != 0 || strings.Contains(runner.restoreInput, "-i br-lan ") {
-		t.Fatalf("migration granted implicit consent: strict response/disk/runtime=%t/%t/%t, ingress=%+v known=%t",
-			draft.LAN.StrictIngress, persisted.LAN.StrictIngress, lan.StrictIngress, ingress, known)
-	}
+	require.True(t, draft.LAN.StrictIngress, "migration granted implicit consent: response strict_ingress")
+	require.True(t, persisted.LAN.StrictIngress, "migration granted implicit consent: disk strict_ingress")
+	require.True(t, lan.StrictIngress, "migration granted implicit consent: runtime strict_ingress")
+	require.True(t, known, "migration granted implicit consent: ingress known")
+	require.Empty(t, ingress.Interfaces, "migration granted implicit consent: ingress=%+v", ingress)
+	require.NotContains(t, runner.restoreInput, "-i br-lan ", "migration granted implicit consent")
 }
 
 func TestNormalizeStrictIngressUsesEffectiveBackend(t *testing.T) {
@@ -133,14 +122,10 @@ func TestNormalizeStrictIngressUsesEffectiveBackend(t *testing.T) {
 	draft := *before
 	draft.Firewall.Backend = model.FirewallBackendIPTables
 	normalizeStrictIngress(&draft, before)
-	if draft.LAN.StrictIngress {
-		t.Fatal("spelling out the default backend latched strict ingress")
-	}
+	require.False(t, draft.LAN.StrictIngress, "spelling out the default backend latched strict ingress")
 	draft.Firewall.Backend = model.FirewallBackendNFTables
 	normalizeStrictIngress(&draft, before)
-	if !draft.LAN.StrictIngress {
-		t.Fatal("switching to a new effective backend did not latch strict ingress")
-	}
+	require.True(t, draft.LAN.StrictIngress, "switching to a new effective backend did not latch strict ingress")
 }
 
 func TestApplyRemovingScopeDoesNotGrantImplicitLANConsent(t *testing.T) {
@@ -168,19 +153,16 @@ func TestApplyRemovingScopeDoesNotGrantImplicitLANConsent(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("scoped startup: blocked=%t error=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "scoped startup")
+	require.NotNil(t, blocked, "scoped startup blocked")
 	draft := d.Config()
 	draft.OpenWrtScope = nil
 	draft.Intercept.Mode = model.InterceptRedirect
-	if err := d.Apply(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, draft))
 	_, ingress, known, _ := d.AppliedIngress()
-	if !draft.LAN.StrictIngress || !known || len(ingress.Interfaces) != 0 {
-		t.Fatalf("scope removal granted implicit consent: strict=%t ingress=%+v known=%t", draft.LAN.StrictIngress, ingress, known)
-	}
+	require.True(t, draft.LAN.StrictIngress, "scope removal granted implicit consent: strict")
+	require.True(t, known, "scope removal granted implicit consent: known")
+	require.Empty(t, ingress.Interfaces, "scope removal granted implicit consent: ingress=%+v", ingress)
 }
 
 func TestLANConfirmationTopologyFailurePreservesAppliedConfig(t *testing.T) {
@@ -192,9 +174,7 @@ func TestLANConfirmationTopologyFailurePreservesAppliedConfig(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, path, runner)
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	applies := runner.applyCalls
 	draft := d.Config()
 	draft.LAN.ConfirmedLANs = map[string]string{"br-lan": strings.Repeat("a", 64)}
@@ -202,17 +182,14 @@ func TestLANConfirmationTopologyFailurePreservesAppliedConfig(t *testing.T) {
 	d.readTopology = func(*model.Config) (topology.Topology, error) {
 		return topology.Topology{}, unavailable
 	}
-	if err := d.Apply(ctx, draft); !errors.Is(err, unavailable) {
-		t.Fatalf("confirmation lost topology error: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(ctx, draft), unavailable, "confirmation lost topology error")
 	saved, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	live := d.Config()
-	if runner.applyCalls != applies || live.Revision != cfg.Revision || len(live.LAN.ConfirmedLANs) != 0 || len(saved.LAN.ConfirmedLANs) != 0 {
-		t.Fatal("failed confirmation changed the firewall, active configuration or saved LAN policy")
-	}
+	require.Equal(t, applies, runner.applyCalls, "failed confirmation changed the firewall")
+	require.Equal(t, cfg.Revision, live.Revision, "failed confirmation changed the active configuration")
+	require.Empty(t, live.LAN.ConfirmedLANs, "failed confirmation changed active LAN policy")
+	require.Empty(t, saved.LAN.ConfirmedLANs, "failed confirmation changed saved LAN policy")
 }
 
 func TestApplyLANConfirmationAdmissionAndRuntimeVeto(t *testing.T) {
@@ -241,77 +218,61 @@ func TestApplyLANConfirmationAdmissionAndRuntimeVeto(t *testing.T) {
 		return top, nil
 	}
 	d.readTopology = readTopology
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 	draft := d.Config()
 	draft.LAN.ConfirmedLANs = map[string]string{"br-lan": obsolete}
 	d.planDetachPending = true // An invalid confirmation must not trigger pending cleanup.
-	if err := d.Apply(ctx, draft); err == nil || !strings.Contains(err.Error(), "confirmation") {
-		t.Fatalf("new stale confirmation accepted: %v", err)
-	}
-	if !d.planDetachPending || runner.missing || runner.applyCalls != 1 || d.Config().Revision != draft.Revision {
-		t.Fatal("stale confirmation changed the current runtime before rejection")
-	}
+	require.ErrorContains(t, d.Apply(ctx, draft), "confirmation", "new stale confirmation accepted")
+	require.True(t, d.planDetachPending, "stale confirmation changed the current runtime before rejection")
+	require.False(t, runner.missing, "stale confirmation changed the current runtime before rejection")
+	require.Equal(t, 1, runner.applyCalls, "stale confirmation changed the current runtime before rejection")
+	require.Equal(t, draft.Revision, d.Config().Revision, "stale confirmation changed the current runtime before rejection")
 	d.planDetachPending = false
 	draft.LAN.ConfirmedLANs["br-lan"] = digest
-	if err := d.Apply(RestrictPanelAccess(ctx), draft); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("token-exempt confirmation returned %v", err)
-	}
+	require.ErrorIs(t, d.Apply(RestrictPanelAccess(ctx), draft), ErrPanelAccess, "token-exempt confirmation")
 	reads := topologyReads
-	if err := d.Apply(ctx, draft); err != nil {
-		t.Fatal(err)
-	}
-	if topologyReads != reads+1 || !draft.LAN.StrictIngress || draft.Revision != d.Config().Revision {
-		t.Fatal("successful Apply did not reuse one snapshot or normalize the response")
-	}
+	require.NoError(t, d.Apply(ctx, draft))
+	require.Equal(t, reads+1, topologyReads, "successful Apply did not reuse one snapshot")
+	require.True(t, draft.LAN.StrictIngress, "successful Apply did not normalize strict_ingress")
+	require.Equal(t, d.Config().Revision, draft.Revision, "successful Apply did not normalize revision")
 	draft.LAN.StrictIngress = false
 	draft.LAN.ConfirmedLANs["br-lan"] = obsolete
 	lan, ingress, known, _ := d.AppliedIngress()
-	if !known || !lan.StrictIngress || lan.ConfirmedLANs["br-lan"] != digest || !slices.Equal(ingress.Interfaces, []string{"br-lan"}) {
-		t.Fatalf("caller changed installed confirmation: %+v; %+v known=%t", lan, ingress, known)
-	}
+	require.True(t, known, "caller changed installed confirmation: known")
+	require.True(t, lan.StrictIngress, "caller changed installed confirmation: %+v", lan)
+	require.Equal(t, digest, lan.ConfirmedLANs["br-lan"], "caller changed installed confirmation: %+v", lan)
+	require.Equal(t, []string{"br-lan"}, ingress.Interfaces, "caller changed installed confirmation: %+v", ingress)
 	lan.ConfirmedLANs["br-lan"] = obsolete
-	if applied := d.Config(); applied.LAN.ConfirmedLANs["br-lan"] != digest {
-		t.Fatal("caller mutated the confirmation through AppliedIngress")
-	}
-	if err := d.Apply(ctx, draft); err == nil || !strings.Contains(err.Error(), "confirmation") {
-		t.Fatalf("mutated stale confirmation accepted: %v", err)
-	}
-	if err := d.Apply(RestrictPanelAccess(ctx), draft); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("token-exempt replacement returned %v", err)
-	}
+	require.Equal(t, digest, d.Config().LAN.ConfirmedLANs["br-lan"], "caller mutated the confirmation through AppliedIngress")
+	require.ErrorContains(t, d.Apply(ctx, draft), "confirmation", "mutated stale confirmation accepted")
+	require.ErrorIs(t, d.Apply(RestrictPanelAccess(ctx), draft), ErrPanelAccess, "token-exempt replacement")
 
 	veto = true
 	d.watch(ctx)
 	checkVeto := func(d *Daemon, runner *watchdogRunner) {
 		t.Helper()
 		lan, got, ok, _ := d.AppliedIngress()
-		if !ok || lan.ConfirmedLANs["br-lan"] != digest || len(got.Interfaces) != 0 ||
-			got.Reason("br-lan") == "" || strings.Contains(runner.restoreInput, "-i br-lan ") {
-			t.Fatalf("stored evidence overrode a fresh veto: %+v (known=%t)", got, ok)
-		}
+		require.True(t, ok, "stored evidence overrode a fresh veto: %+v", got)
+		require.Equal(t, digest, lan.ConfirmedLANs["br-lan"], "stored evidence overrode a fresh veto: %+v", got)
+		require.Empty(t, got.Interfaces, "stored evidence overrode a fresh veto: %+v", got)
+		require.NotEmpty(t, got.Reason("br-lan"), "stored evidence overrode a fresh veto: %+v", got)
+		require.NotContains(t, runner.restoreInput, "-i br-lan ", "stored evidence overrode a fresh veto: %+v", got)
 	}
 	checkVeto(d, runner)
 	draft = d.Config()
 	draft.DNS.FirefoxCanary = !draft.DNS.FirefoxCanary
 	runner.applyErr = errors.New("reject draft")
 	runner.applyErrAt = runner.applyCalls + 1
-	if err := d.Apply(RestrictPanelAccess(ctx), draft); !errors.Is(err, runner.applyErr) {
-		t.Fatalf("dormant evidence prevented unrelated Apply before firewall stage: %v", err)
-	}
+	require.ErrorIs(t, d.Apply(RestrictPanelAccess(ctx), draft), runner.applyErr, "dormant evidence prevented unrelated Apply before firewall stage")
 	checkVeto(d, runner)
 
 	d.shutdown()
 	lan, _, known, _ = d.AppliedIngress()
-	if known || lan.ConfirmedLANs["br-lan"] != digest {
-		t.Fatal("unknown installed state did not return the configured confirmation")
-	}
+	require.False(t, known, "unknown installed state did not return the configured confirmation")
+	require.Equal(t, digest, lan.ConfirmedLANs["br-lan"], "unknown installed state did not return the configured confirmation")
 	lan.ConfirmedLANs["br-lan"] = obsolete
 	lan, _, _, _ = d.AppliedIngress()
-	if lan.ConfirmedLANs["br-lan"] != digest {
-		t.Fatal("unknown installed state exposed the live confirmation map")
-	}
+	require.Equal(t, digest, lan.ConfirmedLANs["br-lan"], "unknown installed state exposed the live confirmation map")
 	restartRunner := &watchdogRunner{}
 	restarted := newMemoryDaemon(t, path, restartRunner)
 	restarted.readTopology = readTopology
@@ -319,15 +280,13 @@ func TestApplyLANConfirmationAdmissionAndRuntimeVeto(t *testing.T) {
 	restarted.mu.Lock()
 	blocked, err := restarted.startLocked(ctx, restarted.applyLocked)
 	restarted.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("restart with dormant confirmation: blocked=%t error=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "restart with dormant confirmation")
+	require.Nil(t, blocked, "restart with dormant confirmation")
 	checkVeto(restarted, restartRunner)
 	draft = restarted.Config()
 	draft.LAN.ConfirmedLANs = nil
 	draft.LAN.StrictIngress = false
-	if err := restarted.Apply(RestrictPanelAccess(ctx), draft); err != nil || !draft.LAN.StrictIngress ||
-		len(restarted.Config().LAN.ConfirmedLANs) != 0 {
-		t.Fatalf("token-exempt revocation was not applied in strict mode: %v", err)
-	}
+	require.NoError(t, restarted.Apply(RestrictPanelAccess(ctx), draft), "token-exempt revocation was not applied in strict mode")
+	require.True(t, draft.LAN.StrictIngress, "token-exempt revocation was not applied in strict mode")
+	require.Empty(t, restarted.Config().LAN.ConfirmedLANs, "token-exempt revocation was not applied in strict mode")
 }

@@ -2,14 +2,13 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -46,14 +45,12 @@ func TestOpenGeoSiteAdmissionPreservesCache(t *testing.T) {
 				cancel()
 			}
 			tags, err := d.PreviewGeoSite(ctx, openGeoSiteFixtureURL)
-			if !errors.Is(err, tt.want) || tags != nil {
-				t.Fatalf("rejected preview = %v, %v; want no tags and %v", tags, err, tt.want)
-			}
+			require.ErrorIs(t, err, tt.want, "rejected preview")
+			require.Nil(t, tags, "rejected preview")
 			d.cfg, d.closed = cfg, false
 			assertOpenGeoSiteTags(t, d)
-			if _, err := file.Stat(); err != nil {
-				t.Fatalf("rejected preview closed the cached file: %v", err)
-			}
+			_, err = file.Stat()
+			require.NoError(t, err, "rejected preview closed the cached file")
 		})
 	}
 }
@@ -64,9 +61,8 @@ func TestOpenGeoSiteCacheExpiryDoesNotSlide(t *testing.T) {
 		d.geoSite.expires = time.Now().Add(time.Second)
 		time.Sleep(time.Second - time.Nanosecond)
 		assertOpenGeoSiteTags(t, d)
-		if _, err := file.Stat(); err != nil {
-			t.Fatalf("fresh preview closed the cached file: %v", err)
-		}
+		_, err := file.Stat()
+		require.NoError(t, err, "fresh preview closed the cached file")
 
 		time.Sleep(time.Nanosecond)
 		assertOpenGeoSiteDownloadFailure(t, d, openGeoSiteFixtureURL)
@@ -87,14 +83,12 @@ func TestOpenGeoSiteDifferentURLFailureEvictsFreshCache(t *testing.T) {
 func TestOpenGeoSiteEvictsBeforeStorageFailure(t *testing.T) {
 	d, file := openGeoSiteFixture(t)
 	dir := filepath.Dir(d.nativeSRSDir)
-	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(dir, []byte("not a directory"), 0o600))
 	tags, err := d.PreviewGeoSite(t.Context(), openGeoSiteOtherURL)
 	var diagnostic NativeSRSDiagnostic
-	if tags != nil || !errors.As(err, &diagnostic) || !strings.Contains(diagnostic.Error(), "download storage") {
-		t.Fatalf("preview with blocked storage = %v, %v; want a storage diagnostic", tags, err)
-	}
+	require.Nil(t, tags, "preview with blocked storage")
+	require.ErrorAs(t, err, &diagnostic, "preview with blocked storage")
+	require.Contains(t, diagnostic.Error(), "download storage", "preview with blocked storage")
 	assertOpenGeoSiteEvicted(t, d, file)
 }
 
@@ -112,32 +106,28 @@ func openGeoSiteFixture(t *testing.T) (*Daemon, *os.File) {
 func assertOpenGeoSiteTags(t *testing.T, d *Daemon) {
 	t.Helper()
 	tags, err := d.PreviewGeoSite(t.Context(), openGeoSiteFixtureURL)
-	if err != nil || !slices.Equal(tags, []string{"fixture"}) {
-		t.Fatalf("preview = %v, %v; want cached fixture tag", tags, err)
-	}
+	require.NoError(t, err, "preview")
+	require.Equal(t, []string{"fixture"}, tags, "preview")
 }
 
 func assertOpenGeoSiteDownloadFailure(t *testing.T, d *Daemon, url string) {
 	t.Helper()
 	tags, err := d.PreviewGeoSite(t.Context(), url)
 	var diagnostic NativeSRSDiagnostic
-	if tags != nil || !errors.As(err, &diagnostic) || !strings.Contains(diagnostic.Error(), "absolute HTTPS URL") {
-		t.Fatalf("preview after cache miss = %v, %v; want a URL diagnostic", tags, err)
-	}
+	require.Nil(t, tags, "preview after cache miss")
+	require.ErrorAs(t, err, &diagnostic, "preview after cache miss")
+	require.Contains(t, diagnostic.Error(), "absolute HTTPS URL", "preview after cache miss")
 	entries, err := os.ReadDir(filepath.Dir(d.nativeSRSDir))
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed download left visible temporary files: %v, %v", entries, err)
-	}
+	require.NoError(t, err, "failed download left visible temporary files")
+	require.Empty(t, entries, "failed download left visible temporary files")
 }
 
 func assertOpenGeoSiteEvicted(t *testing.T, d *Daemon, file *os.File) {
 	t.Helper()
-	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("eviction did not close the cached file: %v", err)
-	}
+	_, err := file.Stat()
+	require.ErrorIs(t, err, os.ErrClosed, "eviction did not close the cached file")
 	// Failed previews must not publish new evidence or erase evidence for the
 	// applied URL, which remains relevant to pending scheduled refreshes.
-	if applied, other := d.geoSiteGeneration(openGeoSiteFixtureURL), d.geoSiteGeneration(openGeoSiteOtherURL); applied != 1 || other != 0 {
-		t.Fatalf("generations after eviction = (%d, %d); want (1, 0)", applied, other)
-	}
+	require.Equal(t, uint64(1), d.geoSiteGeneration(openGeoSiteFixtureURL), "applied generation after eviction")
+	require.Equal(t, uint64(0), d.geoSiteGeneration(openGeoSiteOtherURL), "other generation after eviction")
 }

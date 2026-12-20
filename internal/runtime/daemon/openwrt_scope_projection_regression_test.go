@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
@@ -18,9 +20,7 @@ func TestOpenWrtScopeProjectionPrecedence(t *testing.T) {
 	d.plan.ScopeGuardOnly = true
 	d.apply.rollbackPending = &model.Config{}
 	for _, cfg := range []*model.Config{nil, {}} {
-		if got := projectScopeUnderLock(d, cfg, false); got != "" {
-			t.Errorf("no scope in the supplied snapshot: state = %q, want empty", got)
-		}
+		assert.Empty(t, projectScopeUnderLock(d, cfg, false), "no scope in the supplied snapshot")
 	}
 
 	for _, tc := range []struct {
@@ -82,9 +82,7 @@ func TestOpenWrtScopeProjectionPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d, cfg := scopeProjectionFixtures()
 			tc.change(d, cfg)
-			if got := projectScopeUnderLock(d, cfg, !tc.firewallDown); got != tc.want {
-				t.Fatalf("scope state = %q, want %q", got, tc.want)
-			}
+			require.Equal(t, tc.want, projectScopeUnderLock(d, cfg, !tc.firewallDown), "scope state")
 		})
 	}
 }
@@ -97,15 +95,17 @@ func TestOpenWrtScopeProjectionOwnership(t *testing.T) {
 
 	// Scope equality is by value against the bound DNS policy, not the
 	// unrelated draft, full Config identity, or compiled destination lists.
-	if got := projectScopeUnderLock(d, applied, true); got != "active" {
-		t.Errorf("scope state = %q, want active with equivalent bound scope", got)
-	}
-	if d.plan.OpenWrtScope != plan || d.cfg != draft || d.dnsPolicy != policy ||
-		listeners != [3]*dnsfront.Server{d.dns, d.dnsScoped, d.dnsScopeResolver} ||
-		!reflect.DeepEqual(d.plan, expected.plan) || !reflect.DeepEqual(applied, expectedApplied) ||
-		!reflect.DeepEqual(d.cfg, expected.cfg) || !reflect.DeepEqual(d.dnsPolicy, expected.dnsPolicy) {
-		t.Error("scope projection changed the plan, listeners, or configuration snapshots")
-	}
+	assert.Equal(t, "active", projectScopeUnderLock(d, applied, true), "scope state with equivalent bound scope")
+	assert.Same(t, plan, d.plan.OpenWrtScope, "scope projection changed the plan pointer")
+	assert.Same(t, draft, d.cfg, "scope projection changed the draft pointer")
+	assert.Same(t, policy, d.dnsPolicy, "scope projection changed the policy pointer")
+	assert.Same(t, listeners[0], d.dns, "scope projection changed the DNS listener pointer")
+	assert.Same(t, listeners[1], d.dnsScoped, "scope projection changed the scoped DNS listener pointer")
+	assert.Same(t, listeners[2], d.dnsScopeResolver, "scope projection changed the scope resolver pointer")
+	assert.Equal(t, expected.plan, d.plan, "scope projection changed the plan")
+	assert.Equal(t, expectedApplied, applied, "scope projection changed the applied snapshot")
+	assert.Equal(t, expected.cfg, d.cfg, "scope projection changed the draft snapshot")
+	assert.Equal(t, expected.dnsPolicy, d.dnsPolicy, "scope projection changed the bound DNS policy")
 }
 
 // Keep the plan off and direct sources empty so Status cannot probe the host.
@@ -148,11 +148,9 @@ func TestStatusOpenWrtScopeProjectionConcurrent(t *testing.T) {
 	for range 2 {
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Error(err)
-			}
+			assert.NoError(t, err)
 		case <-ctx.Done():
-			t.Fatal("scope status workers did not finish before the deadline")
+			require.FailNow(t, "scope status workers did not finish before the deadline")
 		}
 	}
 }

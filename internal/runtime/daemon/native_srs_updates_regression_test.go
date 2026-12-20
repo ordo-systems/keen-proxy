@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -31,13 +33,9 @@ func TestNativeSRSUpdatesSchedulesSources(t *testing.T) {
 		sources[6].URL, sources[6].GeoSiteTags = "", ""
 		for i, age := range map[int]time.Duration{0: 24 * time.Hour, 2: 25 * time.Hour, 4: 24*time.Hour - time.Minute, 5: 25 * time.Hour} {
 			path := model.NativeRuleSetPath(d.nativeSRSDir, sources[i].Digest)
-			if err := os.WriteFile(path, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(path, nil, 0o600))
 			mtime := start.Add(-age)
-			if err := os.Chtimes(path, mtime, mtime); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.Chtimes(path, mtime, mtime))
 		}
 		replaced := sources[2]
 		replaced.Name = "Previous generation"
@@ -60,13 +58,12 @@ func TestNativeSRSUpdatesSchedulesSources(t *testing.T) {
 		wantNativeSRSUpdateCheck(t, d, "old", start.Unix())
 		for _, id := range []string{"raw-pending", "catalog-pending"} {
 			pending := wantNativeSRSUpdateCheck(t, d, id, start.Unix())
-			if pending.PendingDigest != "" || pending.Error != "" {
-				t.Fatalf("cached unchanged SRS was not accepted immediately: %+v", pending)
-			}
+			require.Empty(t, pending.PendingDigest, "cached unchanged SRS was not accepted immediately: %+v", pending)
+			require.Empty(t, pending.Error, "cached unchanged SRS was not accepted immediately: %+v", pending)
 		}
-		if got := wantNativeSRSUpdateCheck(t, d, "catalog-backoff", start.Unix()); got.PendingDigest == "" || got.Error != "" {
-			t.Fatalf("failed GeoSite check did not keep its pending digest until the next eligible tick: %+v", got)
-		}
+		backoff := wantNativeSRSUpdateCheck(t, d, "catalog-backoff", start.Unix())
+		require.NotEmpty(t, backoff.PendingDigest, "failed GeoSite check did not keep its pending digest until the next eligible tick: %+v", backoff)
+		require.Empty(t, backoff.Error, "failed GeoSite check did not keep its pending digest until the next eligible tick: %+v", backoff)
 		wantNativeSRSUpdateCheck(t, d, "young", 0)
 		wantNativeSRSUpdateCheck(t, d, "upload", 0)
 
@@ -79,9 +76,9 @@ func TestNativeSRSUpdatesSchedulesSources(t *testing.T) {
 		synctest.Wait()
 		wantNativeSRSUpdateWarnings(t, warnings, "young", "catalog-backoff")
 		wantNativeSRSUpdateCheck(t, d, "young", start.Add(time.Minute).Unix())
-		if got := wantNativeSRSUpdateCheck(t, d, "catalog-backoff", start.Add(time.Minute).Unix()); got.PendingDigest != "" || got.Error == "" {
-			t.Fatalf("eligible GeoSite retry did not replace pending evidence with its current diagnostic: %+v", got)
-		}
+		retried := wantNativeSRSUpdateCheck(t, d, "catalog-backoff", start.Add(time.Minute).Unix())
+		require.Empty(t, retried.PendingDigest, "eligible GeoSite retry did not replace pending evidence with its current diagnostic: %+v", retried)
+		require.NotEmpty(t, retried.Error, "eligible GeoSite retry did not replace pending evidence with its current diagnostic: %+v", retried)
 		wantNativeSRSUpdateCheck(t, d, "already-checked", start.Unix())
 		wantNativeSRSUpdateCheck(t, d, "upload", 0)
 	})
@@ -93,17 +90,13 @@ func TestNativeSRSUpdatesRetries(t *testing.T) {
 		source := &d.cfg.NativeRuleSets[0]
 		source.GeoSiteTags = "present"
 		digest, err := d.StageGeoSite(t.Context(), source.URL, []string{"present"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		source.Digest = digest
 		// The catalog is indexed and the active blob exists, but compiling
 		// the catalog's records now returns a transient read error.
 		at := time.Now()
 		mtime := at.Add(-24 * time.Hour)
-		if err := os.Chtimes(model.NativeRuleSetPath(d.nativeSRSDir, digest), mtime, mtime); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Chtimes(model.NativeRuleSetPath(d.nativeSRSDir, digest), mtime, mtime))
 		backing := reader.ReaderAt
 		reader.ReaderAt = brokenNativeSRSUpdatesReadAt{}
 		cancel, stopped := startNativeSRSUpdatesTest(t, d)
@@ -111,9 +104,7 @@ func TestNativeSRSUpdatesRetries(t *testing.T) {
 		for range 3 {
 			synctest.Wait()
 			got := wantNativeSRSUpdateCheck(t, d, "feed", time.Now().Unix())
-			if got.Error == "" {
-				t.Fatalf("failed refresh did not publish its diagnostic: %+v", got)
-			}
+			require.NotEmpty(t, got.Error, "failed refresh did not publish its diagnostic: %+v", got)
 			wantNativeSRSUpdateWarnings(t, warnings, "feed")
 			time.Sleep(time.Minute)
 		}
@@ -128,9 +119,9 @@ func TestNativeSRSUpdatesRetries(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		got := wantNativeSRSUpdateCheck(t, d, "feed", at.Add(4*time.Minute).Unix())
-		if got.Error != "" || got.ActiveDigest != digest || got.PendingDigest != "" {
-			t.Fatalf("successful retry did not retain the active SRS and clear the failure: %+v", got)
-		}
+		require.Empty(t, got.Error, "successful retry did not retain the active SRS and clear the failure: %+v", got)
+		require.Equal(t, digest, got.ActiveDigest, "successful retry did not retain the active SRS and clear the failure: %+v", got)
+		require.Empty(t, got.PendingDigest, "successful retry did not retain the active SRS and clear the failure: %+v", got)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		wantNativeSRSUpdateWarnings(t, warnings)
@@ -159,13 +150,11 @@ func TestNativeSRSUpdatesRefreshInterleavings(t *testing.T) {
 				case <-started:
 				case <-tick:
 					close(proceed)
-					t.Fatal("the first source did not begin its refresh before waiting for a tick")
+					require.FailNow(t, "the first source did not begin its refresh before waiting for a tick")
 				}
 				func() {
 					defer close(proceed)
-					if !d.mu.TryLock() {
-						t.Fatal("the scheduled catalog read blocked configuration access")
-					}
+					require.True(t, d.mu.TryLock(), "the scheduled catalog read blocked configuration access")
 					switch outcome {
 					case "cancel":
 						cancel()
@@ -175,9 +164,7 @@ func TestNativeSRSUpdatesRefreshInterleavings(t *testing.T) {
 						d.apply.rollbackPending = d.cfg
 					}
 					d.mu.Unlock()
-					if err := d.RefreshNativeSRS(t.Context(), "next"); !errors.Is(err, ErrNativeSRSBusy) {
-						t.Fatalf("concurrent refresh during a catalog read returned %v, want busy", err)
-					}
+					require.ErrorIs(t, d.RefreshNativeSRS(t.Context(), "next"), ErrNativeSRSBusy, "concurrent refresh during a catalog read")
 				}()
 				synctest.Wait()
 				if outcome == "replaced" {
@@ -193,13 +180,13 @@ func TestNativeSRSUpdatesRefreshInterleavings(t *testing.T) {
 					select {
 					case <-stopped:
 					default:
-						t.Fatal("canceling the first refresh did not stop the updater")
+						require.FailNow(t, "canceling the first refresh did not stop the updater")
 					}
-					if first.Error == "" {
-						t.Fatal("the in-progress failure was not retained on cancellation")
-					}
-				} else if first.PendingDigest == "" || first.PendingDigest == first.ActiveDigest || first.Error != "" {
-					t.Fatalf("late rollback did not retain the verified pending candidate: %+v", first)
+					require.NotEmpty(t, first.Error, "the in-progress failure was not retained on cancellation")
+				} else {
+					require.NotEmpty(t, first.PendingDigest, "late rollback did not retain the verified pending candidate: %+v", first)
+					require.NotEqual(t, first.ActiveDigest, first.PendingDigest, "late rollback did not retain the verified pending candidate: %+v", first)
+					require.Empty(t, first.Error, "late rollback did not retain the verified pending candidate: %+v", first)
 				}
 			})
 		})
@@ -220,9 +207,8 @@ func TestNativeSRSUpdatesCacheLifetime(t *testing.T) {
 		// Start with an unexpired catalog. Queue a staged, unchanged SRS
 		// while work is busy at the tick where the catalog becomes stale.
 		synctest.Wait()
-		if _, err := file.Stat(); err != nil {
-			t.Fatalf("unexpired catalog did not survive the first pass: %v", err)
-		}
+		_, err := file.Stat()
+		require.NoError(t, err, "unexpired catalog did not survive the first pass")
 		func() {
 			d.nativeSRSWork.Lock()
 			defer d.nativeSRSWork.Unlock()
@@ -233,22 +219,19 @@ func TestNativeSRSUpdatesCacheLifetime(t *testing.T) {
 			d.mu.Unlock()
 			time.Sleep(time.Minute)
 			synctest.Wait()
-			if _, err := file.Stat(); err != nil {
-				t.Fatalf("busy tick closed a borrowed catalog: %v", err)
-			}
-			if got := d.NativeSRSStatuses()[0]; got.PendingDigest == "" {
-				t.Fatalf("busy tick consumed staged SRS: %+v", got)
-			}
+			_, err := file.Stat()
+			require.NoError(t, err, "busy tick closed a borrowed catalog")
+			got := d.NativeSRSStatuses()[0]
+			require.NotEmpty(t, got.PendingDigest, "busy tick consumed staged SRS: %+v", got)
 			wantNativeSRSUpdateWarnings(t, warnings)
 		}()
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("idle tick did not close the expired catalog: %v", err)
-		}
-		if got := d.NativeSRSStatuses()[0]; got.PendingDigest != "" || got.Error != "" {
-			t.Fatalf("first idle tick did not accept the queued SRS: %+v", got)
-		}
+		_, err = file.Stat()
+		require.ErrorIs(t, err, os.ErrClosed, "idle tick did not close the expired catalog")
+		got := d.NativeSRSStatuses()[0]
+		require.Empty(t, got.PendingDigest, "first idle tick did not accept the queued SRS: %+v", got)
+		require.Empty(t, got.Error, "first idle tick did not accept the queued SRS: %+v", got)
 	})
 }
 
@@ -262,24 +245,20 @@ func TestNativeSRSUpdatesShutdownWaitsForWork(t *testing.T) {
 		stop()
 		select {
 		case <-stopped:
-			t.Error("updater stopped while another operation owned the catalog")
+			assert.Fail(t, "updater stopped while another operation owned the catalog")
 		case <-time.After(25 * time.Millisecond):
 		}
-		if _, err := file.Stat(); err != nil {
-			t.Errorf("shutdown closed the catalog before work released it: %v", err)
-		}
+		_, err := file.Stat()
+		assert.NoError(t, err, "shutdown closed the catalog before work released it")
 	}()
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
-		t.Fatal("updater did not stop once catalog work released it")
+		require.FailNow(t, "updater did not stop once catalog work released it")
 	}
-	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("shutdown did not close the still-fresh catalog: %v", err)
-	}
-	if !d.nativeSRSWork.TryLock() {
-		t.Fatal("shutdown left catalog work locked")
-	}
+	_, err := file.Stat()
+	require.ErrorIs(t, err, os.ErrClosed, "shutdown did not close the still-fresh catalog")
+	require.True(t, d.nativeSRSWork.TryLock(), "shutdown left catalog work locked")
 	d.nativeSRSWork.Unlock()
 }
 
@@ -377,12 +356,10 @@ func wantNativeSRSUpdateWarnings(t *testing.T, warnings *nativeSRSUpdatesWarning
 			id, _, _ := strings.Cut(tail, " ")
 			got = append(got, id)
 		} else if line != "" {
-			t.Fatalf("unexpected updater warning: %s", line)
+			require.FailNowf(t, "unexpected updater warning", "%s", line)
 		}
 	}
-	if !slices.Equal(got, ids) {
-		t.Fatalf("updater warnings for %v, want %v:\n%s", got, ids, raw)
-	}
+	require.Equal(t, ids, got, "updater warnings:\n%s", raw)
 	warnings.log.Reset()
 }
 
@@ -390,12 +367,10 @@ func wantNativeSRSUpdateCheck(t *testing.T, d *Daemon, id string, checkedAt int6
 	t.Helper()
 	for _, got := range d.NativeSRSStatuses() {
 		if got.ID == id {
-			if got.CheckedAt != checkedAt {
-				t.Fatalf("%s checked at %d, want %d: %+v", id, got.CheckedAt, checkedAt, got)
-			}
+			require.Equal(t, checkedAt, got.CheckedAt, "%s checked at: %+v", id, got)
 			return got
 		}
 	}
-	t.Fatalf("missing status for %s", id)
+	require.FailNowf(t, "missing status", "missing status for %s", id)
 	return NativeSRSStatus{}
 }

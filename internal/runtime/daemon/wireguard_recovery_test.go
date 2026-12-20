@@ -2,12 +2,11 @@ package daemon
 
 import (
 	"fmt"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func recoveryWireGuard(endpoint string) *model.WireGuard {
@@ -28,9 +27,7 @@ func startRecoveryDaemon(t *testing.T, cfg *model.Config) (*Daemon, <-chan struc
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil {
-		t.Fatalf("startup failed: %v", err)
-	}
+	require.NoError(t, err, "startup failed")
 	return d, blocked, path
 }
 
@@ -48,48 +45,41 @@ func TestSavedInvalidWireGuardPeerLeavesManagementAvailable(t *testing.T) {
 			}
 			d, blocked, path := startRecoveryDaemon(t, cfg)
 			if disabled {
-				if blocked != nil || !d.Status(t.Context()).Firewall {
-					t.Fatal("a disabled invalid peer blocked startup")
-				}
+				require.Nil(t, blocked, "a disabled invalid peer blocked startup")
+				require.True(t, d.Status(t.Context()).Firewall, "a disabled invalid peer blocked startup")
 			} else {
-				if blocked == nil || d.Status(t.Context()).Firewall {
-					t.Fatal("an enabled invalid peer must start without interception")
-				}
+				require.NotNil(t, blocked, "an enabled invalid peer must start without interception")
+				require.False(t, d.Status(t.Context()).Firewall, "an enabled invalid peer must start without interception")
 				reason := lastAudit(t, d, "Start keenProxy without interception")
-				if !strings.Contains(reason, `connection "saved": wireguard peer.endpoint: port must be`) || strings.Contains(reason, "192.0.2.2") {
-					t.Fatalf("management-only reason must name the connection and field without the endpoint: %q", reason)
-				}
+				require.Contains(t, reason, `connection "saved": wireguard peer.endpoint: port must be`, "management-only reason must name the connection and field without the endpoint")
+				require.NotContains(t, reason, "192.0.2.2", "management-only reason must name the connection and field without the endpoint")
 			}
 
 			invalid := d.Config()
 			invalid.Connections[1].Disabled = false
-			if err := d.Apply(t.Context(), invalid); err == nil || !strings.Contains(err.Error(), `connection "saved": peer.endpoint: port must be`) {
-				t.Fatalf("Apply accepted the enabled invalid peer: %v", err)
-			}
-			if saved := d.Config().Connections[1]; saved.WireGuard.Peer.Endpoint != "192.0.2.2:0" || saved.Disabled != disabled {
-				t.Fatalf("a rejected Apply changed the saved peer: %+v", saved)
-			}
+			err := d.Apply(t.Context(), invalid)
+			require.Error(t, err, "Apply accepted the enabled invalid peer")
+			require.Contains(t, err.Error(), `connection "saved": peer.endpoint: port must be`, "Apply accepted the enabled invalid peer")
+			savedConn := d.Config().Connections[1]
+			require.Equal(t, "192.0.2.2:0", savedConn.WireGuard.Peer.Endpoint, "a rejected Apply changed the saved peer: %+v", savedConn)
+			require.Equal(t, disabled, savedConn.Disabled, "a rejected Apply changed the saved peer: %+v", savedConn)
 
 			corrected := d.Config()
 			corrected.Connections[1].Disabled = false
 			corrected.Connections[1].WireGuard = recoveryWireGuard("192.0.2.2:51820")
-			if err := d.Apply(t.Context(), corrected); err != nil {
-				t.Fatalf("could not recover by correcting the peer: %v", err)
-			}
+			require.NoError(t, d.Apply(t.Context(), corrected), "could not recover by correcting the peer")
 			if blocked != nil {
 				select {
 				case <-blocked:
 				default:
-					t.Fatal("successful Apply did not release management-only startup")
+					require.FailNow(t, "successful Apply did not release management-only startup")
 				}
 			}
-			if !d.Status(t.Context()).Firewall {
-				t.Fatal("recovery did not activate the corrected configuration")
-			}
+			require.True(t, d.Status(t.Context()).Firewall, "recovery did not activate the corrected configuration")
 			saved, err := configstore.Load(path)
-			if err != nil || saved.Connections[1].WireGuard.Peer.Endpoint != "192.0.2.2:51820" || saved.Connections[1].Disabled {
-				t.Fatalf("corrected configuration did not persist: %v", err)
-			}
+			require.NoError(t, err, "corrected configuration did not persist")
+			require.Equal(t, "192.0.2.2:51820", saved.Connections[1].WireGuard.Peer.Endpoint, "corrected configuration did not persist")
+			require.False(t, saved.Connections[1].Disabled, "corrected configuration did not persist")
 		})
 	}
 }
@@ -101,22 +91,16 @@ func TestSavedDNSUpstreamPortZeroKeepsRoutingAndRejectsApply(t *testing.T) {
 	cfg := quietConfig(t)
 	cfg.DNS.Upstreams = []string{"1.1.1.1", "udp://192.0.2.53:0"}
 	d, blocked, path := startRecoveryDaemon(t, cfg)
-	if blocked != nil || !d.Status(t.Context()).Firewall {
-		t.Fatal("an unused port-0 DNS upstream blocked startup")
-	}
-	if got := d.Config().DNS.Upstreams; !slices.Equal(got, cfg.DNS.Upstreams) {
-		t.Fatalf("saved DNS upstreams changed at startup: %v", got)
-	}
-	if err := d.Apply(t.Context(), d.Config()); err == nil || !strings.Contains(err.Error(), "dns.upstreams[1]: port must be") {
-		t.Fatalf("Apply accepted the port-0 upstream: %v", err)
-	}
+	require.Nil(t, blocked, "an unused port-0 DNS upstream blocked startup")
+	require.True(t, d.Status(t.Context()).Firewall, "an unused port-0 DNS upstream blocked startup")
+	require.Equal(t, cfg.DNS.Upstreams, d.Config().DNS.Upstreams, "saved DNS upstreams changed at startup")
+	err := d.Apply(t.Context(), d.Config())
+	require.Error(t, err, "Apply accepted the port-0 upstream")
+	require.Contains(t, err.Error(), "dns.upstreams[1]: port must be", "Apply accepted the port-0 upstream")
 	corrected := d.Config()
 	corrected.DNS.Upstreams = []string{"1.1.1.1", "udp://192.0.2.53:53"}
-	if err := d.Apply(t.Context(), corrected); err != nil {
-		t.Fatalf("could not apply the corrected upstream: %v", err)
-	}
+	require.NoError(t, d.Apply(t.Context(), corrected), "could not apply the corrected upstream")
 	saved, err := configstore.Load(path)
-	if err != nil || !slices.Equal(saved.DNS.Upstreams, corrected.DNS.Upstreams) {
-		t.Fatalf("corrected upstreams did not persist: %v %v", saved, err)
-	}
+	require.NoError(t, err, "corrected upstreams did not persist")
+	require.Equal(t, corrected.DNS.Upstreams, saved.DNS.Upstreams, "corrected upstreams did not persist")
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func subscriptionTickFixture(t *testing.T, ids ...string) *Daemon {
@@ -38,9 +40,11 @@ func requireSubscriptionTickAudit(t *testing.T, d *Daemon, want ...string) {
 	for _, e := range slices.Backward(entries) {
 		got = append(got, e.Actor+"/"+e.Target+"/"+e.Result)
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("tick audit (oldest first) = %v, want %v", got, want)
+	if len(want) == 0 {
+		assert.Empty(t, got, "tick audit (oldest first)")
+		return
 	}
+	assert.Equal(t, want, got, "tick audit (oldest first)")
 }
 
 func TestSubscriptionTickEligibility(t *testing.T) {
@@ -180,19 +184,16 @@ func TestSubscriptionTickStoredTargetCooldown(t *testing.T) {
 func TestSubscriptionTickOrder(t *testing.T) {
 	d := subscriptionTickFixture(t, "zulu", "staged", "alpha")
 	retired := filepath.Join(d.opt.RuleSetDir, compile.FullClientRuleSetFilename("removed"))
-	if err := os.WriteFile(retired, []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(retired, []byte("{}"), 0o600))
 	d.apply.retiredTags = map[string]bool{"removed": true}
 	d.apply.unsaved = d.cfg
 	d.saveConfig = func(path string, cfg *model.Config) error {
 		if d.mu.TryLock() {
 			d.mu.Unlock()
-			t.Error("persistence retry ran without the daemon lock")
+			assert.Fail(t, "persistence retry ran without the daemon lock")
 		}
-		if _, err := os.Stat(retired); err != nil {
-			t.Errorf("retirement ran before persistence retry: %v", err)
-		}
+		_, err := os.Stat(retired)
+		assert.NoError(t, err, "retirement ran before persistence retry")
 		requireSubscriptionTickAudit(t, d)
 		return os.WriteFile(path, []byte(cfg.Subscriptions[0].ID), 0o600)
 	}
@@ -201,11 +202,11 @@ func TestSubscriptionTickOrder(t *testing.T) {
 	d.cfg.Subscriptions[1].AutoUpdate = true
 	d.subscriptions.subs["staged"].pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "periodic"}
 	d.subscriptionTick(t.Context())
-	if _, err := os.Stat(retired); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("retired rule file was not removed: %v", err)
-	}
-	if got, err := os.ReadFile(d.opt.ConfigPath); err != nil || string(got) != "zulu" {
-		t.Errorf("deferred persistence did not complete: %q, %v", got, err)
+	_, err := os.Stat(retired)
+	assert.ErrorIs(t, err, os.ErrNotExist, "retired rule file was not removed")
+	got, err := os.ReadFile(d.opt.ConfigPath)
+	if assert.NoError(t, err, "deferred persistence did not complete") {
+		assert.Equal(t, "zulu", string(got), "deferred persistence did not complete")
 	}
 	// The staged revision is rejected before downloads begin. Its new fetch
 	// backoff keeps it out of the due batch; remaining feeds keep config order.
@@ -218,7 +219,7 @@ func TestSubscriptionTickInactive(t *testing.T) {
 			d := subscriptionTickFixture(t, "feed")
 			d.apply.unsaved = d.cfg
 			d.saveConfig = func(string, *model.Config) error {
-				t.Error("inactive tick retried persistence")
+				assert.Fail(t, "inactive tick retried persistence")
 				return errors.New("unexpected save")
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -235,9 +236,7 @@ func TestSubscriptionTickInactive(t *testing.T) {
 			}
 			d.subscriptionTick(ctx)
 			requireSubscriptionTickAudit(t, d)
-			if !d.mu.TryLock() {
-				t.Fatal("inactive tick left the daemon locked")
-			}
+			require.True(t, d.mu.TryLock(), "inactive tick left the daemon locked")
 			d.mu.Unlock()
 		})
 	}
@@ -261,9 +260,7 @@ func TestSubscriptionTickCancellation(t *testing.T) {
 	d.cfg.Subscriptions[0].SendHWID = true
 	// A malformed private HWID file lets the first refresh reach the storage
 	// boundary and fail without generating or reading any real identity.
-	if err := os.WriteFile(d.opt.ConfigPath+".installation-secret", []byte("fixture"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ConfigPath+".installation-secret", []byte("fixture"), 0o600))
 	parent, cancel := context.WithCancel(t.Context())
 	ctx := &refreshEnteredContext{Context: parent, entered: make(chan struct{})}
 	d.subscriptions.installationSecretMu.Lock()
@@ -285,7 +282,7 @@ func TestSubscriptionTickCancellation(t *testing.T) {
 			case <-probeDone:
 				probeDone = nil
 			case <-limit.C:
-				t.Errorf("timed out joining subscription tick workers (tick pending: %t, lock probe pending: %t)", tickDone != nil, probeDone != nil)
+				assert.Failf(t, "timed out joining subscription tick workers", "tick pending: %t, lock probe pending: %t", tickDone != nil, probeDone != nil)
 				return false
 			}
 		}
@@ -302,7 +299,7 @@ func TestSubscriptionTickCancellation(t *testing.T) {
 		case <-ch:
 			return true
 		case <-time.After(2 * time.Second):
-			t.Errorf("timed out waiting for %s", event)
+			assert.Failf(t, "timed out waiting", "waiting for %s", event)
 			return false
 		}
 	}

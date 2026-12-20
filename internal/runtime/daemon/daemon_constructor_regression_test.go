@@ -134,9 +134,9 @@ func setConstructorMemoryLimit(t *testing.T, env string, limit int64) {
 func checkConstructorMemory(t *testing.T, d *Daemon, baseline, fallback int64) {
 	t.Helper()
 	// Read the staged budget without starting the daemon or applying a policy.
-	if d.memoryBaseline != baseline || d.memoryActive != baseline || d.memoryDefault != fallback {
+	if d.apply.memoryBaseline != baseline || d.apply.memoryActive != baseline || d.apply.memoryDefault != fallback {
 		t.Errorf("memory baseline/active/default = %d/%d/%d, want %d/%d/%d",
-			d.memoryBaseline, d.memoryActive, d.memoryDefault, baseline, baseline, fallback)
+			d.apply.memoryBaseline, d.apply.memoryActive, d.apply.memoryDefault, baseline, baseline, fallback)
 	}
 	requireLimit(t, baseline)
 }

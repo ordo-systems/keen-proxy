@@ -66,9 +66,9 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	if d.domainError != "" {
 		return fmt.Errorf("DNS rule-sets: %s", d.domainError)
 	}
-	d.serverHosts = out.ServerHosts
+	d.apply.setServerHostsLocked(out.ServerHosts)
 	d.failover.setChainsLocked(out.Failover)
-	d.subChains = out.Subscriptions
+	d.subscriptions.setChainsLocked(out.Subscriptions)
 	d.stageRouteMetadataLocked(out)
 	d.pruneClientClassFiles(out.RuleSets)
 	return nil
@@ -103,14 +103,14 @@ func (d *Daemon) stageRouteMetadataLocked(out compile.Output) {
 			meta.heads[chain.Tag] = chain.ID
 		}
 	}
-	d.stagedRouteMetadata = meta
+	d.apply.stageRouteMetadataLocked(meta)
 }
 
 // publishRouteMetadataLocked makes prepared metadata visible only after a core
 // replacement has retired the old instance, or when the graph did not change.
 func (d *Daemon) publishRouteMetadataLocked() {
 	var sources map[netip.Addr]struct{}
-	if meta := d.stagedRouteMetadata; meta != nil {
+	if meta := d.apply.stagedRouteMetadataLocked(); meta != nil {
 		for _, members := range meta.boundClientMembers {
 			for _, prefix := range members {
 				if sources == nil {
@@ -121,7 +121,7 @@ func (d *Daemon) publishRouteMetadataLocked() {
 		}
 	}
 	d.eng.TrackBoundSources(sources)
-	d.activeRouteMetadata.Store(d.stagedRouteMetadata)
+	d.apply.publishRouteMetadataLocked()
 }
 
 func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {

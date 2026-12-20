@@ -239,7 +239,7 @@ func TestAcceptedFirewallOwnsPendingRepairAndDNSAdmission(t *testing.T) {
 			case "detaching":
 				d.planDetachPending, d.planPending = true, true
 			case "rolling back":
-				d.rollbackPending, d.planPending = d.cfg, true
+				d.apply.rollbackPending, d.planPending = d.cfg, true
 			case "canceled":
 				d.planPending = true
 				cancel()

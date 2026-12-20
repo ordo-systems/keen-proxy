@@ -936,14 +936,14 @@ func TestManualDNSRecoveryFromBackup(t *testing.T) {
 		d.cfg.Connections = append(d.cfg.Connections, model.Connection{ID: id, Subscription: "feed"})
 	}
 	d.cfg.Subscriptions = []model.Subscription{{ID: "feed", Mode: model.SubscriptionManual}}
-	d.subChains = []compile.SubscriptionChain{{
+	d.subscriptions.subChains = []compile.SubscriptionChain{{
 		ID: "feed", Tag: "subscription-feed", Mode: model.SubscriptionManual,
 		ManualOrder: []string{"a", "c", "b"}, Members: []string{"a", "b", "c", "other"},
 	}}
 	d.failover.setActiveLocked("feed", "b")
 	_, targets := d.dnsRecoveryChainLocked()
-	if !slices.Equal(targets, []string{"b", "a", "c"}) || !slices.Equal(d.subChains[0].ManualOrder, []string{"a", "c", "b"}) {
-		t.Fatalf("recovery targets %v, configured order %v", targets, d.subChains[0].ManualOrder)
+	if !slices.Equal(targets, []string{"b", "a", "c"}) || !slices.Equal(d.subscriptions.subChains[0].ManualOrder, []string{"a", "c", "b"}) {
+		t.Fatalf("recovery targets %v, configured order %v", targets, d.subscriptions.subChains[0].ManualOrder)
 	}
 }
 
@@ -1001,7 +1001,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				d.failover.setChainsLocked(d.failover.chainsLocked()[1:])
 				d.failover.deleteActiveLocked("vpnA")
 				d.failover.setActiveLocked("feed", "vpnA")
-				d.subChains = []compile.SubscriptionChain{{
+				d.subscriptions.subChains = []compile.SubscriptionChain{{
 					ID: "feed", Tag: "fc-vpnA", Mode: model.SubscriptionManual,
 					Selected: "vpnA", Members: ids, ManualOrder: chain,
 				}}

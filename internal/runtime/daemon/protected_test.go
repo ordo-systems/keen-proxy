@@ -63,7 +63,7 @@ func testTopologyReadFailureQueuesSameIngressRollback(t *testing.T, denyDetach b
 	if denyDetach {
 		wantReads = 2 // Rollback stops at the still-failing detach before reading topology.
 	}
-	if reads != wantReads || d.rollbackPending == nil || d.planOn != denyDetach || d.planPending ||
+	if reads != wantReads || d.apply.rollbackPending == nil || d.planOn != denyDetach || d.planPending ||
 		d.planDetachPending != denyDetach || runner.missing == denyDetach || len(d.Config().DNS.BypassSources) != 0 {
 		t.Fatal("failed rollback read did not retain previous configuration and correct detach state")
 	}
@@ -73,7 +73,7 @@ func testTopologyReadFailureQueuesSameIngressRollback(t *testing.T, denyDetach b
 		t.Fatal("firewall hook retried an unprepared draft")
 	}
 	d.watch(ctx)
-	if d.rollbackPending != nil || !d.Status(ctx).Firewall || runner.applyCalls != 3 ||
+	if d.apply.rollbackPending != nil || !d.Status(ctx).Firewall || runner.applyCalls != 3 ||
 		!strings.Contains(runner.restoreInput, "-d 192.0.2.0/24 -j RETURN") ||
 		strings.Contains(runner.restoreInput, "198.18.0.0/24") {
 		t.Fatal("watchdog did not install freshly observed protection for the previous configuration")
@@ -88,7 +88,7 @@ func TestTopologyPreflightRetainsPendingPlan(t *testing.T) {
 	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, readErr) {
 		t.Fatalf("Apply returned %v, want route error", err)
 	}
-	if !d.planPending || !d.planOn || d.rollbackPending != nil || runner.applyCalls != 0 {
+	if !d.planPending || !d.planOn || d.apply.rollbackPending != nil || runner.applyCalls != 0 {
 		t.Fatal("topology preflight disturbed the pending firewall plan")
 	}
 }

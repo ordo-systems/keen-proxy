@@ -52,7 +52,7 @@ func TestRunReportsInterceptionCleanup(t *testing.T) {
 				t.Fatalf("release DNS port reservation: %v", err)
 			}
 			go func() { done <- d.Run(ctx) }()
-			waitStarted(t, d, done, d.memoryDefault)
+			waitStarted(t, d, done, d.apply.memoryDefault)
 
 			routeReleased := false
 			d.mu.Lock()

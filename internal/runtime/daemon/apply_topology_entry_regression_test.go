@@ -36,9 +36,9 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 			cfg.LAN.AdditionalInterfaces = []string{"br-work"}
 			cfg.LAN.ConfirmedLANs = map[string]string{"br-work": consent}
 			d.scopeMayExist = tt.reject
-			d.startupBlocked = make(chan struct{})
+			d.apply.startupBlocked = make(chan struct{})
 			startup := topology.Topology{PrimaryIfIndex: 12, Ingress: topology.IngressSelection{Interfaces: []string{"br-saved"}}}
-			d.startupTopology = &startup
+			d.apply.startupTopology = &startup
 			confirmed := topology.Topology{
 				PrimaryIfIndex: 17,
 				Ingress:        topology.IngressSelection{Interfaces: []string{"br-fixture", "br-work"}},
@@ -73,9 +73,9 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 					want, pending = startup, nil
 				}
 			}
-			if !slices.Equal(steps, tt.want) || !reflect.DeepEqual(got, want) || d.startupTopology != pending {
+			if !slices.Equal(steps, tt.want) || !reflect.DeepEqual(got, want) || d.apply.startupTopology != pending {
 				t.Errorf("steps/snapshot/pending = %v / %+v / %p, want %v / %+v / %p",
-					steps, got, d.startupTopology, tt.want, want, pending)
+					steps, got, d.apply.startupTopology, tt.want, want, pending)
 			}
 			if cfg.LAN.StrictIngress != tt.save || d.Config().LAN.StrictIngress {
 				t.Errorf("confirmation changed wrong snapshot: candidate=%t live=%t", cfg.LAN.StrictIngress, d.Config().LAN.StrictIngress)
@@ -123,7 +123,7 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 				cfg.Intercept.Mode = model.InterceptRedirect
 			}
 			if tt.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 			if tt.scope {
 				cfg.OpenWrtScope = &model.OpenWrtScope{Ingress: "br-work"}

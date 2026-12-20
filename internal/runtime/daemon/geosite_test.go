@@ -301,12 +301,12 @@ func TestGeoSiteRefreshRechecksActivation(t *testing.T) {
 
 	reader.onRead = func() {
 		d.mu.Lock()
-		d.rollbackPending = d.cfg
+		d.apply.rollbackPending = d.cfg
 		d.mu.Unlock()
 	}
 	err = d.refreshNativeSRS(ctx, "feed", false)
 	d.mu.Lock()
-	d.rollbackPending = nil
+	d.apply.rollbackPending = nil
 	d.mu.Unlock()
 	if !errors.Is(err, ErrNativeSRSActivationBlocked) {
 		t.Fatalf("refresh during rollback returned %v", err)

@@ -102,7 +102,7 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 
 // geoDownloadOutboundLocked exposes only the selected outbound of a ready runtime.
 func (d *Daemon) geoDownloadOutboundLocked(tag string) (adapter.Outbound, context.Context, bool) {
-	if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending {
+	if d.apply.isStartupBlockedLocked() || d.apply.rollbackPendingLocked() != nil || d.dependenciesPending {
 		return nil, nil, false
 	}
 	return d.eng.Outbound(tag)

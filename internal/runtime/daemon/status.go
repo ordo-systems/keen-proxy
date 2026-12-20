@@ -150,14 +150,14 @@ func (d *Daemon) statusSnapshot(routerTime routertime.Settings) (Status, statusF
 	// A pending rollback keeps the previous snapshot even if d.cfg was briefly
 	// replaced while preparing a rejected draft.
 	scopeCfg := d.cfg
-	if d.rollbackPending != nil {
-		scopeCfg = d.rollbackPending
+	if pending := d.apply.rollbackPendingLocked(); pending != nil {
+		scopeCfg = pending
 	}
 	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, false)
 	st.DirectSources = d.directSourceStatus(scopeCfg)
-	st.SavePending = d.unsaved != nil
-	st.SaveDurabilityUncertain = d.saveDurabilityUncertain
-	st.ConfigMigrationPending = d.migrationPending
+	st.SavePending = d.apply.unsavedLocked() != nil
+	st.SaveDurabilityUncertain = d.apply.saveDurabilityUncertainLocked()
+	st.ConfigMigrationPending = d.apply.migrationPendingLocked()
 	st.ConfigRevision = d.cfg.Revision
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns

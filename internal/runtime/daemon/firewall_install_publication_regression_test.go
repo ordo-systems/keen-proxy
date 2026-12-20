@@ -61,13 +61,13 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 					planPending:      true,
 				},
 				deviceRuntime: deviceRuntime{boundClientFencePending: tt.pendingFence},
-				applyRuntime:  applyRuntime{revisionEpoch: "test"},
+				apply:         applyRuntime{revisionEpoch: "test"},
 			}
 			if tt.native {
 				d.plan.Backend = model.FirewallBackendNFTables
 			}
 			if tt.fakeIP {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 				d.fakeIP.Store(&fakeIPState{})
 			}
 			parent, cancel := context.WithTimeout(t.Context(), time.Minute)

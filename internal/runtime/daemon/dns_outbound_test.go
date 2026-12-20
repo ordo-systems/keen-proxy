@@ -130,19 +130,19 @@ func TestCheckDNSActiveCoreReadiness(t *testing.T) {
 		name  string
 		block func()
 	}{
-		{"startup", func() { d.startupBlocked = make(chan struct{}) }},
-		{"rollback", func() { d.rollbackPending = cfg }},
+		{"startup", func() { d.apply.startupBlocked = make(chan struct{}) }},
+		{"rollback", func() { d.apply.rollbackPending = cfg }},
 		{"dependencies", func() { d.dependenciesPending = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("blocked", func(t *testing.T) {
 				d.mu.Lock()
-				startup, rollback, dependencies := d.startupBlocked, d.rollbackPending, d.dependenciesPending
+				startup, rollback, dependencies := d.apply.startupBlocked, d.apply.rollbackPending, d.dependenciesPending
 				tc.block()
 				d.mu.Unlock()
 				t.Cleanup(func() {
 					d.mu.Lock()
-					d.startupBlocked, d.rollbackPending, d.dependenciesPending = startup, rollback, dependencies
+					d.apply.startupBlocked, d.apply.rollbackPending, d.dependenciesPending = startup, rollback, dependencies
 					d.mu.Unlock()
 				})
 				probe(t, 0)

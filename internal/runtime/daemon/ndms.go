@@ -183,7 +183,7 @@ func (d *Daemon) NDMSPolicy() NDMSPolicyStatus {
 	policies := append([]NDMSPolicy{}, catalog...) // an owned list, including when empty
 	reason := d.ndms.readReason(d.cfg)
 	accepted := d.ndms.acceptedFor(d.cfg)
-	if reason == "" && ndmsConfigured(d.cfg) && d.startupBlocked == nil && !d.ndms.matches(accepted) {
+	if reason == "" && ndmsConfigured(d.cfg) && !d.apply.isStartupBlockedLocked() && !d.ndms.matches(accepted) {
 		reason = ndmsRead // the latest router state is not in the accepted plan yet
 	}
 	return NDMSPolicyStatus{

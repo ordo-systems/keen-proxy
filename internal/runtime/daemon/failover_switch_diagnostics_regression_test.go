@@ -81,7 +81,7 @@ func TestSubscriptionSelectionFailureKeepsActiveAndAudit(t *testing.T) {
 		cfg:      &model.Config{},
 		log:      slog.New(slog.NewJSONHandler(&logs, nil)),
 		journals: journal.Set{journal.Audit: audit},
-		subscriptionRuntime: subscriptionRuntime{
+		subscriptions: subscriptionRuntime{
 			subChains: []compile.SubscriptionChain{{
 				ID: "feed", Tag: compile.SubscriptionTagPrefix + "feed",
 				Mode: model.SubscriptionManual, Selected: "b", Members: []string{"a", "b"},

@@ -17,7 +17,7 @@ import (
 func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
 	d := New(Options{})
 	d.cfg = &model.Config{}
-	d.subChains = []compile.SubscriptionChain{{
+	d.subscriptions.subChains = []compile.SubscriptionChain{{
 		ID: "feed", Tag: "subscription-feed", Mode: model.SubscriptionManual,
 		Selected: "primary", Members: []string{"other", "primary", "backup"},
 		ManualOrder: []string{"primary", "backup"},

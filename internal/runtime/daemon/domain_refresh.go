@@ -132,7 +132,7 @@ func (d *Daemon) domainState() (*model.Config, *domainGeneration, engine.Generat
 	cfg := d.live.Load()
 	var core engine.Generation
 	if cfg != nil && cfg.DNS.Route == "connection" && cfg == d.cfg &&
-		d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
+		!d.apply.isStartupBlockedLocked() && d.apply.rollbackPendingLocked() == nil && !d.dependenciesPending {
 		core = d.eng.Generation()
 	}
 	return cfg, d.domainGeneration.Load(), core

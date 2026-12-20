@@ -56,10 +56,10 @@ func migrationTestDaemon(t *testing.T) (*Daemon, string, *migrationTestLog) {
 	writeMigrationTestFile(t, path+".previous", migrationPrevious)
 	log := new(migrationTestLog)
 	d := &Daemon{
-		opt:          Options{ConfigPath: path},
-		log:          slog.New(slog.NewTextHandler(log, nil)),
-		journals:     journal.NewSet(""),
-		applyRuntime: applyRuntime{migrationPending: true},
+		opt:      Options{ConfigPath: path},
+		log:      slog.New(slog.NewTextHandler(log, nil)),
+		journals: journal.NewSet(""),
+		apply:    applyRuntime{migrationPending: true},
 		daemonHooks: daemonHooks{
 			confirmManagedConfig: configstore.ConfirmManaged,
 			saveConfig:           configstore.Save,
@@ -143,7 +143,7 @@ func TestRunConfigMigrationActivation(t *testing.T) {
 				switch action {
 				case "closed", "no work", "already canceled":
 					d.closed = action == "closed"
-					d.migrationPending = action != "no work"
+					d.apply.migrationPending = action != "no work"
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					if action == "already canceled" {
@@ -157,7 +157,7 @@ func TestRunConfigMigrationActivation(t *testing.T) {
 					assertMigrationWorker(t, d, done, true)
 				default:
 					if action == "confirm legacy" {
-						d.migrationPending, d.saveDurabilityUncertain = false, true
+						d.apply.migrationPending, d.apply.saveDurabilityUncertain = false, true
 					}
 					cancel, done := startMigrationTestWorker(t, d, activated)
 					assertMigrationWorker(t, d, done, false)
@@ -174,8 +174,8 @@ func TestRunConfigMigrationActivation(t *testing.T) {
 				}
 				if action == "activate" || action == "confirm legacy" {
 					assertMigrationSaved(t, d, "lan-current", "lan-previous")
-					if d.migrationPending || !strings.Contains(log.String(), migrationDone) {
-						t.Errorf("migration did not report completion: pending=%v log=%q", d.migrationPending, log)
+					if d.apply.migrationPending || !strings.Contains(log.String(), migrationDone) {
+						t.Errorf("migration did not report completion: pending=%v log=%q", d.apply.migrationPending, log)
 					}
 				} else {
 					assertMigrationFile(t, path, migrationRoot)
@@ -201,7 +201,7 @@ func TestRunConfigMigrationRetriesAndPersists(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.LAN.Interface = "lan-applied"
-		d.cfg, d.unsaved = cfg, cfg
+		d.cfg, d.apply.unsaved = cfg, cfg
 		if err := os.MkdirAll(lock, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +222,7 @@ func TestRunConfigMigrationRetriesAndPersists(t *testing.T) {
 		}
 		assertMigrationFile(t, path, migrationRoot)
 		d.mu.Lock()
-		pending := d.migrationPending && d.unsaved != nil
+		pending := d.apply.migrationPending && d.apply.unsaved != nil
 		d.mu.Unlock()
 		if !pending {
 			t.Error("held installer lock cleared pending work")
@@ -236,7 +236,7 @@ func TestRunConfigMigrationRetriesAndPersists(t *testing.T) {
 		time.Sleep(time.Nanosecond)
 		assertMigrationWorker(t, d, done, true)
 		assertMigrationSaved(t, d, "lan-applied", "lan-current")
-		if d.migrationPending || d.unsaved != nil || d.saveDurabilityUncertain {
+		if d.apply.migrationPending || d.apply.unsaved != nil || d.apply.saveDurabilityUncertain {
 			t.Error("successful deferred save left pending storage work")
 		}
 	})
@@ -351,7 +351,7 @@ func TestRunConfigMigrationConfirmsManagedWithoutActivation(t *testing.T) {
 		if err := os.MkdirAll(lock, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		d.migrationPending, d.saveDurabilityUncertain = false, true
+		d.apply.migrationPending, d.apply.saveDurabilityUncertain = false, true
 		var attempts atomic.Int32
 		d.confirmManagedConfig = func(path string) (bool, error) {
 			if attempts.Add(1) == 1 {
@@ -361,7 +361,7 @@ func TestRunConfigMigrationConfirmsManagedWithoutActivation(t *testing.T) {
 		}
 		_, done := startMigrationTestWorker(t, d, make(chan struct{}))
 		d.mu.Lock()
-		uncertain := d.saveDurabilityUncertain
+		uncertain := d.apply.saveDurabilityUncertain
 		d.mu.Unlock()
 		if !uncertain || attempts.Load() != 1 ||
 			!strings.Contains(log.String(), "could not confirm the configuration write on disk") ||
@@ -375,7 +375,7 @@ func TestRunConfigMigrationConfirmsManagedWithoutActivation(t *testing.T) {
 		}
 		time.Sleep(time.Nanosecond)
 		assertMigrationWorker(t, d, done, true)
-		if d.saveDurabilityUncertain || d.migrationPending || attempts.Load() != 2 ||
+		if d.apply.saveDurabilityUncertain || d.apply.migrationPending || attempts.Load() != 2 ||
 			!strings.Contains(log.String(), migrationChecked) {
 			t.Errorf("durability was not confirmed: attempts=%d log=%q", attempts.Load(), log)
 		}

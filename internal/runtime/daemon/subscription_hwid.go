@@ -40,51 +40,46 @@ func (d *Daemon) loadInstallationSecret() (string, error) {
 	if d.opt.ConfigPath == "" {
 		return "", errors.New("subscription HWID requires a persistent configuration path")
 	}
-	d.installationSecretMu.Lock()
-	defer d.installationSecretMu.Unlock()
-	if d.installationSecret != "" {
-		return d.installationSecret, nil
-	}
-
-	path := d.opt.ConfigPath + ".installation-secret"
-	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return "", errors.New("could not open installation secret directory")
-	}
-	defer unix.Close(dir)
-	var st unix.Stat_t
-	uid := uint32(os.Geteuid())
-	if err := unix.Fstat(dir, &st); err != nil {
-		return "", errors.New("could not inspect installation secret directory")
-	}
-	if st.Mode&0o022 != 0 || (st.Uid != 0 && st.Uid != uid) {
-		return "", errors.New("installation secret directory is not private for writes")
-	}
-
-	name := filepath.Base(path)
-	secret, err := readInstallationSecret(dir, name, uid)
-	if errors.Is(err, os.ErrNotExist) {
-		rand.Read(secret[:])
-		if err = saveInstallationSecret(dir, name, &secret); errors.Is(err, os.ErrExist) {
-			// Another process won the first-use race. Use its secret, not ours.
-			secret, err = readInstallationSecret(dir, name, uid)
-		} else if err != nil {
-			return "", errors.New("could not save installation secret")
+	return d.subscriptions.getOrLoadInstallationSecret(func() (string, error) {
+		path := d.opt.ConfigPath + ".installation-secret"
+		dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return "", errors.New("could not open installation secret directory")
 		}
-	}
-	if err != nil {
+		defer unix.Close(dir)
+		var st unix.Stat_t
+		uid := uint32(os.Geteuid())
+		if err := unix.Fstat(dir, &st); err != nil {
+			return "", errors.New("could not inspect installation secret directory")
+		}
+		if st.Mode&0o022 != 0 || (st.Uid != 0 && st.Uid != uid) {
+			return "", errors.New("installation secret directory is not private for writes")
+		}
+
+		name := filepath.Base(path)
+		secret, err := readInstallationSecret(dir, name, uid)
 		if errors.Is(err, os.ErrNotExist) {
-			return "", errors.New("installation secret file disappeared during initialization")
+			rand.Read(secret[:])
+			if err = saveInstallationSecret(dir, name, &secret); errors.Is(err, os.ErrExist) {
+				// Another process won the first-use race. Use its secret, not ours.
+				secret, err = readInstallationSecret(dir, name, uid)
+			} else if err != nil {
+				return "", errors.New("could not save installation secret")
+			}
 		}
-		return "", err
-	}
-	// Also required when the file is visible but a previous creator did not
-	// finish syncing the directory before it exited.
-	if err := unix.Fsync(dir); err != nil {
-		return "", errors.New("could not sync installation secret directory")
-	}
-	d.installationSecret = string(secret[:])
-	return d.installationSecret, nil
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", errors.New("installation secret file disappeared during initialization")
+			}
+			return "", err
+		}
+		// Also required when the file is visible but a previous creator did not
+		// finish syncing the directory before it exited.
+		if err := unix.Fsync(dir); err != nil {
+			return "", errors.New("could not sync installation secret directory")
+		}
+		return string(secret[:]), nil
+	})
 }
 
 func readInstallationSecret(dir int, name string, uid uint32) ([installationSecretSize]byte, error) {

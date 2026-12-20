@@ -146,7 +146,7 @@ func (d *Daemon) switchFailoverSelectorsLocked(fc compile.FailoverChain, cur, ne
 		d.log.Error("selector did not switch", "connection", fc.ID, "to", next, "rollback_failed", failed, "err", err)
 		return false
 	}
-	if !d.dependenciesPending && d.rollbackPending == nil {
+	if !d.dependenciesPending && d.apply.rollbackPendingLocked() == nil {
 		d.failover.clearErrorLocked(fc.ID)
 	}
 	return true
@@ -156,7 +156,7 @@ func (d *Daemon) switchFailoverSelectorsLocked(fc compile.FailoverChain, cur, ne
 // when the next probe does not call for a logical switch. A pending
 // configuration rollback or publication may describe a different core.
 func (d *Daemon) reconcileFailoverLocked() {
-	if !d.failover.hasErrorsLocked() || d.dependenciesPending || d.rollbackPending != nil {
+	if !d.failover.hasErrorsLocked() || d.dependenciesPending || d.apply.rollbackPendingLocked() != nil {
 		return
 	}
 	for _, fc := range d.failover.chainsLocked() {
@@ -249,7 +249,7 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 		keep[fc.ID] = true
 		d.restoreFailoverSelectionLocked(sel, fc)
 	}
-	for _, sc := range d.subChains {
+	for _, sc := range d.subscriptions.chainsLocked() {
 		keep[sc.ID] = true
 		cur := subscriptionRestoreMember(sc, d.failover.activeLocked(sc.ID))
 		// Select even when cur is the compiled default: after a runtime switch

@@ -690,7 +690,7 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 		d.mu.Lock()
 		validDB := d.geo.countryErr == nil && d.geo.categoryErr == nil
 		failures := d.geo.activationFailures
-		stillBlocked := d.startupBlocked != nil
+		stillBlocked := d.apply.startupBlocked != nil
 		d.mu.Unlock()
 		if validDB && failures == 1 && stillBlocked {
 			break

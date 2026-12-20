@@ -72,7 +72,7 @@ func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, selection 
 	cfg := d.live.Load()
 	var note string
 	var classBases map[string]string
-	if meta := d.activeRouteMetadata.Load(); meta != nil {
+	if meta := d.apply.loadActiveRouteMetadata(); meta != nil {
 		if meta.cfg != nil {
 			cfg = meta.cfg
 		}

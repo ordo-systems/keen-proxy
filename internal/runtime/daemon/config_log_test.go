@@ -26,7 +26,7 @@ func TestFakeIPSavedRecoveryReportsFailedActivation(t *testing.T) {
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	d.cfg = before
 	d.live.Store(before)
-	d.startupBlocked = make(chan struct{})
+	d.apply.startupBlocked = make(chan struct{})
 	d.plan.FakeIP = true
 	d.plan.Interfaces = []string{"lan-after"}
 	d.dns = dnsfront.New(dnsfront.Config{})

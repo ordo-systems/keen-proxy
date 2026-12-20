@@ -178,7 +178,7 @@ func TestOpenWrtScopeState(t *testing.T) {
 	})
 	t.Run("pending rollback", func(t *testing.T) {
 		d := scopeStateDaemon(cfg, plan)
-		d.rollbackPending = &model.Config{}
+		d.apply.rollbackPending = &model.Config{}
 		if got := d.openWrtScopeStateLocked(cfg, true); got != openWrtScopeUnavailable {
 			t.Fatalf("rollback state = %q, want unavailable", got)
 		}
@@ -197,7 +197,7 @@ func TestStatusOpenWrtScopeUsesRollbackSnapshot(t *testing.T) {
 	if got := d.Status(t.Context()).OpenWrtScope; got != openWrtScopeUnavailable {
 		t.Fatalf("configured but inactive state = %q, want unavailable", got)
 	}
-	d.rollbackPending = &model.Config{}
+	d.apply.rollbackPending = &model.Config{}
 	if got := d.Status(t.Context()).OpenWrtScope; got != "" {
 		t.Fatalf("rollback snapshot state = %q, want empty", got)
 	}

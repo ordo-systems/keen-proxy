@@ -176,7 +176,7 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 			d.geo.set = geoip.NewSet(geoip.Member{ID: "local", DB: db})
 			defer d.geo.set.Close()
 			d.geoWake = make(chan struct{}, 1)
-			d.serverHosts = map[string]string{"primary": "192.0.2.1", "unknown": "203.0.113.1"}
+			d.apply.serverHosts = map[string]string{"primary": "192.0.2.1", "unknown": "203.0.113.1"}
 			var calls atomic.Int32
 			d.geoStore.Client.Transport = geoUpdateTransport(func(r *http.Request) (*http.Response, error) {
 				calls.Add(1)
@@ -201,7 +201,7 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 			check(1, map[string]string{"primary": "FI"})
 
 			d.mu.Lock()
-			d.serverHosts = map[string]string{"replacement": "192.0.2.200"}
+			d.apply.serverHosts = map[string]string{"replacement": "192.0.2.200"}
 			d.mu.Unlock()
 			d.wakeGeo()
 			synctest.Wait()
@@ -344,7 +344,7 @@ func TestGeoActivationRetryRegression(t *testing.T) {
 			d := &Daemon{
 				cfg: cfg,
 				log: slog.New(slog.DiscardHandler),
-				applyRuntime: applyRuntime{
+				apply: applyRuntime{
 					startupBlocked:     make(chan struct{}),
 					startupGeoRecovery: true,
 				},
@@ -370,7 +370,7 @@ func TestGeoActivationRetryRegression(t *testing.T) {
 				t.Errorf("activation retry state = (%d, %s), want (%d, %s)",
 					d.geo.activationFailures, d.geo.activationNext, tt.wantFailures, tt.wantDeadline)
 			}
-			if d.cfg != cfg || !d.startupGeoRecovery || d.startupBlocked == nil {
+			if d.cfg != cfg || !d.apply.startupGeoRecovery || d.apply.startupBlocked == nil {
 				t.Error("failed or skipped retry must leave saved recovery pending")
 			}
 		})

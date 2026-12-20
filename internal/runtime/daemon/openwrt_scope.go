@@ -61,7 +61,7 @@ func (d *Daemon) openWrtScopeStateLocked(cfg *model.Config, firewallReady bool) 
 	if cfg == nil || cfg.OpenWrtScope == nil {
 		return ""
 	}
-	if d.rollbackPending != nil || !firewallReady ||
+	if d.apply.rollbackPendingLocked() != nil || !firewallReady ||
 		d.plan.OpenWrtScope == nil || !openWrtScopePlanMatches(d.plan.OpenWrtScope, cfg.OpenWrtScope) {
 		return openWrtScopeUnavailable
 	}

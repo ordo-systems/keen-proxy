@@ -20,8 +20,8 @@ func isNativeNFT(plan netfilter.Plan) bool {
 
 func (d *Daemon) usesNativeFirewallLocked() bool {
 	prev := d.cfg
-	if d.rollbackPending != nil {
-		prev = d.rollbackPending
+	if pending := d.apply.rollbackPendingLocked(); pending != nil {
+		prev = pending
 	}
 	return isNativeNFT(d.plan) || (prev != nil && prev.Firewall.EffectiveBackend() == model.FirewallBackendNFTables)
 }

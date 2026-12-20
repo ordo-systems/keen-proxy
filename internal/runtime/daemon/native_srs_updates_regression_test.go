@@ -172,7 +172,7 @@ func TestNativeSRSUpdatesRefreshInterleavings(t *testing.T) {
 					case "replaced":
 						d.cfg.Revision = "replacement"
 					case "rollback":
-						d.rollbackPending = d.cfg
+						d.apply.rollbackPending = d.cfg
 					}
 					d.mu.Unlock()
 					if err := d.RefreshNativeSRS(t.Context(), "next"); !errors.Is(err, ErrNativeSRSBusy) {
@@ -293,21 +293,21 @@ func TestNativeSRSUpdatesRecovery(t *testing.T) {
 		synctest.Wait()
 		d.mu.Lock()
 		d.cfg = cfg
-		d.startupBlocked = make(chan struct{})
-		d.rollbackPending = cfg
+		d.apply.startupBlocked = make(chan struct{})
+		d.apply.rollbackPending = cfg
 		d.mu.Unlock()
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		wantNativeSRSUpdateCheck(t, d, "feed", 0)
 		d.mu.Lock()
-		d.startupBlocked = nil
+		d.apply.startupBlocked = nil
 		d.mu.Unlock()
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		wantNativeSRSUpdateCheck(t, d, "feed", 0)
 		wantNativeSRSUpdateWarnings(t, warnings)
 		d.mu.Lock()
-		d.rollbackPending = nil
+		d.apply.rollbackPending = nil
 		d.mu.Unlock()
 		time.Sleep(time.Minute)
 		synctest.Wait()

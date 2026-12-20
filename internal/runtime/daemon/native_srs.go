@@ -97,11 +97,11 @@ func (d *Daemon) NativeSRSStatuses() []NativeSRSStatus {
 		if state.source != source {
 			state = NativeSRSStatus{ID: source.ID}
 		}
-		state.RecoveryRequired = d.startupNativeSRSRecovery
-		if d.startupBlocked == nil && d.rollbackPending == nil && d.planOn {
+		state.RecoveryRequired = d.apply.startupNativeSRSRecoveryLocked()
+		if !d.apply.isStartupBlockedLocked() && d.apply.rollbackPendingLocked() == nil && d.planOn {
 			state.ActiveDigest = source.Digest
 			state.ActiveRuleCount = d.nativeSRSRuleCounts[source.Digest]
-			if state.Error == "" && d.unsaved == d.cfg {
+			if state.Error == "" && d.apply.unsavedLocked() == d.cfg {
 				state.Error = "native SRS active but configuration save is pending"
 			}
 		}
@@ -169,7 +169,7 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 }
 
 func (d *Daemon) nativeSRSActivationBlockedLocked() bool {
-	return d.startupBlocked != nil || d.rollbackPending != nil
+	return d.apply.isStartupBlockedLocked() || d.apply.rollbackPendingLocked() != nil
 }
 
 // nativeSRSRefreshCandidate runs with nativeSRSWork held but without mu so

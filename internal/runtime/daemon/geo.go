@@ -446,7 +446,7 @@ func (d *Daemon) reconcileGeoUpdate(ctx context.Context, manual, reload bool, in
 		d.geo.activationFailures = 0
 		d.geo.activationNext = time.Time{}
 	}
-	if d.startupBlocked != nil {
+	if d.apply.isStartupBlockedLocked() {
 		return d.retryGeoActivationLocked(ctx, manual)
 	}
 	if !reloaded {
@@ -465,7 +465,7 @@ func (d *Daemon) reconcileGeoUpdate(ctx context.Context, manual, reload bool, in
 // retryGeoActivationLocked retries the saved configuration only after the
 // required trees are valid. Manual attempts bypass activation backoff.
 func (d *Daemon) retryGeoActivationLocked(ctx context.Context, manual bool) error {
-	if !d.startupGeoRecovery || d.saveDurabilityUncertain || d.recoveryConfigStale ||
+	if !d.apply.startupGeoRecoveryLocked() || d.apply.saveDurabilityUncertainLocked() || d.apply.recoveryConfigStaleLocked() ||
 		!d.geoRecoveryReadyLocked(d.cfg) {
 		return nil
 	}
@@ -632,10 +632,7 @@ func (out *GeoLookup) appendDatabaseResult(r GeoLookupResult) {
 // cannot close a database in use.
 func (d *Daemon) refreshConnCountries(ctx context.Context) {
 	d.mu.Lock()
-	hosts := map[string]string{}
-	for k, v := range d.serverHosts {
-		hosts[k] = v
-	}
+	hosts := d.apply.cloneServerHostsLocked()
 	d.mu.Unlock()
 	addrs := map[string]netip.Addr{}
 	for id, host := range hosts {

@@ -53,7 +53,7 @@ func TestReselectWithRegression(t *testing.T) {
 					},
 					failoverErrors: map[string]error{"b1": rollbackFault},
 				},
-				subscriptionRuntime: subscriptionRuntime{
+				subscriptions: subscriptionRuntime{
 					subChains: []compile.SubscriptionChain{
 						{ID: "manual", Tag: "manual-keep", Mode: model.SubscriptionManual, Selected: "m1",
 							Members: []string{"m0", "m1", "m2"}, ManualOrder: []string{"m1", "m2"}},
@@ -171,7 +171,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 					},
 					active: map[string]string{"other": "b", "other-feed": "p1"},
 				},
-				subscriptionRuntime: subscriptionRuntime{
+				subscriptions: subscriptionRuntime{
 					subChains: []compile.SubscriptionChain{
 						{ID: "other-feed", Tag: "other-feed", Mode: model.SubscriptionManual,
 							Members: []string{"p1", "p2"}, ManualOrder: []string{"p1", "p2"}},
@@ -184,7 +184,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 			}
 			d.failover.setActiveLocked(tc.target, tc.active)
 			if tc.rollback {
-				d.rollbackPending = &model.Config{}
+				d.apply.rollbackPending = &model.Config{}
 			}
 			if tc.noConfig {
 				d.cfg = nil
@@ -204,7 +204,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 			}
 			if tc.wantManualOrder != nil {
 				chain[0] = "probe-local"
-				for _, sc := range d.subChains {
+				for _, sc := range d.subscriptions.subChains {
 					if sc.ID == tc.target && !slices.Equal(sc.ManualOrder, tc.wantManualOrder) {
 						t.Errorf("configured manual order = %v after recovery, want %v", sc.ManualOrder, tc.wantManualOrder)
 					}

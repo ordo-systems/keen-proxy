@@ -59,7 +59,7 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 			if tt.sameIngress {
 				rollbackInterface = "br-observed"
 			}
-			d.rollbackIngress = []string{rollbackInterface}
+			d.apply.rollbackIngress = []string{rollbackInterface}
 			reads := 0
 			d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 				reads++
@@ -70,7 +70,7 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 					Ingress: topology.IngressSelection{Interfaces: []string{"br-observed"}}}, tt.readErr
 			}
 			d.mu.Lock()
-			err := d.restoreConfigurationLocked(ctx, cfg, d.rollbackIngress, d.plan.Interfaces)
+			err := d.restoreConfigurationLocked(ctx, cfg, d.apply.rollbackIngress, d.plan.Interfaces)
 			d.mu.Unlock()
 			if err == nil || tt.wantCause != nil && !errors.Is(err, tt.wantCause) ||
 				tt.wantStage != "" && configFailureStage(err) != tt.wantStage ||
@@ -84,12 +84,12 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 			wantTopology := topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{
 				Interfaces: []string{"br-draft"},
 			}}
-			if d.cfg.Revision != "draft" || d.live.Load() != cfg || d.rollbackPending != cfg ||
-				!slices.Equal(d.rollbackIngress, []string{rollbackInterface}) || !reflect.DeepEqual(d.topology, wantTopology) ||
+			if d.cfg.Revision != "draft" || d.live.Load() != cfg || d.apply.rollbackPending != cfg ||
+				!slices.Equal(d.apply.rollbackIngress, []string{rollbackInterface}) || !reflect.DeepEqual(d.topology, wantTopology) ||
 				!reflect.DeepEqual(d.plan, wantPlan) || !d.planOn || !d.planPending || d.planDetachPending ||
 				d.dnsResumeAfterFirewall || d.dependenciesPending {
 				t.Errorf("failure disturbed accepted recovery state: config=%s topology=%+v plan=%+v rollback ingress=%v",
-					d.cfg.Revision, d.topology, d.plan, d.rollbackIngress)
+					d.cfg.Revision, d.topology, d.plan, d.apply.rollbackIngress)
 			}
 			if want := configurationRestoreAcceptedNeighbors(); !reflect.DeepEqual(d.neighbors, want) {
 				t.Errorf("routing neighbors = %+v, want %+v", d.neighbors, want)
@@ -135,8 +135,8 @@ func configurationRestoreFixture(t *testing.T) (*Daemon, *model.Config) {
 	oldIP := netip.MustParseAddr("192.0.2.11")
 	const oldMAC = "02:00:00:00:00:11"
 	d := &Daemon{
-		cfg:          &model.Config{Revision: "draft"},
-		applyRuntime: applyRuntime{rollbackPending: cfg},
+		cfg:   &model.Config{Revision: "draft"},
+		apply: applyRuntime{rollbackPending: cfg},
 		opt: Options{ARPPath: path, RuleSetDir: filepath.Join(dir, "rules"), WatchInterval: time.Hour,
 			Firewall: &netfilter.Firewall{Run: firewallPlanRunner{}}},
 		log: slog.New(slog.DiscardHandler),

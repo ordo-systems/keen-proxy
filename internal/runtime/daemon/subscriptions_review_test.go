@@ -65,7 +65,7 @@ func TestSourceChangeDiscardsInFlightFetch(t *testing.T) {
 	if cfg := d.Config(); len(cfg.SubscriptionMembers("feed")) != 0 {
 		t.Fatal("a fetch from a previous source generation installed members")
 	}
-	if st := d.subs["feed"]; st != nil {
+	if st := d.subscriptions.subs["feed"]; st != nil {
 		t.Fatalf("an old response repopulated refresh state: %+v", st)
 	}
 }
@@ -154,7 +154,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	if applied.Revision == "" || applied.Revision == stale.Revision || d.live.Load().Revision != applied.Revision {
 		t.Fatalf("the unsaved runtime configuration still carries the old revision: %q", applied.Revision)
 	}
-	if st.pending != nil || st.lastUpdated.IsZero() || !d.retiredTags[oldMember] {
+	if st.pending != nil || st.lastUpdated.IsZero() || !d.apply.retiredTags[oldMember] {
 		t.Fatal("the applied list was not recorded as live")
 	}
 	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
@@ -222,7 +222,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 	next.Connections = kept
 	d.trackRemovedConnectionsLocked(cfg, next)
 	d.retireRemovedLocked()
-	if !d.retiredTags[memberID] {
+	if !d.apply.retiredTags[memberID] {
 		t.Fatal("a removed tag with live flows must stay tracked")
 	}
 	if _, err := os.Stat(classFile); err != nil {
@@ -231,7 +231,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 
 	flow.Close()
 	d.retireRemovedLocked()
-	if d.retiredTags[memberID] {
+	if d.apply.retiredTags[memberID] {
 		t.Fatal("tag must retire after its last flow closes")
 	}
 	if _, err := os.Stat(classFile); !os.IsNotExist(err) {
@@ -246,8 +246,8 @@ func TestRetireRemovedConnections(t *testing.T) {
 	}
 	d.trackRemovedConnectionsLocked(next, &model.Config{Connections: []model.Connection{{ID: memberID}}})
 	d.retireRemovedLocked()
-	if len(d.retiredTags) != 0 {
-		t.Fatalf("retirement should be complete: %v", d.retiredTags)
+	if len(d.apply.retiredTags) != 0 {
+		t.Fatalf("retirement should be complete: %v", d.apply.retiredTags)
 	}
 	if _, err := os.Stat(classFile); err != nil {
 		t.Errorf("retirement removed a reintroduced class: %v", err)
@@ -412,7 +412,7 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 		if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
 			t.Fatal(err)
 		}
-		st := d.subs["feed"]
+		st := d.subscriptions.subs["feed"]
 		if st.pending == nil {
 			return ""
 		}
@@ -432,13 +432,13 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	if second == "" || second == first {
 		t.Fatal("withdrawn and restaged content reused a token")
 	}
-	d.subs["feed"].nextRetry = time.Now().Add(time.Hour)
+	d.subscriptions.subs["feed"].nextRetry = time.Now().Add(time.Hour)
 	next := d.Config()
 	next.Subscriptions[0].URL = replacement.URL
 	if err := d.Apply(t.Context(), next); !errors.Is(err, ErrConfigNotSaved) {
 		t.Fatalf("bad path should leave the new source live but unsaved: %v", err)
 	}
-	if st := d.subs["feed"]; st != nil {
+	if st := d.subscriptions.subs["feed"]; st != nil {
 		t.Fatalf("old source state retained after the live commit: %+v", st)
 	}
 	if members := d.Config().SubscriptionMembers("feed"); len(members) != 0 {
@@ -582,7 +582,7 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 	if err := d.RefreshSubscription(t.Context(), "feed"); err == nil {
 		t.Fatal("fixture should fail the activation preflight")
 	}
-	st := d.subs["feed"]
+	st := d.subscriptions.subs["feed"]
 	retry, failures := st.nextApplyRetry, st.applyFailures
 	if st.pending == nil || st.pending.revision == "" || failures != 1 || !time.Now().Before(retry) {
 		t.Fatal("transient failure must keep the staged list and set backoff")

@@ -12,7 +12,7 @@ import (
 // quarantineStaleBoundSourcesLocked fences retired members before replacing the
 // active core. A constructor failure can otherwise keep the old class routing.
 func (d *Daemon) quarantineStaleBoundSourcesLocked(candidate map[string][]string) {
-	active := d.activeRouteMetadata.Load()
+	active := d.apply.loadActiveRouteMetadata()
 	if active == nil {
 		return
 	}

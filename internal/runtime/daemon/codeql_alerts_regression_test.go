@@ -208,10 +208,10 @@ func TestStageRouteMetadataPreservesSelectorHeads(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &Daemon{cfg: cfg}
 			d.stageRouteMetadataLocked(tt.out)
-			if d.stagedRouteMetadata == nil {
+			if d.apply.stagedRouteMetadata == nil {
 				t.Fatal("route metadata was not staged")
 			}
-			exit, note := d.stagedRouteMetadata.describeExit(cfg, tt.selection)
+			exit, note := d.apply.stagedRouteMetadata.describeExit(cfg, tt.selection)
 			if exit != tt.wantExit || note != tt.wantNote {
 				t.Fatalf("describeExit = (%q, %q), want (%q, %q)", exit, note, tt.wantExit, tt.wantNote)
 			}

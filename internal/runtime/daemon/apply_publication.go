@@ -13,9 +13,10 @@ import (
 // work only once the runtime is accepted, even when a live save must be retried.
 func (d *Daemon) publishAppliedConfigLocked(prev, cfg *model.Config, activation chan struct{}, saveErr error) {
 	d.journals.SetLogLevel(cfg.System.LogLevel)
-	d.unsaved = nil
 	if saveErr != nil {
-		d.unsaved = cfg
+		d.apply.setUnsavedLocked(cfg)
+	} else {
+		d.apply.setUnsavedLocked(nil)
 	}
 	d.invalidateAppliedProbeEvidenceLocked(prev, cfg)
 	cfg.Revision = d.nextRevisionLocked()
@@ -27,11 +28,9 @@ func (d *Daemon) publishAppliedConfigLocked(prev, cfg *model.Config, activation 
 	if !d.fakeIPWithoutIngress() {
 		d.dnsAdmission.Resume()
 	}
-	d.recoveryConfigStale = false // The saved root and the retained configuration agree again.
+	d.apply.clearRecoveryConfigStaleLocked() // The saved root and the retained configuration agree again.
 	if activation != nil {
-		d.startupBlocked = nil
-		d.startupNativeSRSRecovery = false
-		d.startupGeoRecovery = false
+		d.apply.clearStartupActivationLocked()
 		d.geo.activationFailures = 0
 		d.geo.activationNext = time.Time{}
 		close(activation)

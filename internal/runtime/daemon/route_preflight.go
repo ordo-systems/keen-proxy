@@ -15,7 +15,7 @@ func (d *Daemon) acquireRouteLease(route netfilter.TProxyRoute) (func() error, e
 // current lease, and never exempts objects only borrowed by that lease.
 func (d *Daemon) inspectCandidateRoute(route netfilter.TProxyRoute) error {
 	var retiring *netfilter.TProxyRouteLease
-	if d.routeRelease != nil && (route != d.route || (d.startupBlocked != nil && d.routeReleasePending)) {
+	if d.routeRelease != nil && (route != d.route || (d.apply.isStartupBlockedLocked() && d.routeReleasePending)) {
 		retiring = d.routeLease
 	}
 	return route.Preflight(retiring)

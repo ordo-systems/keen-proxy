@@ -113,7 +113,7 @@ func TestProtectedFirewallPreparationRegression(t *testing.T) {
 				},
 			}
 			if tc.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 			releases := 0
 			d.routeRelease = func() error { releases++; return nil }

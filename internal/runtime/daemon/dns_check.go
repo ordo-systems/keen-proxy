@@ -62,7 +62,7 @@ func (d *Daemon) snapshotDNSCheckRuntime(udp bool) dnsCheckRuntime {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	runtime := dnsCheckRuntime{routes: d.cfg}
-	if d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
+	if !d.apply.isStartupBlockedLocked() && d.apply.rollbackPendingLocked() == nil && !d.dependenciesPending {
 		runtime.gen = d.eng.Generation()
 	}
 	if !udp {

@@ -23,11 +23,11 @@ func (d *Daemon) watch(ctx context.Context) {
 		return
 	}
 	d.ndms.observe(snapshot, reason)
-	if d.startupBlocked != nil {
+	if d.apply.isStartupBlockedLocked() {
 		_ = d.retryInactiveFirewallCleanupLocked(ctx)
 		return // discovery is still useful in management-only mode
 	}
-	if prev := d.rollbackPending; prev != nil {
+	if prev, rollbackIngress := d.apply.rollbackLocked(); prev != nil {
 		// Restore the previous snapshot before allowing neighbor refresh
 		// or firewall-only repair to update the plan.
 		retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -35,7 +35,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Rollback may stay pending while the previous ingress is unavailable.
 		// Keep its detached guard alive without depending on an fw4 event.
 		d.ensureDetachedScopeGuard(retryCtx)
-		if err := d.restoreConfigurationLocked(retryCtx, prev, d.rollbackIngress, nil); err != nil {
+		if err := d.restoreConfigurationLocked(retryCtx, prev, rollbackIngress, nil); err != nil {
 			d.log.Error("retry previous configuration", "reason", configFailureReason(err))
 		}
 		return

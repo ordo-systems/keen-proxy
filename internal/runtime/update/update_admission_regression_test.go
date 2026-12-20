@@ -90,7 +90,7 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 				assert.ErrorIs(t, err, tt.wantErr)
 			}
 			wantStarts := 0
-			if tt.wantErr == launchErr {
+			if errors.Is(tt.wantErr, launchErr) {
 				wantStarts = 1
 			}
 			assert.Equal(t, wantStarts, starts, "start count")

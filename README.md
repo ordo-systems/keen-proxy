@@ -196,6 +196,7 @@ By default, dry run prints the firewall plan, which can include local addresses.
 ```sh
 CGO_ENABLED=0 make test
 CGO_ENABLED=0 make vet
+CGO_ENABLED=0 make lint
 cd web && npm test && npm run build
 ```
 

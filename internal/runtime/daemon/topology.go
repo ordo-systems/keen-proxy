@@ -208,13 +208,14 @@ func (d *Daemon) prepareTopologyFakeIPLocked(ctx context.Context, topo topology.
 // fenceStaleFakeIPDNSLocked retires obsolete listeners and reports whether
 // eligible ingress needs a replacement before the plan can be rebuilt.
 func (d *Daemon) fenceStaleFakeIPDNSLocked(inactive bool, ifIndex int) bool {
-	if inactive {
+	switch {
+	case inactive:
 		if d.dns == nil {
 			return false
 		}
-	} else if d.dns != nil && d.dnsBoundIfIndex == ifIndex {
+	case d.dns != nil && d.dnsBoundIfIndex == ifIndex:
 		return false
-	} else if ifIndex == 0 && !d.recoveringFakeIPDNS() {
+	case ifIndex == 0 && !d.recoveringFakeIPDNS():
 		d.log.Warn("primary LAN interface missing; FakeIP DNS fenced", "interface", d.cfg.LAN.Interface)
 	}
 	d.fenceFakeIPRecoveryLocked()

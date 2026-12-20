@@ -214,7 +214,10 @@ func (r TProxyRoute) acquire(ops routeOps, rt *netlink.Route) (*TProxyRouteLease
 
 // Remove deletes every copy of the policy rule and removes the local route.
 func (r TProxyRoute) Remove() error {
-	for netlink.RuleDel(r.rule()) == nil {
+	for {
+		if err := netlink.RuleDel(r.rule()); err != nil {
+			break
+		}
 	}
 	rt, err := r.route()
 	if err != nil {

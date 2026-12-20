@@ -55,7 +55,7 @@ func NewArchiveAliases() Alias {
 			}
 		}
 		mac := hmac.New(sha256.New, key[:])
-		io.WriteString(mac, kind+"\x00"+value)
+		_, _ = io.WriteString(mac, kind+"\x00"+value)
 		return kind + "-" + hex.EncodeToString(mac.Sum(nil)[:8])
 	}
 }

@@ -316,15 +316,16 @@ func (o *clashStreamOptions) packetEncoding(kind string, out map[string]any) boo
 	}
 	// Mihomo VLESS defaults to XUDP unless packet addressing was requested.
 	// VMess defaults to raw packets and gives XUDP precedence.
-	if kind == "vless" {
+	switch {
+	case kind == "vless":
 		if encoding == "packetaddr" || o.PacketAddr && !o.XUDP {
 			encoding = "packetaddr"
 		} else {
 			encoding = "xudp"
 		}
-	} else if o.XUDP || encoding == "xudp" {
+	case o.XUDP || encoding == "xudp":
 		encoding = "xudp"
-	} else if o.PacketAddr {
+	case o.PacketAddr:
 		encoding = "packetaddr"
 	}
 	if encoding != "" {

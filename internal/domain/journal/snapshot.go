@@ -117,7 +117,7 @@ func visitEntries(input io.Reader, emit func(Entry) error) error {
 	reader := bufio.NewReaderSize(input, 64<<10)
 	for {
 		raw, err := readJournalLine(reader)
-		if err != nil && err != io.EOF {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 		var e Entry
@@ -126,7 +126,7 @@ func visitEntries(input io.Reader, emit func(Entry) error) error {
 				return err
 			}
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 	}
@@ -137,11 +137,11 @@ func visitEntries(input io.Reader, emit func(Entry) error) error {
 func readJournalLine(reader *bufio.Reader) ([]byte, error) {
 	const maxRecord = 1 << 20
 	part, err := reader.ReadSlice('\n')
-	if err != bufio.ErrBufferFull {
+	if !errors.Is(err, bufio.ErrBufferFull) {
 		return part, err
 	}
 	raw := slices.Clone(part)
-	for err == bufio.ErrBufferFull {
+	for errors.Is(err, bufio.ErrBufferFull) {
 		part, err = reader.ReadSlice('\n')
 		if len(raw)+len(part) > maxRecord {
 			raw = nil

@@ -373,7 +373,7 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 		if err := udpConn.SetWriteDeadline(time.Now().Add(socketWriteTimeout)); err != nil {
 			return false
 		}
-		defer udpConn.SetWriteDeadline(time.Time{})
+		defer func() { _ = udpConn.SetWriteDeadline(time.Time{}) }()
 	} else if resp.Len() > dns.MaxMsgSize {
 		// A rewritten binding can be larger than the upstream response.
 		// Try compression before deciding it cannot fit a TCP length prefix.
@@ -604,20 +604,6 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, fallback fallback
 		u.mu.Unlock()
 	}
 	return reply(req, dns.RcodeServerFailure), time.Time{}
-}
-
-// ExchangeContext applies the initial deadline but does not interrupt an
-// established UDP/TCP read on early cancellation. Close that socket explicitly.
-func exchangeDNS(ctx context.Context, c *dns.Client, req *dns.Msg, addr string) (*dns.Msg, error) {
-	conn, err := c.DialContext(ctx, addr)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	resp, _, err := c.ExchangeWithConnContext(ctx, req, conn)
-	return resp, err
 }
 
 // CloseIdle releases resolver connections and cancels outstanding requests.

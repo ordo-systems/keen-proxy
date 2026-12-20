@@ -281,7 +281,7 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 				if cause := errors.Unwrap(err); cause != nil {
 					err = cause
 				}
-				err = fmt.Errorf("DoH retry after stale pooled connection (%v) failed: %w", firstErr, err)
+				err = fmt.Errorf("DoH retry after stale pooled connection (%v) failed: %w", firstErr, err) //nolint:errorlint // intentionally wrap only the retry failure, not the stale-connection trigger
 			}
 		}
 	}

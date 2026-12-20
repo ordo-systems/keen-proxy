@@ -150,11 +150,11 @@ func NewDirectClient(lifetime context.Context, base *http.Client) (*http.Client,
 		return base, nil
 	}
 	tr := standard.Clone()
-	if tr.DialContext == nil && tr.Dial == nil {
+	if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // Preserve caller-supplied legacy Transport.Dial callbacks.
 		tr.DialContext = (&net.Dialer{}).DialContext
 	}
-	tr.DialContext = scopeDirectDial(lifetime, tr.DialContext, tr.Dial, false)
-	tr.DialTLSContext = scopeDirectDial(lifetime, tr.DialTLSContext, tr.DialTLS, true)
+	tr.DialContext = scopeDirectDial(lifetime, tr.DialContext, tr.Dial, false)         //nolint:staticcheck // Preserve caller-supplied legacy Transport.Dial callbacks.
+	tr.DialTLSContext = scopeDirectDial(lifetime, tr.DialTLSContext, tr.DialTLS, true) //nolint:staticcheck // Preserve caller-supplied legacy Transport.DialTLS callbacks.
 	client := *base
 	client.Transport = tr
 	return &client, tr.CloseIdleConnections

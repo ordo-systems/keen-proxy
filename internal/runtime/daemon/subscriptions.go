@@ -97,7 +97,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		d.refreshSubscription(ctx, id, "periodic")
+		_ = d.refreshSubscription(ctx, id, "periodic")
 	}
 }
 
@@ -118,7 +118,7 @@ func (d *Daemon) prepareSubscriptionTick(ctx context.Context) []string {
 			continue
 		}
 		st := d.subStateLocked(s.ID)
-		d.applyPendingLocked(ctx, s.ID, false)
+		_ = d.applyPendingLocked(ctx, s.ID, false)
 		if d.subscriptionRefreshDueLocked(s, st, now) {
 			due = append(due, s.ID)
 		}
@@ -393,7 +393,7 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	// that are engine-valid but forbidden for the current routing targets,
 	// and persisting those would break the next startup.
 	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("%w: %v", errInvalidRevision, err)
+		return fmt.Errorf("%w: %w", errInvalidRevision, err)
 	}
 	if err := d.checkRefreshedConfigSizeLocked(cfg); err != nil {
 		return err

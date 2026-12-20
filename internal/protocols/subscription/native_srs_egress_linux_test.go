@@ -3,10 +3,12 @@
 package subscription
 
 import (
+	"net/netip"
 	"os"
 	"os/exec"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/platform/publicip"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -14,6 +16,12 @@ import (
 // The integration runner installs these routes on a dummy device in its own
 // namespace. This checks only kernel route admission and opens no connections.
 func TestNativeSRSEgressRoutes(t *testing.T) {
+	egressDevice := func(address string, lan []string) (string, error) {
+		endpoint, err := netip.ParseAddrPort(address)
+		require.NoError(t, err, "parse fixture address")
+		return publicip.EgressDevice(t.Context(), endpoint.Addr(), lan)
+	}
+
 	for _, tc := range []struct {
 		name, address string
 		lan           []string
@@ -28,11 +36,11 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 		{name: "IPv6 routed through WAN", address: "[2001:db8:2::2]:443", allow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := nativeSRSEgressDevice(t.Context(), tc.address, tc.lan)
+			_, err := egressDevice(tc.address, tc.lan)
 			if tc.allow {
 				require.NoError(t, err, "route admission")
 			} else {
-				require.ErrorIs(t, err, errFeedDestination, "route admission")
+				require.ErrorIs(t, err, publicip.ErrEgressNotAllowed, "route admission")
 			}
 		})
 	}
@@ -46,10 +54,10 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 		out, err := exec.CommandContext(t.Context(), "ip", args...).CombinedOutput()
 		require.NoError(t, err, "install fixture route: %s", out)
 	}
-	_, err := nativeSRSEgressDevice(t.Context(), "203.0.113.2:443", nil)
+	_, err := egressDevice("203.0.113.2:443", nil)
 	require.NoError(t, err, "gatewayless default route")
-	_, err = nativeSRSEgressDevice(t.Context(), "198.51.100.2:443", nil)
-	require.ErrorIs(t, err, errFeedDestination, "explicit on-link route")
+	_, err = egressDevice("198.51.100.2:443", nil)
+	require.ErrorIs(t, err, publicip.ErrEgressNotAllowed, "explicit on-link route")
 
 	// Policy routing can send TCP through a different interface than an
 	// address-only lookup. Verify the real socket is constrained before connect.
@@ -72,7 +80,7 @@ func TestNativeSRSEgressRoutes(t *testing.T) {
 	defer file.Close()
 	raw, err := file.SyscallConn()
 	require.NoError(t, err)
-	require.NoError(t, bindNativeSRSEgress(t.Context(), "203.0.113.2:443", []string{"srslan"}, raw))
+	require.NoError(t, bindFeedEgress(t.Context(), "203.0.113.2:443", []string{"srslan"}, raw))
 	device, err := unix.GetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
 	require.NoError(t, err, "TCP socket is not confined to the WAN fixture")
 	require.Equal(t, "srswan", device, "TCP socket is not confined to the WAN fixture")

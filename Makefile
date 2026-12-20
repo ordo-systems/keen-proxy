@@ -10,6 +10,8 @@ endif
 
 # Use the compiler pinned by go.mod, not whichever Go is on PATH.
 GO ?= env GOTOOLCHAIN=go$(shell awk '$$1 == "go" {print $$2}' go.mod) go
+GOLANGCI_LINT_VERSION := v2.16.0
+GOLANGCI_LINT ?= $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 # Prefer an installed nvm Node 22 toolchain; Vite needs Node 20.19+ or 22.12+.
 NODE_BIN ?= $(shell ls -d $(HOME)/.nvm/versions/node/v22.*/bin 2>/dev/null | tail -1)
@@ -17,7 +19,7 @@ NPM := PATH="$(NODE_BIN):$$PATH" npm
 # Preview identity is separate from the last published installer version.
 DEMO_VERSION = $(shell PATH="$(NODE_BIN):$$PATH" node -p "require('./web/src/demo/release.json').version")
 
-.PHONY: test test-race coverage vet web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets vulncheck sbom
+.PHONY: test test-race coverage vet lint web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets vulncheck sbom
 
 check-language:
 	python3 -B -m unittest discover -s test/language -v
@@ -62,6 +64,10 @@ coverage:
 vet:
 	$(GO) vet -tags $(TAGS) ./...
 	$(GO) vet -tags keenproxy_lite,$(PROTO_TAGS) ./internal/runtime/engine/ ./internal/protocols/links/
+
+lint:
+	$(GOLANGCI_LINT) run --build-tags $(TAGS) ./...
+	$(GOLANGCI_LINT) run --build-tags keenproxy_lite,$(PROTO_TAGS) ./internal/runtime/engine/ ./internal/protocols/links/
 
 # Share the actual full-build tags and compiler with both memory fixtures.
 memory-build-settings:

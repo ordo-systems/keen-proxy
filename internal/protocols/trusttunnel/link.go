@@ -193,7 +193,7 @@ func derToPEM(der []byte) string {
 		if n <= 0 || n > len(der) {
 			n = len(der)
 		}
-		pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: der[:n]})
+		_ = pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: der[:n]})
 		der = der[n:]
 	}
 	return b.String()

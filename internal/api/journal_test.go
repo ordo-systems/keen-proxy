@@ -96,6 +96,7 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 		require.NoError(t, err)
+		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode, "stream status")
 		lines := bufio.NewScanner(resp.Body)
 		for _, want := range []string{": ok", "", ": ping", ""} {

@@ -351,15 +351,15 @@ func (t *gatedTProxy) NewConnection(ctx context.Context, conn net.Conn, metadata
 func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	a := admissionFrom(ctx)
 	if err := ctx.Err(); err != nil {
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		_ = N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
 	if !a.claimUDP() {
-		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+		_ = N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
 	if t.state.sourceFence.quarantined(source.Addr.Unmap()) {
-		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		_ = N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
 		return
 	}
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)

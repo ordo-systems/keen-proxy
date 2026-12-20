@@ -75,7 +75,7 @@ func parseClash(text string) ([]Server, error) {
 	if err := dec.Decode(&doc); err != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 		return nil, errClashYAML
 	}
-	if err := dec.Decode(&extra); err != io.EOF {
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errClashYAML
 	}
 	root := doc.Content[0]
@@ -202,7 +202,7 @@ func boundedClashNode(node *yaml.Node, depth int, remaining *int) bool {
 	if depth > 16 || *remaining == 0 || node.Kind == yaml.AliasNode || node.Tag == "!!merge" || len(node.Content) > 256 {
 		return false
 	}
-	*remaining = *remaining - 1
+	*remaining--
 	for _, child := range node.Content {
 		if !boundedClashNode(child, depth+1, remaining) {
 			return false

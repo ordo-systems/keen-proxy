@@ -215,7 +215,7 @@ func writeFile(dir, name string, data []byte, perm os.FileMode) error {
 			err = unix.Renameat(dirFD, tmp, dirFD, name)
 		}
 		if err != nil {
-			unix.Unlinkat(dirFD, tmp, 0)
+			_ = unix.Unlinkat(dirFD, tmp, 0)
 		}
 	}
 	if err != nil {

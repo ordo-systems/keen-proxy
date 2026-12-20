@@ -77,7 +77,7 @@ func TestRecoverProtectedApplyFailureLogsSanitizedReasons(t *testing.T) {
 		d.log = slog.New(capture)
 		d.cfg = cfg
 		d.live.Store(cfg)
-		_, entry := d.recoverProtectedApplyFailureLocked(jump(), applyRollbackCheckpoint{previous: cfg}, true)
+		entry, _ := d.recoverProtectedApplyFailureLocked(jump(), applyRollbackCheckpoint{previous: cfg}, true)
 		require.NotNil(t, entry)
 		require.Equal(t, "Configuration apply failed", entry.Action)
 		got := capture.reason(t, "configuration failed to activate, interception remains inactive")
@@ -99,7 +99,7 @@ func TestRecoverProtectedApplyFailureLogsSanitizedReasons(t *testing.T) {
 			return topology.Topology{}, rollbackProblem
 		}
 		failure := jump()
-		err, entry := d.recoverProtectedApplyFailureLocked(failure, applyRollbackCheckpoint{
+		entry, err := d.recoverProtectedApplyFailureLocked(failure, applyRollbackCheckpoint{
 			previous: previous, ingress: []string{"old-lan"},
 		}, false)
 		require.ErrorIs(t, err, failure)

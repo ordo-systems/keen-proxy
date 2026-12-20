@@ -72,7 +72,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	w.Write(raw)
+	_, _ = w.Write(raw)
 }
 
 // redactedYAMLConfig strips sensitive fields without changing the applied snapshot.

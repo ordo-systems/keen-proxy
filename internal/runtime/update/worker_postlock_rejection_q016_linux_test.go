@@ -1,6 +1,7 @@
 package update
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,7 +44,7 @@ func TestQ016StartWorkerPostLockRejections(t *testing.T) {
 			target := releaseIdentity{tag: "v0.5.0", variant: "full"}
 			err := m.startWorker(current, target, nil, tt.migrate)
 			assert.ErrorIs(t, err, tt.wantErr, "startWorker")
-			if tt.wantErr == unix.EISDIR {
+			if errors.Is(tt.wantErr, unix.EISDIR) {
 				var pathErr *os.PathError
 				if assert.ErrorAs(t, err, &pathErr, "startWorker want an open error for the fixture log") {
 					assert.Equal(t, "open", pathErr.Op, "startWorker want an open error for the fixture log")

@@ -42,7 +42,7 @@ func (w *journalStreamProbe) SetWriteDeadline(deadline time.Time) error {
 	if deadline.IsZero() {
 		return w.record("clear")
 	}
-	return w.record("deadline " + deadline.Sub(time.Now()).String())
+	return w.record("deadline " + time.Until(deadline).String())
 }
 
 func (w *journalStreamProbe) Write(p []byte) (int, error) {

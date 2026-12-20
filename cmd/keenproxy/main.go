@@ -40,8 +40,14 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-// main selects read-only disclosure, dry-run, synthetic demo, or the live router lifecycle.
+// main exits with the status returned by run so deferred cleanup always executes.
 func main() {
+	os.Exit(run())
+}
+
+// run selects read-only disclosure, dry-run, synthetic demo, or the live router lifecycle
+// and returns the process exit code.
+func run() int {
 	configPath := flag.String("config", "/opt/etc/keenproxy/config.yaml", "configuration file path")
 	arpPath := flag.String("arp", "/proc/net/arp", "ARP table path")
 	ruleSetDir := flag.String("rule-sets", "/opt/var/lib/keenproxy/rule-sets", "derived rule-set directory")
@@ -66,49 +72,49 @@ func main() {
 
 	if nftRequested && ((*checkNFT && *verifyNFT) || otherMode || *autoloadUpdateGuard) {
 		fmt.Fprintln(os.Stderr, "-check-nft and -verify-nft cannot be combined with other operation modes")
-		os.Exit(1)
+		return 1
 	}
 	if *showSensitive && !*dryRun {
 		fmt.Fprintln(os.Stderr, "-show-sensitive requires -dry-run")
-		os.Exit(1)
+		return 1
 	}
 
 	if *autoloadUpdateGuard && otherMode {
 		fmt.Fprintln(os.Stderr, "-autoload-update-guard cannot be combined with other operation modes")
-		os.Exit(1)
+		return 1
 	}
 	if *startupProtocol {
 		fmt.Println("1")
-		return
+		return 0
 	}
 
 	if err := rejectAccessConflict(*key, *showURL, *dryRun, *uiDemo); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
 	if accessRequested {
 		if err := discloseAccess(os.Stdout, *configPath, *key); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	if *dryRun {
 		if err := printDryRun(*configPath, *arpPath, *ruleSetDir, *showSensitive); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 	if nftRequested {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := inspectNFT(ctx, *configPath, *arpPath, *ruleSetDir, *verifyNFT, topology.ReadConfigTopology); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -120,9 +126,9 @@ func main() {
 		fw.IPTables = *iptables
 		if err := daemon.AutoloadUpdateGuard(ctx, *configPath, fw); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	// Keep journals beside derived rule sets; the UI demo uses memory only.
@@ -141,15 +147,15 @@ func main() {
 	cfg, err := configstore.Load(*configPath)
 	if err != nil {
 		log.Error("configuration", "stage", "load", "reason", configstore.DiagnosticReason(err))
-		os.Exit(1)
+		return 1
 	}
 	journals.SetLogLevel(cfg.System.LogLevel)
 	if *uiDemo {
 		if err := serveAPI(ctx, cfg.API, demo.New(cfg), nil, log, nil); err != nil {
 			log.Error("web interface", "err", err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return 0
 	}
 
 	fw := netfilter.NewFirewall()
@@ -203,9 +209,9 @@ func main() {
 		}
 	}()
 	if err := d.Run(ctx); err != nil {
-		hook.Close()
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // singBoxLog exposes a retained pipe to each engine instance and mirrors its
@@ -222,7 +228,7 @@ func singBoxLog(j *journal.Journal, log *slog.Logger) string {
 }
 
 // singBoxPipe retains the writer so garbage collection cannot close the descriptor.
-var singBoxPipe *os.File
+var singBoxPipe *os.File //nolint:unused // Retains the writer so GC cannot close the pipe descriptor.
 
 // publishStartupState waits for a positive startup result from Run. Active
 // interception does not depend on the API; a parked daemon needs a bound API.
@@ -286,7 +292,8 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
 			// Don't copy private file paths into the journal.
-			if pathErr, ok := err.(*os.PathError); ok {
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
 				err = pathErr.Err
 			}
 			return fmt.Errorf("load panel TLS key pair: %w", err)
@@ -323,7 +330,7 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdownCtx)
+		_ = srv.Shutdown(shutdownCtx)
 	}()
 	log.Info("web interface", "addr", (&url.URL{Scheme: scheme, Host: ln.Addr().String()}).String())
 	if onListening != nil {
@@ -335,7 +342,7 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 	} else {
 		err = srv.Serve(ln)
 	}
-	if err == http.ErrServerClosed {
+	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err

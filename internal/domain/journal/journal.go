@@ -547,7 +547,7 @@ func (j *Journal) writeLocked(e *Entry) error {
 }
 
 func (j *Journal) pauseLocked(err error) error {
-	j.closeFileLocked()
+	_ = j.closeFileLocked()
 	first := j.retryAt.IsZero()
 	j.retryAt = time.Now().Add(persistenceBackoff)
 	if first {
@@ -929,7 +929,7 @@ func Format(kind Kind, e Entry) string {
 func (j *Journal) Close() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.closeFileLocked()
+	_ = j.closeFileLocked()
 }
 
 func (j *Journal) closeFileLocked() error {

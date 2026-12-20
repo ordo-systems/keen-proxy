@@ -161,12 +161,12 @@ func TestCheckNFTLegacyJumpsQueryOrderAndErrors(t *testing.T) {
 					filter:           `{"nftables":[` + filterTable + `]}`,
 				}, errs: map[string]error{tc.stopAt: tc.err}},
 				before: func(_ context.Context, key string) {
-					if key == tc.stopAt && tc.err == context.Canceled {
+					if key == tc.stopAt && errors.Is(tc.err, context.Canceled) {
 						cancel()
 					}
 				},
 			}
-			if tc.err == context.Canceled {
+			if errors.Is(tc.err, context.Canceled) {
 				delete(r.errs, tc.stopAt) // The canceled command must return ctx.Err itself.
 			}
 			err := (&Firewall{Run: r}).CheckNFTLegacyJumps(ctx)

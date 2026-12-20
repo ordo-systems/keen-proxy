@@ -119,9 +119,9 @@ func (r ndmsRouting) matchesProfileProjection(cfg *model.Config) bool {
 
 // reproject builds fresh member assignments and shares the selected raw host
 // table. It retains the accepted profile map only when the projection is unchanged.
-func (accepted ndmsRouting) reproject(cfg *model.Config, hosts map[string]string, projectionChanged bool) ndmsRouting {
+func (r ndmsRouting) reproject(cfg *model.Config, hosts map[string]string, projectionChanged bool) ndmsRouting {
 	routing := ndmsRouting{
-		profiles: accepted.profiles, hosts: hosts, members: make(map[string]string, len(hosts)),
+		profiles: r.profiles, hosts: hosts, members: make(map[string]string, len(hosts)),
 		inheritUnassigned: cfg.NDMSInheritUnassigned,
 	}
 	if projectionChanged {

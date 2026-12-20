@@ -129,7 +129,7 @@ func saveInstallationSecret(dir int, name string, secret *[installationSecretSiz
 	if err != nil {
 		return err
 	}
-	defer unix.Unlinkat(dir, tmp, 0)
+	defer func() { _ = unix.Unlinkat(dir, tmp, 0) }()
 	f := os.NewFile(uintptr(fd), tmp)
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()

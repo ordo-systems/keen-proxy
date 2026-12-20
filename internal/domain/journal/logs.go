@@ -202,7 +202,9 @@ func readSingBox(r io.Reader, j *Journal, mirror io.Writer, opt singBoxReaderOpt
 				warnOversized()
 				return
 			}
-			line = append(buf, frag...)
+			line = make([]byte, 0, len(buf)+len(frag))
+			line = append(line, buf...)
+			line = append(line, frag...)
 			buf = nil
 		}
 		recordSingBoxLine(string(line), j, mirror, opt.now())

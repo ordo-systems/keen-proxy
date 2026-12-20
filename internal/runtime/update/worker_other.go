@@ -22,9 +22,6 @@ func (*Manager) launchMigrationOverride(installState, releaseIdentity) error {
 func (*Manager) launchUpgrade(installState, releaseIdentity) error {
 	return ErrUnavailable
 }
-func (*Manager) launchPackage(installState, releaseIdentity) error {
-	return ErrMigrationUnavailable
-}
 
 // WithoutInstall runs the action directly where managed updates are unavailable.
 func (*Manager) WithoutInstall(action func() error) error { return action() }

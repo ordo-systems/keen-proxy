@@ -348,12 +348,12 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			if tt.cause != nil {
 				assert.ErrorIs(t, err, tt.cause)
 			}
-			if tt.sentinel == errInstallInterception {
+			if errors.Is(tt.sentinel, errInstallInterception) {
 				assert.ErrorIs(t, err, errInstallInterception)
 			} else {
 				assert.NotErrorIs(t, err, errInstallInterception)
 			}
-			if tt.sentinel == errPolicyRouteAcquisition {
+			if errors.Is(tt.sentinel, errPolicyRouteAcquisition) {
 				assert.ErrorIs(t, err, errPolicyRouteAcquisition)
 			} else {
 				assert.NotErrorIs(t, err, errPolicyRouteAcquisition)
@@ -365,7 +365,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			}
 			if err != nil {
 				got, want := configFailureReason(err), tt.reason
-				if tt.cause == engine.ErrFakeIPStore {
+				if errors.Is(tt.cause, engine.ErrFakeIPStore) {
 					// Both the explicit stage and the safe public reason survive.
 					assert.Equal(t, want, configFailureStage(err), "failure stage")
 					want = "FakeIP address book unavailable"

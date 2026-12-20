@@ -113,6 +113,7 @@ func assertStatusTimezoneFixture(t *testing.T, d *Daemon, fixturePath string) {
 // zone files or live sources.
 func readZoneinfoTestData(t *testing.T, name string) []byte {
 	t.Helper()
+	//nolint:staticcheck // SA1019: test reads zoneinfo.zip from the build toolchain without spawning go
 	path := filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip")
 	archive, err := zip.OpenReader(path)
 	require.NoError(t, err, "open Go zoneinfo test data")

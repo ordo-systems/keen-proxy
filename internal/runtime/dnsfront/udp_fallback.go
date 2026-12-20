@@ -93,7 +93,7 @@ func (a encryptedAttempt) record(leg int, success bool) {
 	defer a.mu.Unlock()
 	if success {
 		a.clientDownUntil[leg] = time.Time{}
-	} else if !a.cooled && a.clientDownUntil[leg] == a.downUntil {
+	} else if !a.cooled && a.clientDownUntil[leg].Equal(a.downUntil) {
 		// Neither a cooled attempt nor a concurrent failure extends a cooldown.
 		a.clientDownUntil[leg] = time.Now().Add(downDuration)
 	}

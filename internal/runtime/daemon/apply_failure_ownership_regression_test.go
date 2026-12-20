@@ -165,7 +165,7 @@ func (f applyFailureFixtureRunner) Run(ctx context.Context, input, name string, 
 }
 
 func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
-	run := func(d *Daemon, err error, rollback applyRollbackCheckpoint) (error, *journal.Entry) {
+	run := func(d *Daemon, err error, rollback applyRollbackCheckpoint) (*journal.Entry, error) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		return d.recoverProtectedApplyFailureLocked(err, rollback, false)
@@ -193,7 +193,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 					return topology.Topology{}, errors.New("unexpected rollback")
 				}
 				failure := errors.Join(engine.ErrRestartDeferred, tc.failure, errors.New("private detail"))
-				err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
+				entry, err := run(d, failure, applyRollbackCheckpoint{previous: prev})
 				require.Same(t, failure, err)
 				require.NotNil(t, entry)
 				require.Equal(t, "Configuration rejected", entry.Action)
@@ -216,7 +216,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 			return topology.Topology{}, errors.New("unexpected rollback")
 		}
 		failure := fmt.Errorf("restart: %w", engine.ErrRestartDeferred)
-		err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
+		entry, err := run(d, failure, applyRollbackCheckpoint{previous: prev})
 		require.Same(t, failure, err)
 		require.Nil(t, entry)
 		require.Zero(t, calls, "want no topology calls")
@@ -225,7 +225,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 	t.Run("ordinary failure has no firewall metadata", func(t *testing.T) {
 		d := newApplyFailureFixture(nil)
 		failure := atConfigStage(errors.New("private listener detail"), "prepare listener")
-		err, entry := run(d, failure, applyRollbackCheckpoint{})
+		entry, err := run(d, failure, applyRollbackCheckpoint{})
 		require.Same(t, failure, err)
 		require.NotNil(t, entry)
 		require.Equal(t, "Configuration apply failed", entry.Action)
@@ -256,7 +256,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				return errors.New("private detach detail")
 			})}
 			failure := &netfilter.RestoreFailure{Err: errors.New("private restore detail"), ExitCode: 2, Line: 5, Table: "nat"}
-			err, entry := run(d, failure, applyRollbackCheckpoint{previous: previous, ingress: []string{"old-lan"}})
+			entry, err := run(d, failure, applyRollbackCheckpoint{previous: previous, ingress: []string{"old-lan"}})
 			wantError := "configuration could not be applied; rollback failed"
 			wantDetails := "apply interception configuration: iptables-restore failed at line 5 (exit 2); rollback also failed: prepare runtime topology snapshot"
 			if livePlan {

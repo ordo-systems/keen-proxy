@@ -73,9 +73,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 	dns, native := decl.fallbackGroups(c, dir, nativeDir)
 	sort.Strings(geo.countries)
 	sort.Strings(geo.categories)
-	routed = append(explicit.routed, dns...)
-	routed = append(routed, native...)
-	routed = append(routed, database.routed...)
+	routed = slices.Concat(explicit.routed, dns, native, database.routed)
 	// Resolve pins after classification: a missing member blocks only this
 	// route's sources, never the global blocking tier.
 	for i := range routed {

@@ -500,15 +500,17 @@ func (c *Config) validateFakeIPInterception(add func(string, ...any)) {
 
 // validateDNSListener reports the first applicable listener error.
 func (c *Config) validateDNSListener(fakeIP bool, add func(string, ...any)) {
-	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
+	listen, err := netip.ParseAddrPort(c.DNS.Listen)
+	switch {
+	case err != nil:
 		add("dns.listen: %v", err)
-	} else if c.Firewall.Backend == FirewallBackendNFTables && listen.Port() == 0 {
+	case c.Firewall.Backend == FirewallBackendNFTables && listen.Port() == 0:
 		add("dns.listen: firewall.backend nftables requires a fixed nonzero port")
-	} else if fakeIP && listen.Addr() != netip.IPv4Unspecified() {
+	case fakeIP && listen.Addr() != netip.IPv4Unspecified():
 		add("fake_ip: requires the IPv4 wildcard DNS listen address (0.0.0.0)")
-	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {
+	case len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified():
 		add("dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0)")
-	} else if c.Intercept.conflictsWithTCPRedirect(listen) {
+	case c.Intercept.conflictsWithTCPRedirect(listen):
 		add("dns.listen: port %d is reserved for TCP interception", listen.Port())
 	}
 }
@@ -568,11 +570,12 @@ func (c *Config) validateNDMSProfiles(add func(string, ...any)) map[string]bool 
 	}
 	profiles := make(map[string]bool, len(c.NDMSProfiles))
 	for i, p := range c.NDMSProfiles {
-		if strings.TrimSpace(p.ID) == "" {
+		switch {
+		case strings.TrimSpace(p.ID) == "":
 			add("ndms_profiles[%d]: policy ID is required", i)
-		} else if profiles[p.ID] {
+		case profiles[p.ID]:
 			add("ndms_profiles[%d]: duplicate policy ID", i)
-		} else {
+		default:
 			profiles[p.ID] = true
 		}
 	}
@@ -689,11 +692,12 @@ func (c *Config) validateClients(conns map[string]*Connection, add func(string, 
 		where := fmt.Sprintf("clients[%d] %q", i, cl.Name)
 		validateDirectSources(fmt.Sprintf("clients[%d]", i), cl.DirectSourceIPv4, cl.DirectSourceIPv6, add)
 		mac, err := net.ParseMAC(cl.MAC)
-		if err != nil {
+		switch {
+		case err != nil:
 			add("%s: mac: %v", where, err)
-		} else if macs[mac.String()] {
+		case macs[mac.String()]:
 			add("%s: duplicate mac %s", where, mac)
-		} else {
+		default:
 			macs[mac.String()] = true
 		}
 		c.validateClientPin(i, cl, pinnedIPs, add)
@@ -855,7 +859,7 @@ func Parse(raw []byte) (*Config, error) {
 		return nil, fmt.Errorf("parse configuration: %w", err)
 	}
 	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("expected exactly one YAML document")
 	}
 	c.Defaults()

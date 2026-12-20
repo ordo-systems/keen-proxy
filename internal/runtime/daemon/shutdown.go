@@ -66,7 +66,7 @@ func (d *Daemon) removeRouteLocked() error {
 // restoreInactiveLocked tears down a failed first activation without activating
 // the saved configuration that was intentionally skipped at startup.
 func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
-	d.stopInterceptionLocked()
+	_ = d.stopInterceptionLocked()
 	d.apply.restoreActiveMemoryLimitLocked()
 	if !d.planDetachPending {
 		d.plan = netfilter.Plan{}
@@ -79,7 +79,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 	d.failover.setChainsLocked(nil)
 	d.subscriptions.setChainsLocked(nil)
 	d.apply.setServerHostsLocked(nil)
-	d.reselectLocked()
+	_ = d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 	d.resetDomainGeneration()
 }

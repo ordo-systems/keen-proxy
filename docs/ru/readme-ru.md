@@ -188,6 +188,7 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 ```sh
 CGO_ENABLED=0 make test
 CGO_ENABLED=0 make vet
+CGO_ENABLED=0 make lint
 cd web && npm test && npm run build
 ```
 

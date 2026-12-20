@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -157,7 +158,7 @@ func TestUnresolvedAdmissionDefersGatedSwap(t *testing.T) {
 					result <- core.checkRestartGate(ctx, func() bool { checks++; return true })
 				}()
 				synctest.Wait()
-				if want == context.Canceled {
+				if errors.Is(want, context.Canceled) {
 					cancel()
 				}
 				assert.ErrorIs(t, <-result, want, "unresolved admission")

@@ -30,6 +30,10 @@ const (
 	opkgGroupPollInterval = 25 * time.Millisecond
 )
 
+// entwarePrereqPackages is the fixed allowlist of Entware packages checked and
+// installed for package-based updates.
+var entwarePrereqPackages = [...]string{"openssl-util", "wget-ssl", "ca-bundle", "curl"}
+
 // Per-phase opkg timeouts and graceful shutdown window. Kept as package vars so
 // unit tests can exercise timeout and signal escalation paths deterministically.
 var (
@@ -213,7 +217,7 @@ func (m *Manager) InstallEntwarePrereqs(ctx context.Context) (EntwarePrereqs, er
 		return m.EntwarePrereqs(ctx), errors.New("opkg update reported a signature verification failure")
 	}
 	if err != nil {
-		reason, msg := classifyOpkgFailure("update", updateCtx, err, updateScan)
+		reason, msg := classifyOpkgFailure(updateCtx, "update", err, updateScan)
 		if m.log != nil {
 			m.log.Warn("entware prerequisite opkg update failed", "reason", reason, "packages", missing)
 		}
@@ -224,7 +228,7 @@ func (m *Manager) InstallEntwarePrereqs(ctx context.Context) (EntwarePrereqs, er
 	defer cancelInstall()
 	installArgs := append([]string{"install"}, missing...)
 	if installScan, err := runOpkgCommand(installCtx, opkg, env, installArgs...); err != nil {
-		reason, msg := classifyOpkgFailure("install", installCtx, err, installScan)
+		reason, msg := classifyOpkgFailure(installCtx, "install", err, installScan)
 		if m.log != nil {
 			m.log.Warn("entware prerequisite opkg install failed", "reason", reason, "packages", missing)
 		}
@@ -290,21 +294,18 @@ func probeWgetSSL(ctx context.Context, path string) bool {
 
 func scanEntwareOpkgConfig(prefix string) ([]string, bool) {
 	found := make(map[string]struct{})
-	unreadable := false
-
-	if !scanOpkgConfigFile(filepath.Join(prefix, "etc/opkg.conf"), found) {
-		unreadable = true
-	}
+	unreadable := !scanOpkgConfigFile(filepath.Join(prefix, "etc/opkg.conf"), found)
 
 	dirPath := filepath.Join(prefix, "etc/opkg")
 	dirInfo, err := os.Lstat(dirPath)
-	if err != nil {
+	switch {
+	case err != nil:
 		if !errors.Is(err, os.ErrNotExist) {
 			unreadable = true
 		}
-	} else if !dirInfo.IsDir() {
+	case !dirInfo.IsDir():
 		unreadable = true
-	} else {
+	default:
 		entries, err := os.ReadDir(dirPath)
 		if err != nil {
 			unreadable = true
@@ -550,7 +551,7 @@ func runOpkgCommand(ctx context.Context, opkg string, env []string, args ...stri
 	return scan, waitErr
 }
 
-func classifyOpkgFailure(action string, ctx context.Context, err error, scan *opkgOutputScanner) (reason, msg string) {
+func classifyOpkgFailure(ctx context.Context, action string, err error, scan *opkgOutputScanner) (reason, msg string) {
 	if action == "update" && scan != nil && scan.sigFailed {
 		return "signature_check_failed", "opkg update reported a signature verification failure"
 	}

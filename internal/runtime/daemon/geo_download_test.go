@@ -579,7 +579,10 @@ func TestGeoDownloadCancelsDetachedHTTPDial(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://192.0.2.2/file", nil)
-		_, err := client.Do(req)
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		done <- err
 	}()
 	select {

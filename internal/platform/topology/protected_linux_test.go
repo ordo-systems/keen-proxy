@@ -3,19 +3,19 @@ package topology
 import (
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
-
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
 // SnapshotProtectedPrefixes is a test-only helper that computes protected IPv4
@@ -945,5 +945,433 @@ func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
 			from.Attrs().AltNames = []string{alt}
 			checkReady()
 		})
+	}
+}
+
+func TestTopologyBridgeIdentityRejectsNestedMembership(t *testing.T) {
+	lan := model.LAN{Interface: "br-home"}
+	addrs := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
+	routes := []netlink.Route{
+		{Type: unix.RTN_UNICAST, Table: 700, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
+	}
+	for _, tt := range []struct {
+		name        string
+		portMaster  int
+		wantAllowed bool
+	}{
+		{name: "both members directly on the bridge", portMaster: 2, wantAllowed: true},
+		{name: "ethernet port below the bond member", portMaster: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bridge := testLink("bridge", 2, "br-home", 0)
+			bond := &netlink.Bond{LinkAttrs: netlink.LinkAttrs{Name: "lan-bond", Index: 3, MasterIndex: 2}}
+			port := testLink("device", 4, "lan-port", tt.portMaster)
+			links := []netlink.Link{port, bridge, bond}
+			for _, link := range links {
+				a := link.Attrs()
+				a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
+			}
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			require.NoError(t, err)
+			if tt.wantAllowed {
+				assert.NotEmpty(t, got.LANConfirmationCandidates["br-home"], "known flat membership should allow a candidate: %+v", got)
+				assert.Equal(t, "br-home", got.Ingress.LegacyInterface, "known flat membership should allow the legacy bridge exception: %+v", got)
+				assert.Equal(t, 2, got.PrimaryIfIndex)
+				assert.Equal(t, []string{"br-home"}, got.Ingress.Interfaces)
+				return
+			}
+			const reason = "ambiguous default route in table 700"
+			assert.Empty(t, got.LANConfirmationCandidates, "nested membership should keep the bridge veto without a confirmation candidate: %+v", got)
+			assert.Empty(t, got.Ingress.LegacyInterface)
+			assert.Equal(t, 0, got.PrimaryIfIndex)
+			assert.Empty(t, got.Ingress.Interfaces)
+			assert.Equal(t, reason, got.Ingress.Reason("br-home"))
+		})
+	}
+}
+
+func TestConfirmationLinkIdentityHardwareAddresses(t *testing.T) {
+	const index = 7
+	addrs := map[int][]netlink.Addr{index: {testIPv4("192.0.2.7/24")}}
+	wantIdentity := LinkIdentity{
+		Name: "fixture-port", Type: "device", MAC: "02:00:00:00:00:07",
+		Index: index, Addresses: []string{"192.0.2.7/24@0"},
+	}
+	for _, tt := range []struct {
+		name string
+		mac  net.HardwareAddr
+		want LinkIdentity
+	}{
+		{"missing hardware address", nil, LinkIdentity{}},
+		{"zero hardware placeholder", net.HardwareAddr{0, 0, 0, 0, 0, 0}, LinkIdentity{}},
+		{"group hardware address", net.HardwareAddr{3, 0, 0, 0, 0, 7}, LinkIdentity{}},
+		{"local unicast hardware address", net.HardwareAddr{2, 0, 0, 0, 0, 7}, wantIdentity},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			link := testLink("device", index, "fixture-port", 0)
+			link.Attrs().HardwareAddr = tt.mac
+			got, numbered := ConfirmationLinkIdentity(link, addrs, nil)
+			wantNumbered := tt.want.Index != 0
+			assert.Equal(t, wantNumbered, numbered, "numbered")
+			assert.Equal(t, tt.want, got, "identity")
+		})
+	}
+}
+
+func TestTopologyIngressProtectionReasonPrecedence(t *testing.T) {
+	links := []netlink.Link{
+		testLink("bridge", 2, "br-home", 0),
+		testLink("device", 3, "wan-manual", 0),
+		testLink("device", 4, "wan-firmware", 0),
+		testLink("device", 5, "wan-route", 0),
+	}
+	lan := model.LAN{
+		Interface: "br-home", WAN: "wan-manual",
+		AdditionalInterfaces: []string{"wan-manual", "wan-firmware", "wan-route"},
+	}
+	addrs := map[int][]netlink.Addr{
+		2: {testIPv4("192.0.2.1/24")}, 3: {testIPv4("198.51.100.1/24")},
+		4: {testIPv4("198.51.100.2/24")}, 5: {testIPv4("198.51.100.3/24")},
+	}
+	routes := []netlink.Route{
+		{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 3},
+		{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 4},
+		{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 5},
+	}
+	roles := wanroles.View{Protected: map[string]string{
+		"wan-manual": "additional firmware evidence", "wan-firmware": "firmware provider role",
+	}}
+	want := map[string]string{
+		"wan-manual":   "configured WAN interface",
+		"wan-firmware": "firmware provider role",
+		"wan-route":    "carries the default route",
+	}
+	check := func(t *testing.T, links []netlink.Link, routes []netlink.Route, wantReasons map[string]string, wantIngress []string) {
+		t.Helper()
+		got, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		require.NoError(t, err)
+		require.Equal(t, wantReasons, got.ProtectedInterfaces, "got %+v", got)
+		if len(wantIngress) == 0 {
+			require.Empty(t, got.Ingress.Interfaces, "got %+v", got)
+		} else {
+			require.Equal(t, wantIngress, got.Ingress.Interfaces, "got %+v", got)
+		}
+		for name, reason := range wantReasons {
+			assert.Equal(t, reason, got.Ingress.Reason(name), "ingress reason for %s", name)
+		}
+	}
+	t.Run("complete snapshot", func(t *testing.T) {
+		check(t, links, routes, want, []string{"br-home"})
+	})
+	unseen := netlink.Route{Type: unix.RTN_UNICAST, Table: 701, LinkIndex: 99}
+	incompleteRoutes := append(slices.Clone(routes), unseen)
+	const fallback = "default route egress is missing from link snapshot (table 701)"
+	incomplete := maps.Clone(want)
+	incomplete["br-home"] = fallback
+	t.Run("egress missing from link snapshot", func(t *testing.T) {
+		check(t, links, incompleteRoutes, incomplete, nil)
+	})
+	t.Run("incomplete IPv6 dump with unseen egress", func(t *testing.T) {
+		routes := append(slices.Clone(incompleteRoutes), netlink.Route{Family: netlink.FAMILY_V6, Type: unix.RTN_UNICAST, Table: 702})
+		reasons := maps.Clone(incomplete)
+		reasons["br-home"] = "incomplete default route egress in table 702"
+		check(t, links, routes, reasons, nil)
+	})
+	t.Run("repeated link name", func(t *testing.T) {
+		repeated := append(slices.Clone(links), testLink("device", 6, "wan-route", 0))
+		check(t, repeated, routes, want, []string{"br-home"})
+		repeatedReasons := maps.Clone(incomplete)
+		repeatedReasons["wan-route"] = fallback
+		check(t, repeated, incompleteRoutes, repeatedReasons, nil)
+	})
+}
+
+func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
+	addrUnavailable := errors.New("synthetic address read failure")
+	check := func(t *testing.T, got IngressSelection, interfaces []string, skipped []IngressSkip) {
+		t.Helper()
+		require.NotNil(t, got.Interfaces, "ingress = %+v", got)
+		if len(interfaces) == 0 {
+			require.Empty(t, got.Interfaces, "ingress = %+v", got)
+		} else {
+			require.Equal(t, interfaces, got.Interfaces, "ingress = %+v", got)
+		}
+		if len(skipped) == 0 {
+			require.Empty(t, got.Skipped, "ingress = %+v", got)
+		} else {
+			require.Equal(t, skipped, got.Skipped, "ingress = %+v", got)
+		}
+	}
+
+	t.Run("configured order and first skip reason", func(t *testing.T) {
+		links := []netlink.Link{
+			testLink("bridge", 5, "br-work", 0), testLink("device", 3, "provider", 0),
+			testLink("bridge", 4, "br-read", 0), testLink("bridge", 2, "br-home", 0),
+		}
+		lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"provider", "br-read", "missing", "br-work"}}
+		addrs := map[int][]netlink.Addr{
+			2: {testIPv4("192.0.2.1/24")}, 3: {testIPv4("198.51.100.1/24")},
+			4: {testIPv4("203.0.113.1/24")}, 5: {testIPv4("192.0.2.2/24")},
+		}
+		addrErr := map[int]error{3: addrUnavailable, 4: addrUnavailable}
+		protected := map[string]string{"provider": "configured WAN interface"}
+		got := SelectIngress(links, addrs, addrErr, lan, protected, false)
+		check(t, got, []string{"br-home", "br-work"}, []IngressSkip{
+			{Interface: "provider", Reason: "configured WAN interface"},
+			{Interface: "br-read", Reason: "IPv4 address unavailable: synthetic address read failure"},
+			{Interface: "missing", Reason: "interface is missing"},
+		})
+		got.Interfaces[1] = "changed"
+		assert.Equal(t, []string{"provider", "br-read", "missing", "br-work"}, []string(lan.AdditionalInterfaces), "selection aliases LAN configuration")
+	})
+
+	t.Run("first rejection wins even with legacy loopback enabled", func(t *testing.T) {
+		loop := testLink("device", 7, "loop-other", 0)
+		loop.Attrs().Flags = net.FlagLoopback
+		links := []netlink.Link{loop, testLink("bridge", 8, "read-failed", 0)}
+		lan := model.LAN{Interface: "missing-protected", AdditionalInterfaces: []string{"read-failed", "loop-other"}}
+		addrs := map[int][]netlink.Addr{7: {testIPv4("127.0.0.1/8")}}
+		protected := map[string]string{"missing-protected": "provider veto"}
+		check(t, SelectIngress(links, addrs, map[int]error{8: addrUnavailable}, lan, protected, true), nil, []IngressSkip{
+			{Interface: "missing-protected", Reason: "provider veto"},
+			{Interface: "read-failed", Reason: "IPv4 address unavailable: synthetic address read failure"},
+			{Interface: "loop-other", Reason: "loopback interface"},
+		})
+	})
+
+	t.Run("legacy loopback and address read order", func(t *testing.T) {
+		loop := testLink("device", 1, "lo", 0)
+		loop.Attrs().Flags = net.FlagLoopback
+		links := []netlink.Link{loop}
+		lan := model.LAN{Interface: "lo"}
+		addrs := map[int][]netlink.Addr{1: {testIPv4("127.0.0.1/8")}}
+		addrErr := map[int]error{1: addrUnavailable}
+		check(t, SelectIngress(links, addrs, addrErr, lan, nil, false), nil,
+			[]IngressSkip{{Interface: "lo", Reason: "loopback interface"}})
+		check(t, SelectIngress(links, addrs, addrErr, lan, nil, true), nil,
+			[]IngressSkip{{Interface: "lo", Reason: "IPv4 address unavailable: synthetic address read failure"}})
+		check(t, SelectIngress(links, addrs, nil, lan, nil, true), []string{"lo"}, nil)
+	})
+
+	t.Run("unusable addresses do not hide usable IPv4", func(t *testing.T) {
+		links := []netlink.Link{testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-work", 0)}
+		lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
+		unusable := []netlink.Addr{
+			{}, {IPNet: &net.IPNet{IP: net.IP{1, 2, 3}}},
+			testIPv4("2001:db8::1/64"), testIPv4("0.0.0.0/32"), testIPv4("224.0.0.1/32"),
+		}
+		addrs := map[int][]netlink.Addr{
+			2: unusable,
+			3: append(slices.Clone(unusable), testIPv4("198.51.100.1/24")),
+		}
+		check(t, SelectIngress(links, addrs, nil, lan, nil, false), []string{"br-work"},
+			[]IngressSkip{{Interface: "br-home", Reason: "no IPv4 address"}})
+	})
+
+	t.Run("last attributes win for repeated name", func(t *testing.T) {
+		loop := testLink("device", 7, "br-home", 0)
+		loop.Attrs().Flags = net.FlagLoopback
+		numbered := testLink("bridge", 8, "br-home", 0)
+		addrs := map[int][]netlink.Addr{8: {testIPv4("192.0.2.1/24")}}
+		lan := model.LAN{Interface: "br-home"}
+		check(t, SelectIngress([]netlink.Link{loop, numbered}, addrs, nil, lan, nil, false), []string{"br-home"}, nil)
+		check(t, SelectIngress([]netlink.Link{numbered, loop}, addrs, nil, lan, nil, false), nil,
+			[]IngressSkip{{Interface: "br-home", Reason: "loopback interface"}})
+	})
+}
+
+func TestLANConfirmationCountsTableAndLinkDefaultsSeparately(t *testing.T) {
+	bridge := testLink("bridge", 2, "br-home", 0)
+	bridge.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	links := []netlink.Link{bridge, testLink("device", 3, "uplink", 0)}
+	addrs := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
+	lan := model.LAN{Interface: "br-home", StrictIngress: true}
+
+	for _, tt := range []struct {
+		name        string
+		other       netlink.Route
+		confirmable bool
+	}{
+		{
+			name:        "IPv6 default in the same table on another link",
+			other:       netlink.Route{Family: netlink.FAMILY_V6, Table: 700, LinkIndex: 3, Gw: net.ParseIP("2001:db8::1")},
+			confirmable: true,
+		},
+		{
+			name:  "IPv4 default in the same table on another link",
+			other: netlink.Route{Family: netlink.FAMILY_V4, Table: 700, LinkIndex: 3, Gw: net.IPv4(198, 51, 100, 1)},
+		},
+		{
+			name:  "IPv6 default in another table on the bridge",
+			other: netlink.Route{Family: netlink.FAMILY_V6, Table: 711, LinkIndex: 2, Gw: net.ParseIP("2001:db8::1")},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.other.Type = unix.RTN_UNICAST
+			routes := []netlink.Route{
+				{Family: netlink.FAMILY_V4, Table: 700, Type: unix.RTN_UNICAST, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
+				tt.other,
+			}
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+			require.NoError(t, err)
+			require.Empty(t, got.Ingress.Interfaces, "the bridge must retain its route veto before confirmation: %+v", got)
+			require.Contains(t, got.Ingress.Reason("br-home"), "700", "the bridge must retain its route veto before confirmation: %+v", got)
+			candidates := got.LANConfirmationCandidates
+			if tt.confirmable {
+				assert.Len(t, candidates, 1, "confirmable=%v, got candidates %v", tt.confirmable, candidates)
+				assert.NotEmpty(t, candidates["br-home"], "confirmable=%v, got candidates %v", tt.confirmable, candidates)
+			} else {
+				assert.Empty(t, candidates, "confirmable=%v, got candidates %v", tt.confirmable, candidates)
+			}
+		})
+	}
+}
+
+func TestProtectedPrefixesExplicitOrNonUplinkWiredBridge(t *testing.T) {
+	links := []netlink.Link{
+		testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-peer", 0),
+		testLink("bridge", 4, "br-wired", 0), testLink("veth", 5, "wired-port", 4),
+	}
+	for _, tt := range []struct {
+		name       string
+		hasDefault bool
+		configured bool
+		wantWired  bool
+	}{
+		{name: "unconfigured wired bridge without default", wantWired: true},
+		{name: "unconfigured wired bridge with its own default", hasDefault: true},
+		{name: "configured wired bridge with its own default", hasDefault: true, configured: true, wantWired: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-peer"}}
+			if tt.configured {
+				lan.AdditionalInterfaces = append(lan.AdditionalInterfaces, "br-wired")
+			}
+			routes := []netlink.Route{
+				{Dst: testIPv4("192.0.2.0/24").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
+				{Dst: testIPv4("198.51.100.0/24").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 4, Scope: netlink.SCOPE_LINK},
+			}
+			if tt.hasDefault {
+				routes = append(routes, netlink.Route{
+					Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 4, Gw: net.IPv4(198, 51, 100, 1),
+				})
+			}
+			want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+			if tt.wantWired {
+				want = append(want, netip.MustParsePrefix("198.51.100.0/24"))
+			}
+			got, err := SnapshotProtectedPrefixes(links, routes, lan)
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "protected prefixes")
+		})
+	}
+}
+
+func TestTopologySnapshotReturnsPrefixError(t *testing.T) {
+	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
+	links := []netlink.Link{
+		testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-work", 0),
+		testLink("device", 4, "uplink", 0),
+	}
+	addrs := map[int][]netlink.Addr{
+		2: {testIPv4("192.0.2.1/24")}, 3: {testIPv4("198.51.100.1/24")},
+	}
+	dst := testIPv4("192.0.2.0/24").IPNet
+	routes := []netlink.Route{
+		{Dst: dst, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 2, Priority: 10},
+		{Dst: dst, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 4, Priority: 10},
+	}
+
+	got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
+	require.ErrorContains(t, err, "192.0.2.0/24", "want the conflicting prefix error")
+	require.ErrorContains(t, err, "equal-metric", "want the conflicting prefix error")
+	assert.Equal(t, Topology{}, got, "prefix failure published partial topology")
+}
+
+func TestTopologyLegacyRequiresKnownBridgeIdentity(t *testing.T) {
+	lan := model.LAN{Interface: "br-home"}
+	bridge := testLink("bridge", 2, "br-home", 0)
+	port := testLink("veth", 3, "home-port", 2)
+	bridge.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	links := []netlink.Link{bridge, port}
+	addrs := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
+	routes := []netlink.Route{
+		{Table: 700, Type: unix.RTN_UNICAST, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
+	}
+	read := func() Topology {
+		t.Helper()
+		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		require.NoError(t, err)
+		return got
+	}
+
+	got := read()
+	require.Empty(t, got.Ingress.Interfaces, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Empty(t, got.Ingress.LegacyInterface, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Equal(t, 0, got.PrimaryIfIndex, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Contains(t, got.Ingress.Reason("br-home"), "700", "bridge with an unidentified member lost its route veto: %+v", got)
+
+	port.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 3}
+	got = read()
+	assert.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "known bridge should receive the bridge-only legacy exception: %+v", got)
+	assert.Equal(t, "br-home", got.Ingress.LegacyInterface)
+	assert.Equal(t, 2, got.PrimaryIfIndex)
+	assert.NotEmpty(t, got.ProtectedInterfaces["home-port"])
+}
+
+func TestProtectedPrefixesRestoresMoreSpecificLAN(t *testing.T) {
+	lan := model.LAN{Interface: "br-home"}
+	links := []netlink.Link{testLink("bridge", 2, "br-home", 0), testLink("device", 3, "uplink", 0)}
+	routes := []netlink.Route{
+		{Dst: testIPv4("192.0.2.192/26").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 2},
+		{Dst: testIPv4("192.0.2.0/24").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 2},
+		{Dst: testIPv4("192.0.2.128/25").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 3},
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.192/26")}
+	got, err := SnapshotProtectedPrefixes(links, routes, lan)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "protected prefixes")
+}
+
+func TestProtectedPrefixesRequiresDirectLANForSingleAndMultipath(t *testing.T) {
+	links := []netlink.Link{testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-work", 0)}
+	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
+	const dst = "203.0.113.0/24"
+	for _, shape := range []struct {
+		name      string
+		multipath bool
+	}{{"single", false}, {"agreeing multipath", true}} {
+		for _, tt := range []struct {
+			name  string
+			gw    net.IP
+			via   netlink.Destination
+			encap netlink.Encap
+			want  []netip.Prefix
+		}{
+			{name: "connected", want: []netip.Prefix{netip.MustParsePrefix(dst)}},
+			{name: "gateway", gw: net.IPv4(192, 0, 2, 1)},
+			{name: "via another family", via: &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: net.ParseIP("2001:db8::1")}},
+			{name: "encapsulation", encap: &netlink.MPLSEncap{Labels: []int{100}}},
+		} {
+			t.Run(shape.name+"/"+tt.name, func(t *testing.T) {
+				route := netlink.Route{Dst: testIPv4(dst).IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST}
+				if shape.multipath {
+					route.MultiPath = []*netlink.NexthopInfo{
+						{LinkIndex: 2, Gw: tt.gw, Via: tt.via, Encap: tt.encap},
+						{LinkIndex: 3, Gw: tt.gw, Via: tt.via, Encap: tt.encap},
+					}
+				} else {
+					route.LinkIndex = 2
+					route.Gw, route.Via, route.Encap = tt.gw, tt.via, tt.encap
+				}
+				got, err := SnapshotProtectedPrefixes(links, []netlink.Route{route}, lan)
+				require.NoError(t, err)
+				if len(tt.want) == 0 {
+					assert.Empty(t, got, "protected prefixes")
+				} else {
+					assert.Equal(t, tt.want, got, "protected prefixes")
+				}
+			})
+		}
 	}
 }

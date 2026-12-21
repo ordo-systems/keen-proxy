@@ -2,6 +2,9 @@ package model
 
 import (
 	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -447,5 +450,448 @@ func TestFakeIPGroupValidation(t *testing.T) {
 			cfg.Defaults()
 			require.ErrorContains(t, cfg.Validate(), "fake_ip:", "expected FakeIP validation error")
 		})
+	}
+}
+
+func TestConfigDefaultsScalarsAndEmptyCollections(t *testing.T) {
+	fresh := Config{
+		SchemaVersion: 1,
+		API:           API{Listen: "0.0.0.0:8086", TokenFile: "/opt/etc/keenproxy/token"},
+		LAN:           LAN{Interface: "br0"},
+		DNS:           DNS{Listen: "0.0.0.0:5354", Fallback: "127.0.0.1:53"},
+		Failover:      Failover{URL: "http://cp.cloudflare.com/generate_204", Interval: 15, DownAfter: 60, UpAfter: 120},
+		Intercept:     Intercept{Mode: "redirect", TCPPort: 7901, UDPPort: 7902, FWMark: 0x2000, RouteTable: 120},
+		GeoIP: GeoIP{Databases: []GeoIPDatabase{
+			{ID: "dbip", Enabled: true}, {ID: "ip-location-db"}, {ID: "loyalsoldier"},
+			{ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
+		}},
+	}
+	configured := Config{
+		SchemaVersion: -2,
+		API:           API{Listen: "192.0.2.1:1234", TokenFile: "/synthetic/panel-token", NoTokenFrom: []string{}},
+		LAN:           LAN{Interface: " demo0 ", AdditionalInterfaces: lanInterfaceNames{}},
+		DNS:           DNS{Listen: "192.0.2.2:2345", Fallback: "192.0.2.3:3456", Upstreams: []string{}, Bootstrap: map[string]string{}},
+		Failover:      Failover{URL: "https://probe.example/check", Interval: -17, DownAfter: 47, UpAfter: 109},
+		Intercept:     Intercept{Mode: "tproxy", TCPPort: 4101, UDPPort: 5202, FWMark: 0x4242, RouteTable: 307},
+		GeoIP:         GeoIP{Databases: []GeoIPDatabase{}},
+		Connections:   []Connection{},
+		Subscriptions: []Subscription{},
+		Groups:        []Group{},
+		Networks:      []Network{},
+		Clients:       []Client{},
+	}
+	configuredWant := configured
+	configuredWant.GeoIP = fresh.GeoIP
+	configuredWant.DNS.Bootstrap = map[string]string{}
+	partial := Config{API: API{TokenFile: "/synthetic/token-only"}, Intercept: Intercept{UDPPort: 5202}, Failover: Failover{DownAfter: 47}}
+	partialWant := fresh
+	partialWant.API.TokenFile = "/synthetic/token-only"
+	partialWant.Intercept.UDPPort = 5202
+	partialWant.Failover.DownAfter = 47
+	for _, tc := range []struct {
+		name string
+		in   Config
+		want Config
+	}{
+		{"zero retains nil collections", Config{}, fresh},
+		{"set values and empty collections", configured, configuredWant},
+		{"independent sibling defaults", partial, partialWant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.in
+			for pass := 1; pass <= 2; pass++ {
+				cfg.Defaults()
+				assert.Equal(t, tc.want, cfg, "pass %d", pass)
+			}
+		})
+	}
+}
+
+func TestConfigDefaultsLegacyNormalizationAndOwnership(t *testing.T) {
+	const oldLink = " \ttt://legacy.example \n"
+	legacy := &TrustTunnel{Link: oldLink, Binary: "/synthetic/legacy-client", SocksPort: 3128}
+	conflict := TrustTunnel{Link: "tt://other.example"}
+	countries := []string{" jp ", "\tde\n", "jp", "\t"}
+	groups := []Group{
+		{Name: "later-name", Countries: countries, Categories: []string{" \u00a0\u0142ab \t", "a"}, DisabledCountries: []string{" jP "}, DisabledCategories: []string{" z ", "a"}, Entries: []string{" Keep.Example "}},
+		{Name: "earlier-name", Countries: []string{}, DisabledCategories: []string{}},
+	}
+	subscriptions := []Subscription{
+		{ID: "second-id", AutoUpdate: true},
+		{ID: "first-id", Mode: "manual", AutoUpdate: true, RefreshInterval: 750},
+		{ID: "local", Disabled: true},
+	}
+	connections := []Connection{
+		{ID: "migrate", Type: "trusttunnel", TrustTunnel: legacy, Disabled: true, Fallback: "direct"},
+		{ID: "conflict", Type: "link", Link: " tt://keep.example ", TrustTunnel: &conflict},
+		{ID: "redundant", Type: "link", Link: oldLink, TrustTunnel: legacy},
+	}
+	cfg := Config{
+		Groups: groups, Subscriptions: subscriptions, Connections: connections,
+		GeoIP: GeoIP{DownloadVia: "direct", File: "/synthetic/legacy.mmdb", URL: "https://ignored.example/db"},
+	}
+	wantGroups := []Group{
+		{Name: "later-name", Countries: []string{"JP", "DE", "JP", ""}, Categories: []string{"\u0141AB", "A"}, DisabledCountries: []string{"JP"}, DisabledCategories: []string{"Z", "A"}, Entries: []string{" Keep.Example "}},
+		{Name: "earlier-name", Countries: []string{}, DisabledCategories: []string{}},
+	}
+	wantSubscriptions := []Subscription{
+		{ID: "second-id", Mode: "auto", AutoUpdate: true, RefreshInterval: 600},
+		{ID: "first-id", Mode: "manual", AutoUpdate: true, RefreshInterval: 750},
+		{ID: "local", Mode: "auto", Disabled: true},
+	}
+	wantConnections := []Connection{
+		{ID: "migrate", Type: "link", Link: "tt://legacy.example", Disabled: true, Fallback: "direct"},
+		{ID: "conflict", Type: "link", Link: " tt://keep.example ", TrustTunnel: &TrustTunnel{Link: "tt://other.example"}},
+		{ID: "redundant", Type: "link", Link: oldLink},
+	}
+	wantGeo := GeoIP{DownloadVia: "direct", Databases: []GeoIPDatabase{
+		{ID: "custom", Name: "Custom", File: "/synthetic/legacy.mmdb", Enabled: true},
+		{ID: "dbip"}, {ID: "ip-location-db"}, {ID: "loyalsoldier"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
+	}}
+	for pass := 1; pass <= 2; pass++ {
+		cfg.Defaults()
+		for _, check := range []struct {
+			name      string
+			got, want any
+		}{
+			{"groups", cfg.Groups, wantGroups},
+			{"subscriptions", cfg.Subscriptions, wantSubscriptions},
+			{"connections", cfg.Connections, wantConnections},
+			{"geoip", cfg.GeoIP, wantGeo},
+			{"caller-owned groups", groups, wantGroups},
+			{"caller-owned labels", countries, []string{"JP", "DE", "JP", ""}},
+			{"caller-owned subscriptions", subscriptions, wantSubscriptions},
+			{"caller-owned connections", connections, wantConnections},
+			{"detached legacy payload", *legacy, TrustTunnel{Link: oldLink, Binary: "/synthetic/legacy-client", SocksPort: 3128}},
+		} {
+			assert.Equal(t, check.want, check.got, "pass %d: %s", pass, check.name)
+		}
+	}
+}
+
+func TestConfigDefaultsDatabasePriorityAndIndependence(t *testing.T) {
+	const legacyURL = "https://legacy.example/db"
+	existing := []GeoIPDatabase{{ID: "loyalsoldier", Enabled: true}, {ID: "dbip"}}
+	cfg := Config{GeoIP: GeoIP{Databases: existing, URL: legacyURL}}
+	want := GeoIP{URL: legacyURL, Databases: []GeoIPDatabase{
+		{ID: "loyalsoldier", Enabled: true}, {ID: "dbip"}, {ID: "ip-location-db"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
+	}}
+	for pass := 1; pass <= 2; pass++ {
+		cfg.Defaults()
+		assert.Equal(t, want, cfg.GeoIP, "pass %d: geoip", pass)
+	}
+
+	var first, second Config
+	first.Defaults()
+	second.Defaults()
+	require.NotEmpty(t, first.GeoIP.Databases, "fresh database list is missing")
+	require.NotEmpty(t, second.GeoIP.Databases, "fresh database list is missing")
+	first.GeoIP.Databases[0].Enabled = false
+	first.Defaults()
+	assert.Equal(t, GeoIPDatabase{ID: "dbip"}, first.GeoIP.Databases[0], "edited dbip")
+	assert.Equal(t, GeoIPDatabase{ID: "dbip", Enabled: true}, second.GeoIP.Databases[0], "independent dbip")
+}
+
+func TestParseEntryPrecedenceAndDiagnostics(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want Entry
+		err  string
+	}{
+		{name: "comment only", raw: " \t# country: US", err: "empty entry"},
+		{name: "legacy geoip", raw: " GEOIP:US # note", err: `"GEOIP:US": countries must be set in a separate group (countries), not as an entry`},
+		{name: "legacy negated geoip", raw: "!GeoIP: US", err: `"!GeoIP: US": countries must be set in a separate group (countries), not as an entry`},
+		{name: "legacy country", raw: "Country:US", err: `"Country:US": countries must be set in a separate group (countries), not as an entry`},
+		{name: "country label", raw: "Country", want: Entry{Kind: EntryDomain, Domain: "country"}},
+		{name: "address before domain", raw: " 192.0.2.7 # note", want: Entry{Kind: EntryPrefix, Prefix: netip.MustParsePrefix("192.0.2.7/32")}},
+		{name: "masked network", raw: "2001:db8::7/64", want: Entry{Kind: EntryPrefix, Prefix: netip.MustParsePrefix("2001:db8::/64")}},
+		{name: "decorated address is domain", raw: "*.192.0.2.7.", want: Entry{Kind: EntryDomain, Domain: "192.0.2.7"}},
+		{name: "legacy star on dotted domain", raw: "*Example.Test", want: Entry{Kind: EntryDomain, Domain: "example.test"}},
+		{name: "star on single label", raw: " *RU # note", err: `not a domain, IP, or subnet: "*RU"`},
+		{name: "wildcard and IDNA", raw: " *.EXAMPLE\u3002b\u00fccher. # note", want: Entry{Kind: EntryDomain, Domain: "example.xn--bcher-kva"}},
+		{name: "numeric label with IDNA edge dot", raw: "\uff11\uff10\u3002", err: "not a domain, IP, or subnet: \"\uff11\uff10\u3002\""},
+		{name: "separate numeric labels", raw: "1\u30022", want: Entry{Kind: EntryDomain, Domain: "1.2"}},
+		{name: "invalid IDNA in dotted name", raw: "bad_name.test", err: `not a domain, IP, or subnet: "bad_name.test"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseEntry(tc.raw)
+			assert.Equal(t, tc.want, got, "ParseEntry(%q)", tc.raw)
+			if tc.err == "" {
+				assert.NoError(t, err, "ParseEntry(%q)", tc.raw)
+			} else {
+				assert.EqualError(t, err, tc.err, "ParseEntry(%q)", tc.raw)
+			}
+		})
+	}
+}
+
+func TestFakeIPNamesRegression(t *testing.T) {
+	oversizedName := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 63)
+	oversizedLabel := strings.Repeat("a", 64) + ".example"
+	cfg := Config{Groups: []Group{
+		{Name: "Manual", FakeIP: true, Target: TargetDirect,
+			Entries: []string{
+				" Zeta.EXAMPLE. # * comment", "Beta.example", "b\u00fccher.example", "beta.example",
+				" Disabled.EXAMPLE. ", "*.disabled-wildcard.example", "shared.example",
+				"192.0.2.1", "198.51.100.0/24", "# empty",
+				" *.wild.example # comment", ".suffix.example", oversizedName, oversizedLabel,
+			},
+			DisabledEntries: []string{"disabled.example", "disabled-wildcard.example", "shared.example"}},
+		{Name: "Other", FakeIP: true, Target: "tunnel", Entries: []string{"alpha.example", "ZETA.example", "shared.example"}},
+		{Name: "Disabled", FakeIP: true, Disabled: true, Target: TargetBlock, Entries: []string{"disabled-group.example"}},
+		{Name: "No opt-in", Entries: []string{"not-opted-in.example"}},
+		{Name: "Blocked", FakeIP: true, Target: TargetBlock, Entries: []string{"blocked.example", "*.blocked.example"}},
+		{Name: "Preset", FakeIP: true, Preset: &Preset{ID: "test"}, Entries: []string{"preset.example"}},
+		{Name: "Rule set", FakeIP: true, NativeRuleSets: []string{"synthetic"}, Entries: []string{"native.example"}},
+		{Name: "UDP", FakeIP: true, UDPPorts: []string{"443"}, Entries: []string{"udp.example"}},
+		{Name: "Countries", FakeIP: true, Countries: []string{"FI"}, Entries: []string{"country.example"}},
+		{Name: "Categories", FakeIP: true, Categories: []string{"test"}, Entries: []string{"category.example"}},
+	}}
+
+	before, err := cfg.Marshal()
+	require.NoError(t, err)
+	want := []string{"alpha.example", "beta.example", "shared.example", "xn--bcher-kva.example", "zeta.example"}
+	if got := cfg.FakeIPNames(); assert.Equal(t, want, got, "FakeIPNames") {
+		got[0] = "changed.example"
+	}
+
+	var diagnostics []string
+	got := cfg.fakeIPNames(func(format string, args ...any) {
+		diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
+	})
+	assert.Equal(t, want, got, "FakeIP names with diagnostics")
+	wantDiagnostics := []string{
+		`groups[0] "Manual" fake_ip: " *.wild.example # comment" must be a plain domain name (no wildcard or leading dot)`,
+		`groups[0] "Manual" fake_ip: ".suffix.example" must be a plain domain name (no wildcard or leading dot)`,
+		fmt.Sprintf(`groups[0] "Manual" fake_ip: %q must be a plain domain name (no wildcard or leading dot)`, oversizedName),
+		fmt.Sprintf(`groups[0] "Manual" fake_ip: %q must be a plain domain name (no wildcard or leading dot)`, oversizedLabel),
+		`groups[4] "Blocked" fake_ip: only ordinary manual groups support FakeIP`,
+		`groups[5] "Preset" fake_ip: only ordinary manual groups support FakeIP`,
+		`groups[6] "Rule set" fake_ip: only ordinary manual groups support FakeIP`,
+		`groups[7] "UDP" fake_ip: only ordinary manual groups support FakeIP`,
+		`groups[8] "Countries" fake_ip: only ordinary manual groups support FakeIP`,
+		`groups[9] "Categories" fake_ip: only ordinary manual groups support FakeIP`,
+	}
+	assert.Equal(t, wantDiagnostics, diagnostics, "FakeIP diagnostics")
+
+	after, err := cfg.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "collecting or changing the returned names modified the configuration")
+	assert.Nil(t, (&Config{}).FakeIPNames(), "empty configuration")
+}
+
+func syntheticBypassRule() InterceptionBypass {
+	return InterceptionBypass{
+		Name: "test", Enabled: true, Protocols: []string{"tcp"},
+		Sources: []string{"192.0.2.3"}, Destinations: []string{"203.0.113.0/24"},
+	}
+}
+
+func TestBypassMatchesPreservesExpansionOrder(t *testing.T) {
+	scoped := InterceptionBypass{
+		Name: "guest", Enabled: true, Interface: "guest", Protocols: []string{"udp", "tcp"},
+		Sources: []string{"192.0.2.10", "192.0.2.32/27"}, Destinations: []string{"198.51.100.1", "198.51.100.0/25"},
+	}
+	skipped := syntheticBypassRule()
+	skipped.Enabled = false
+	skipped.Destinations = []string{"198.18.0.1"}
+	c := &Config{
+		LAN:                LAN{Interface: "home", AdditionalInterfaces: []string{"guest"}},
+		InterceptionBypass: []InterceptionBypass{scoped, skipped, syntheticBypassRule()},
+	}
+	want := []BypassMatch{
+		{"guest", "udp", netip.MustParsePrefix("192.0.2.10/32"), netip.MustParsePrefix("198.51.100.1/32")},
+		{"guest", "udp", netip.MustParsePrefix("192.0.2.10/32"), netip.MustParsePrefix("198.51.100.0/25")},
+		{"guest", "udp", netip.MustParsePrefix("192.0.2.32/27"), netip.MustParsePrefix("198.51.100.1/32")},
+		{"guest", "udp", netip.MustParsePrefix("192.0.2.32/27"), netip.MustParsePrefix("198.51.100.0/25")},
+		{"guest", "tcp", netip.MustParsePrefix("192.0.2.10/32"), netip.MustParsePrefix("198.51.100.1/32")},
+		{"guest", "tcp", netip.MustParsePrefix("192.0.2.10/32"), netip.MustParsePrefix("198.51.100.0/25")},
+		{"guest", "tcp", netip.MustParsePrefix("192.0.2.32/27"), netip.MustParsePrefix("198.51.100.1/32")},
+		{"guest", "tcp", netip.MustParsePrefix("192.0.2.32/27"), netip.MustParsePrefix("198.51.100.0/25")},
+		{"", "tcp", netip.MustParsePrefix("192.0.2.3/32"), netip.MustParsePrefix("203.0.113.0/24")},
+	}
+	got, err := c.BypassMatches(true)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	c.InterceptionBypass[1].Enabled = true
+	got, err = c.BypassMatches(false)
+	require.NoError(t, err, "inactive FakeIP must leave its range available")
+	require.Len(t, got, 10, "inactive FakeIP must leave its range available")
+	require.Equal(t, BypassMatch{"", "tcp", netip.MustParsePrefix("192.0.2.3/32"), netip.MustParsePrefix("198.18.0.1/32")}, got[8], "inactive FakeIP must leave its range available")
+}
+
+func TestBypassMatchesNilWhenNoRuleEmitsMatches(t *testing.T) {
+	disabled := syntheticBypassRule()
+	disabled.Enabled = false
+	for _, rules := range [][]InterceptionBypass{nil, {}, {disabled}} {
+		c := &Config{InterceptionBypass: rules}
+		got, err := c.BypassMatches(false)
+		assert.NoError(t, err, "rules=%#v", rules)
+		assert.Nil(t, got, "rules=%#v", rules)
+	}
+}
+
+func TestBypassMatchesFirstDiagnostic(t *testing.T) {
+	const invalidProtocols = "[1].protocols must contain tcp, udp or both without duplicates"
+	for _, tt := range []struct {
+		name   string
+		change func(*InterceptionBypass)
+		want   string
+		fakeIP bool
+	}{
+		{"name before interface", func(r *InterceptionBypass) { r.Name, r.Interface = " \t", "outside" }, "[1].name is required", false},
+		{"unconfigured interface before protocols", func(r *InterceptionBypass) { r.Interface, r.Protocols = "outside", nil }, "[1].interface must be a configured LAN interface", false},
+		{"configured unsafe interface", func(r *InterceptionBypass) { r.Interface = "unsafe+" }, "[1].interface must be a configured LAN interface", false},
+		{"missing protocols", func(r *InterceptionBypass) { r.Protocols = nil }, invalidProtocols, false},
+		{"too many protocols", func(r *InterceptionBypass) { r.Protocols = []string{"udp", "tcp", "icmp"} }, invalidProtocols, false},
+		{"duplicate protocols before unknown values", func(r *InterceptionBypass) { r.Protocols = []string{"icmp", "icmp"} }, invalidProtocols, false},
+		{"invalid protocol before missing sources", func(r *InterceptionBypass) { r.Protocols, r.Sources = []string{"udp", "icmp"}, nil }, "[1].protocols: expected tcp or udp", false},
+		{"missing sources", func(r *InterceptionBypass) { r.Sources = nil }, "[1] requires sources and destinations", false},
+		{"missing destinations", func(r *InterceptionBypass) { r.Destinations = nil }, "[1] requires sources and destinations", false},
+		{"disabled source before destination", func(r *InterceptionBypass) {
+			r.Enabled, r.Sources, r.Destinations = false, []string{"192.0.2.1/24"}, []string{"::1"}
+		}, `[1].sources: expected IPv4 address or network with prefix length 1–32, got "192.0.2.1/24"`, false},
+		{"disabled malformed destination", func(r *InterceptionBypass) {
+			r.Enabled, r.Destinations = false, []string{"::1"}
+		}, `[1].destinations: expected IPv4 address or network with prefix length 1–32, got "::1"`, false},
+		{"destination syntax before FakeIP conflict", func(r *InterceptionBypass) {
+			r.Destinations = []string{"198.18.0.1", "::1"}
+		}, `[1].destinations: expected IPv4 address or network with prefix length 1–32, got "::1"`, false},
+		{"first FakeIP conflict", func(r *InterceptionBypass) {
+			r.Destinations = []string{"203.0.113.0/24", "198.19.0.0/16", "198.18.0.1"}
+		}, "[1].destinations: reserved FakeIP range overlaps a protected destination (198.19.0.0/16)", true},
+		{"FakeIP conflict at first destination", func(r *InterceptionBypass) {
+			r.Destinations = []string{"198.16.0.0/12", "203.0.113.0/24"}
+		}, "[1].destinations: reserved FakeIP range overlaps a protected destination (198.16.0.0/12)", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rule := syntheticBypassRule()
+			tt.change(&rule)
+			c := &Config{
+				LAN:                LAN{Interface: "home", AdditionalInterfaces: []string{"unsafe+"}},
+				InterceptionBypass: []InterceptionBypass{syntheticBypassRule(), rule},
+			}
+			got, err := c.BypassMatches(true)
+			require.Nil(t, got)
+			require.EqualError(t, err, tt.want)
+			if tt.fakeIP {
+				require.ErrorIs(t, err, ErrFakeIPPoolConflict)
+			} else {
+				require.NotErrorIs(t, err, ErrFakeIPPoolConflict)
+			}
+		})
+	}
+}
+
+func TestBypassMatchesBudgetIncludesDisabledRules(t *testing.T) {
+	disabled := syntheticBypassRule()
+	disabled.Enabled = false
+	disabled.Protocols = []string{"tcp", "udp"}
+	disabled.Sources = slices.Repeat([]string{"192.0.2.3"}, 255)
+	disabled.Destinations = []string{"203.0.113.1", "203.0.113.2"}
+	active := syntheticBypassRule()
+	active.Protocols = []string{"tcp", "udp"}
+	active.Destinations = []string{"203.0.113.3", "203.0.113.4"}
+	c := &Config{InterceptionBypass: []InterceptionBypass{disabled, active}}
+	got, err := c.BypassMatches(false)
+	require.NoError(t, err, "exactly 1024 combinations")
+	require.Len(t, got, 4, "exactly 1024 combinations")
+
+	invalid := syntheticBypassRule()
+	invalid.Sources = []string{"not-an-address"}
+	c.InterceptionBypass = append(c.InterceptionBypass, invalid)
+	got, err = c.BypassMatches(false)
+	const want = "[2] exceeds the limit of 1024 source/destination/protocol combinations"
+	require.Nil(t, got, "1025 combinations")
+	require.EqualError(t, err, want, "1025 combinations")
+}
+
+func TestLiteralInterfaceValidationLimits(t *testing.T) {
+	const ingress = "\n  lan.interface: expected one interface name (use lan.additional_interfaces for more)"
+	const exclusion = "\n  lan.additional_wans[0]: expected one non-loopback interface name"
+	for _, tt := range []struct {
+		name, literal, want string
+		wan                 bool
+	}{
+		{name: "ingress_at_limit", literal: strings.Repeat("x", 15)},
+		{name: "ingress_over_limit", literal: strings.Repeat("x", 16), want: ingress},
+		{name: "wan_at_limit", literal: strings.Repeat("w", 127), wan: true},
+		{name: "wan_over_limit", literal: strings.Repeat("w", 128), wan: true, want: exclusion},
+		{name: "empty", want: ingress},
+		{name: "dot", literal: ".", want: ingress},
+		{name: "parent", literal: "..", want: ingress},
+		{name: "leading_dash", literal: "-lan", want: ingress},
+		{name: "trailing_plus", literal: "lan+", want: ingress},
+		{name: "interior_punctuation", literal: "LAN-guest+2"},
+		{name: "whitespace", literal: "lan guest", want: ingress},
+		{name: "non_ascii", literal: "lan\u00e9", want: ingress},
+		{name: "separator", literal: "lan/guest", want: ingress},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{}
+			cfg.Defaults()
+			if tt.wan {
+				cfg.LAN.AdditionalWANs = []string{tt.literal}
+			} else {
+				cfg.LAN.Interface = tt.literal
+			}
+			assertGroupLANValidation(t, cfg.Validate(), tt.want)
+			if tt.wan {
+				assert.Equal(t, wanInterfaceNames{tt.literal}, cfg.LAN.AdditionalWANs, "additional WAN names changed")
+			} else {
+				assert.Equal(t, tt.literal, cfg.LAN.Interface, "ingress name changed")
+			}
+		})
+	}
+}
+
+func TestParseUpstreamTransportForms(t *testing.T) {
+	tests := []struct {
+		input string
+		want  Upstream
+	}{
+		{"192.0.2.53", Upstream{Kind: UpstreamUDP, Host: "192.0.2.53", Port: 53}},
+		{"2001:0DB8:0:0::53", Upstream{Kind: UpstreamUDP, Host: "2001:db8::53", Port: 53}},
+		{"fe80:0::53%test-zone", Upstream{Kind: UpstreamUDP, Host: "fe80::53%test-zone", Port: 53}},
+		{"UDP://Resolver.Example./ignored?x=y#frag", Upstream{Kind: UpstreamUDP, Host: "Resolver.Example.", Port: 53}},
+		{"udp://192.0.2.53:00535", Upstream{Kind: UpstreamUDP, Host: "192.0.2.53", Port: 535}},
+		{"tls://[fe80:0::53%25test-zone]/ignored", Upstream{Kind: UpstreamTLS, Host: "fe80:0::53%test-zone", Port: 853}},
+		{"tls://resolver.example:0", Upstream{Kind: UpstreamTLS, Host: "resolver.example", Port: 0}},
+		{"https://resolver.example:", Upstream{Kind: UpstreamHTTPS, Host: "resolver.example", Port: 443, Path: "/dns-query"}},
+		{"https://resolver.example/", Upstream{Kind: UpstreamHTTPS, Host: "resolver.example", Port: 443, Path: "/"}},
+		{"HTTPS://Resolver.Example:65535/resolver%2Fwire?x=y#frag", Upstream{Kind: UpstreamHTTPS, Host: "Resolver.Example", Port: 65535, Path: "/resolver/wire"}},
+	}
+	for _, tt := range tests {
+		got, err := ParseUpstream(tt.input)
+		assert.NoError(t, err, "ParseUpstream(%q)", tt.input)
+		assert.Equal(t, tt.want, got, "ParseUpstream(%q)", tt.input)
+	}
+}
+
+func TestParseUpstreamErrorPrecedence(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+		cause error
+	}{
+		{"wire://:bad", `parse "wire://:bad": invalid port ":bad" after host`, nil},
+		{"https://resolver.example/%zz", `parse "https://resolver.example/%zz": invalid URL escape "%zz"`, nil},
+		{"wire://:65536", `unknown scheme "wire" (expected https, tls, or udp)`, nil},
+		{"resolver.example", `unknown scheme "" (expected https, tls, or udp)`, nil},
+		{" 192.0.2.53 ", `unknown scheme "" (expected https, tls, or udp)`, nil},
+		{"https://:65536", `missing server address in "https://:65536"`, nil},
+		{"tls:resolver.example", `missing server address in "tls:resolver.example"`, nil},
+		{"udp://192.0.2.53:65536", `port "65536": strconv.ParseUint: parsing "65536": value out of range`, strconv.ErrRange},
+	}
+	for _, tt := range tests {
+		got, err := ParseUpstream(tt.input)
+		assert.Equal(t, Upstream{}, got, "ParseUpstream(%q)", tt.input)
+		assert.EqualError(t, err, tt.want, "ParseUpstream(%q)", tt.input)
+		if tt.cause != nil {
+			assert.ErrorIs(t, err, tt.cause, "ParseUpstream(%q)", tt.input)
+		}
 	}
 }

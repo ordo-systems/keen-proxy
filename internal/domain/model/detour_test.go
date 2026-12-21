@@ -1,9 +1,13 @@
 package model
 
 import (
+	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -323,6 +327,196 @@ func TestRouterCarrierSOCKSPinsEveryDial(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, "SOCKS5 requires udp_over_tcp", "native SOCKS5 relay must not be configurable")
 			}
+		})
+	}
+}
+
+func TestTypedDetourReferencePrefersFirstDiagnostic(t *testing.T) {
+	const where = `connections[0] "edge"`
+	const standalone = `: detour: "carrier" must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection`
+	const reserved = `; use a standalone WireGuard, AmneziaWG, or router-interface connection`
+	for _, tt := range []struct {
+		name, detour string
+		carrier      *Connection
+		router       bool
+		want         string
+	}{
+		{name: "absent"},
+		{name: "self_before_lookup", detour: "edge", want: `: detour: cannot target the connection itself`},
+		{name: "direct_before_lookup", detour: "direct", want: `: detour: cannot target "direct"` + reserved},
+		{name: "block_before_lookup", detour: "block", want: `: detour: cannot target "block"` + reserved},
+		{name: "unknown", detour: "missing", want: `: detour: unknown connection "missing"`},
+		{name: "subscription_before_second_hop", detour: "carrier", carrier: &Connection{Type: ConnSingBox, Subscription: "feed", Detour: "another"}, want: standalone},
+		{name: "disabled_second_hop_before_kind", detour: "carrier", carrier: &Connection{Type: ConnSingBox, Disabled: true, Detour: "another"},
+			want: `: detour: "carrier" must not have a detour of its own; only one typed detour per path is supported`},
+		{name: "unsupported_kind", detour: "carrier", carrier: &Connection{Type: ConnSingBox}, want: standalone},
+		{name: "wireguard_kind", detour: "carrier", carrier: &Connection{Type: ConnWireGuard}},
+		{name: "amneziawg_kind", detour: "carrier", carrier: &Connection{Type: ConnAmneziaWG}},
+		{name: "classified_router_carrier", detour: "carrier", carrier: &Connection{Type: ConnSingBox}, router: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := Connection{ID: "edge", Detour: tt.detour}
+			var got, want []string
+			if tt.want != "" {
+				want = []string{where + tt.want}
+			}
+			validateDetourReference(where, &source, tt.carrier, tt.router, func(format string, args ...any) {
+				got = append(got, fmt.Sprintf(format, args...))
+			})
+			assert.Equal(t, want, got, "detour diagnostics")
+		})
+	}
+}
+
+func TestDetourSourceDiagnosticsPreserveDispatchOrder(t *testing.T) {
+	const wireGuardPeer = "WireGuard peer Endpoint must be "
+	const awgPeer = "AmneziaWG peer Endpoint must be "
+	const portRange = " with a port from 1 to 65535"
+	const nativeKinds = "only standalone WireGuard, AmneziaWG, VLESS links or raw VLESS outbounds are supported"
+	const routerKinds = "use a standalone WireGuard or AmneziaWG connection, or a supported client link or outbound"
+	badWG := detourWGConnection("edge", "edge.example:443", "carrier")
+	badAWG := detourAWGConnection("edge", "vpn.example", "carrier", "ListenPort = 12345")
+	fixedAWG := detourAWGConnection("edge", "203.0.113.10", "carrier", "ListenPort = 12345")
+	raw := detourTestRaw(map[string]any{"server": "edge.example", "tls": true})
+	unsupported := detourTestRaw(map[string]any{"type": "selector", "server": "edge.example", "tls": true})
+	raw.ID, unsupported.ID = "edge", "edge"
+	badLink := Connection{ID: "edge", Type: ConnLink, Detour: "carrier", Link: malformedQueryLink}
+	member := raw
+	member.Subscription = "feed"
+	unknown := Connection{ID: "edge", Type: "fixture-unknown", Detour: "carrier"}
+	missingAWG := Connection{ID: "edge", Type: ConnAmneziaWG, Detour: "carrier"}
+	for _, tc := range []struct {
+		name   string
+		source Connection
+		router bool
+		want   []string
+	}{
+		{"native WireGuard", badWG, false, []string{wireGuardPeer + "an IP literal" + portRange}},
+		{"router WireGuard", badWG, true, []string{wireGuardPeer + "a non-virtual IP literal" + portRange}},
+		{"native AmneziaWG", badAWG, false, []string{awgPeer + "an IP literal", "AmneziaWG ListenPort must be zero for a detoured tunnel"}},
+		{"router AmneziaWG", badAWG, true, []string{awgPeer + "a non-virtual IP literal"}},
+		{"router AmneziaWG fixed port", fixedAWG, true, nil},
+		{"native VLESS server before TLS", raw, false, []string{"VLESS server must be an IP literal", "outbound.tls must be an object"}},
+		{"router outbound server before TLS", raw, true, []string{"server must be a non-virtual IP literal", "outbound.tls must be an object"}},
+		{"native unsupported before outbound checks", unsupported, false, []string{nativeKinds}},
+		{"router unsupported before outbound checks", unsupported, true, []string{routerKinds}},
+		{"native subscription before outbound checks", member, false, []string{nativeKinds}},
+		{"router subscription before outbound checks", member, true, []string{routerKinds}},
+		{"native saved rejected link", badLink, false, nil},
+		{"router saved rejected link", badLink, true, nil},
+		{"router missing AmneziaWG", missingAWG, true, []string{"missing amneziawg profile"}},
+		{"native unknown connection type", unknown, false, []string{`unknown type "fixture-unknown" (wireguard, amneziawg, link, singbox)`, nativeKinds}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			carrier := detourWGConnection("carrier", "198.51.100.20:51820", "")
+			if tc.router {
+				carrier = testRouterCarrier()
+			}
+			cfg := &Config{
+				Subscriptions: []Subscription{{ID: "feed", URL: "https://feed.example/profiles"}},
+				Connections:   []Connection{tc.source, carrier},
+			}
+			cfg.Defaults()
+			err := cfg.Validate()
+			if len(tc.want) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			lines := []string{"invalid configuration:"}
+			for _, diagnostic := range tc.want {
+				prefix := `  connection "edge": `
+				if !strings.HasPrefix(diagnostic, "unknown type") && diagnostic != "missing amneziawg profile" {
+					prefix += "detour: "
+				}
+				lines = append(lines, prefix+diagnostic)
+			}
+			want := strings.Join(lines, "\n")
+			require.EqualError(t, err, want)
+		})
+	}
+}
+
+func TestDetourSourceRouterAllowsEverySupportedOutboundKind(t *testing.T) {
+	for _, kind := range []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel"} {
+		t.Run(kind, func(t *testing.T) {
+			source := Connection{ID: "edge", Type: ConnSingBox, Detour: "carrier", Outbound: map[string]any{
+				"type": kind, "server": "203.0.113.10", "server_port": 443,
+			}}
+			if kind == "socks" {
+				source.Outbound["udp_over_tcp"] = true
+			}
+			require.NoError(t, validateDetourPair(source, testRouterCarrier()), "supported source was rejected")
+		})
+	}
+}
+
+func TestDetourTLSValidationPreservesRawOutbound(t *testing.T) {
+	const prefix = `connection "edge": detour: `
+	const engine = "outbound.tls.engine must use Go TLS"
+	const ech = "enabled outbound.tls.ech is not supported"
+	for _, tc := range []struct {
+		name string
+		tls  any
+		want []string
+	}{
+		{name: "absent"},
+		{name: "not_an_object", tls: true, want: []string{"outbound.tls must be an object"}},
+		{name: "default_engine", tls: map[string]any{"server_name": "edge.example"}},
+		{name: "null_engine", tls: map[string]any{"engine": nil}},
+		{name: "empty_engine", tls: map[string]any{"engine": ""}},
+		{name: "go_engine", tls: map[string]any{"engine": "go"}},
+		{name: "unsupported_engine", tls: map[string]any{"engine": "unknown"}, want: []string{engine}},
+		{name: "non_string_engine", tls: map[string]any{"engine": []any{}}, want: []string{engine}},
+		{name: "disabled_ech", tls: map[string]any{"ech": map[string]any{"enabled": false}}},
+		{name: "enabled_ech", tls: map[string]any{"ech": map[string]any{"enabled": true}}, want: []string{ech}},
+		{name: "malformed_ech", tls: map[string]any{"ech": []any{}}, want: []string{ech}},
+		{
+			name: "unsupported_fields",
+			tls:  map[string]any{"Kernel_TX": false, "kernel_rx": false, "spoof": nil, "spoof_method": ""},
+			want: []string{
+				"outbound.tls.Kernel_TX is not supported",
+				"outbound.tls.kernel_rx is not supported",
+				"outbound.tls.spoof is not supported",
+				"outbound.tls.spoof_method is not supported",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outbound := map[string]any{"type": "vless", "server": "203.0.113.10", "server_port": 443}
+			if tc.tls != nil {
+				outbound["tls"] = tc.tls
+			}
+			raw := func(value map[string]any) string {
+				t.Helper()
+				data, err := json.Marshal(value)
+				require.NoError(t, err)
+				return string(data)
+			}
+			before := raw(outbound)
+			cfg := &Config{Connections: []Connection{
+				{ID: "edge", Type: ConnSingBox, Detour: "carrier", Outbound: outbound},
+				testRouterCarrier(),
+			}}
+			cfg.Defaults()
+			err := cfg.Validate()
+			assert.Equal(t, before, raw(outbound), "validation changed raw outbound input")
+			assert.Equal(t, before, raw(cfg.Connections[0].Outbound), "validation changed configured raw outbound")
+			if len(tc.want) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err, "validation succeeded; want %q", tc.want)
+			header, body, _ := strings.Cut(err.Error(), "\n  ")
+			require.Equal(t, "invalid configuration:", header, "unexpected validation error: %v", err)
+			lines := strings.Split(body, "\n  ")
+			for i, line := range lines {
+				message, ok := strings.CutPrefix(line, prefix)
+				require.True(t, ok, "unexpected diagnostic source: %q", line)
+				lines[i] = message
+			}
+			// TLS field diagnostics follow map iteration, not field order.
+			slices.Sort(lines)
+			assert.Equal(t, tc.want, lines, "TLS diagnostics")
 		})
 	}
 }

@@ -2,6 +2,8 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,6 +214,347 @@ func TestGeoIPDownloadRouteValidation(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, "geoip.download_via:")
 				require.ErrorContains(t, err, tc.err)
+			}
+		})
+	}
+}
+
+func TestGeoIPDefaultsPreserveSourcePriority(t *testing.T) {
+	const catalogURL = "https://download.db-ip.com/free/dbip-country-lite-{month}.mmdb.gz"
+	const customURL = "https://geo.example/db-{month}.mmdb.gz"
+	const customFile = "/synthetic/local.mmdb"
+	disabledTail := []GeoIPDatabase{
+		{ID: "ip-location-db"},
+		{ID: "loyalsoldier"},
+		{ID: "runetfreedom-ru"},
+		{ID: "runetfreedom-services"},
+	}
+	fresh := slices.Concat([]GeoIPDatabase{{ID: "dbip", Enabled: true}}, disabledTail)
+	migrated := slices.Concat([]GeoIPDatabase{{ID: "dbip"}}, disabledTail)
+	for _, tt := range []struct {
+		name string
+		in   GeoIP
+		want GeoIP
+	}{
+		{
+			name: "fresh",
+			want: GeoIP{Databases: fresh},
+		},
+		{
+			name: "legacy_catalog_url",
+			in:   GeoIP{URL: catalogURL},
+			want: GeoIP{Databases: fresh},
+		},
+		{
+			name: "legacy_custom_url",
+			in:   GeoIP{URL: customURL},
+			want: GeoIP{Databases: slices.Concat([]GeoIPDatabase{
+				{ID: "custom", Name: "Custom", URL: customURL, Enabled: true},
+			}, migrated)},
+		},
+		{
+			name: "legacy_file_over_catalog_url",
+			in:   GeoIP{File: customFile, URL: catalogURL},
+			want: GeoIP{Databases: slices.Concat([]GeoIPDatabase{
+				{ID: "custom", Name: "Custom", File: customFile, Enabled: true},
+			}, migrated)},
+		},
+		{
+			name: "configured_list_with_legacy_fields",
+			in: GeoIP{URL: customURL, File: customFile, Databases: []GeoIPDatabase{
+				{ID: "runetfreedom-services", Enabled: true},
+				{ID: "own", Name: "Own", File: customFile, Enabled: true},
+				{ID: "dbip"},
+			}},
+			want: GeoIP{URL: customURL, File: customFile, Databases: []GeoIPDatabase{
+				{ID: "runetfreedom-services", Enabled: true},
+				{ID: "own", Name: "Own", File: customFile, Enabled: true},
+				{ID: "dbip"},
+				{ID: "ip-location-db"},
+				{ID: "loyalsoldier"},
+				{ID: "runetfreedom-ru"},
+			}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{GeoIP: tt.in}
+			for call := 1; call <= 2; call++ {
+				cfg.Defaults()
+				got := cfg.GeoIP
+				assert.Equal(t, tt.want.URL, got.URL, "call %d: legacy URL", call)
+				assert.Equal(t, tt.want.File, got.File, "call %d: legacy file", call)
+				assert.Equal(t, tt.want.Databases, got.Databases, "call %d: databases", call)
+			}
+		})
+	}
+}
+
+func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
+	const route = "download"
+	link := Connection{ID: route, Type: ConnLink}
+	backup := Connection{ID: "backup", Type: ConnWireGuard}
+	for _, tt := range []struct {
+		name        string
+		id          string
+		connections []Connection
+		feeds       []Subscription
+		connPos     int // One-based; zero means no configured connection.
+		feedPos     int // One-based; zero means no configured subscription.
+		wantErr     string
+	}{
+		{
+			name:        "omitted_uses_direct",
+			connections: []Connection{{ID: "", Type: ConnLink}},
+			feeds:       []Subscription{{ID: ""}},
+		},
+		{
+			name:        "direct_reserved_before_configured_ids",
+			id:          TargetDirect,
+			connections: []Connection{{ID: "direct", Type: ConnLink}},
+			feeds:       []Subscription{{ID: "direct"}},
+		},
+		{
+			name:        "block_reserved_before_configured_ids",
+			id:          TargetBlock,
+			connections: []Connection{{ID: "block", Type: ConnLink}},
+			feeds:       []Subscription{{ID: "block"}},
+			wantErr:     `geoip.download_via: "block" is not a download route`,
+		},
+		{
+			name:        "subscription_wins_id_collision",
+			id:          route,
+			connections: []Connection{link, backup},
+			feeds:       []Subscription{{ID: route, Mode: SubscriptionManual, Selected: "backup"}},
+			feedPos:     1,
+		},
+		{
+			name:    "disabled_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: "other", Mode: SubscriptionAuto}, {ID: route, Mode: SubscriptionAuto, Disabled: true}},
+			feedPos: 2,
+		},
+		{
+			name:    "empty_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: route, Mode: SubscriptionAuto}},
+			feedPos: 1,
+		},
+		{
+			name:    "selection_required_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: route, Mode: SubscriptionManual, SelectionRequired: true}},
+			feedPos: 1,
+		},
+		{
+			name: "member_rejected_before_profile_even_without_feed",
+			id:   route,
+			connections: []Connection{
+				{ID: route, Type: "unsupported", Subscription: "unlisted"}, link,
+			},
+			wantErr: `geoip.download_via: "download" is a subscription member, not a standalone connection`,
+		},
+		{
+			name:        "unknown_does_not_pick_another_connection",
+			id:          route,
+			connections: []Connection{backup},
+			wantErr:     `geoip.download_via: unknown connection "download"`,
+		},
+		{
+			name: "rejected_first_match_does_not_pick_later_match_or_fallback",
+			id:   route,
+			connections: []Connection{
+				{ID: route, Type: ConnSingBox, Outbound: map[string]any{"type": "socks", "network": "udp"}, Fallback: "backup"},
+				link, backup,
+			},
+			wantErr: `geoip.download_via: "download" is not a TCP-capable tunnel or bound router interface`,
+		},
+		{
+			name: "disabled_link_returns_first_matching_owned_element",
+			id:   route,
+			connections: []Connection{
+				backup, {ID: route, Type: ConnLink, Disabled: true, Fallback: "backup"}, link,
+			},
+			connPos: 2,
+		},
+		{
+			name:        "wireguard",
+			id:          route,
+			connections: []Connection{backup, {ID: route, Type: ConnWireGuard}},
+			connPos:     2,
+		},
+		{
+			name:        "amneziawg",
+			id:          route,
+			connections: []Connection{{ID: route, Type: ConnAmneziaWG}},
+			connPos:     1,
+		},
+		{
+			name: "bound_router_interface",
+			id:   route,
+			connections: []Connection{
+				{ID: route, Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "synthetic0"}},
+			},
+			connPos: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{GeoIP: GeoIP{DownloadVia: tt.id}, Connections: tt.connections, Subscriptions: tt.feeds}
+			got, err := cfg.GeoIPDownloadRoute()
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.wantErr)
+			}
+			var wantConn *Connection
+			if tt.connPos > 0 {
+				wantConn = &cfg.Connections[tt.connPos-1]
+			}
+			var wantSub *Subscription
+			if tt.feedPos > 0 {
+				wantSub = &cfg.Subscriptions[tt.feedPos-1]
+			}
+			if wantConn == nil {
+				assert.Nil(t, got.Connection)
+			} else {
+				assert.Same(t, wantConn, got.Connection, "want original config element")
+			}
+			if wantSub == nil {
+				assert.Nil(t, got.Subscription)
+			} else {
+				assert.Same(t, wantSub, got.Subscription, "want original config element")
+			}
+		})
+	}
+}
+
+func assertGeoIPDiagnostics(t *testing.T, g GeoIP, want ...string) {
+	t.Helper()
+	cfg := Config{Failover: Failover{URL: "https://health.example.test/check"}}
+	cfg.Defaults()
+	cfg.API.TokenFile = "/synthetic/panel-token"
+	// Validate the supplied settings without Defaults migrating or appending to them.
+	cfg.GeoIP = g
+	err := cfg.Validate()
+	if len(want) == 0 {
+		assert.NoError(t, err, "valid GeoIP settings rejected")
+		return
+	}
+	wantText := "invalid configuration:\n  " + strings.Join(want, "\n  ")
+	assert.EqualError(t, err, wantText, "GeoIP diagnostics")
+}
+
+func TestGeoIPValidateRegressionOrder(t *testing.T) {
+	longName := strings.Repeat("\u00e9", 65)
+	databases := []GeoIPDatabase{
+		{ID: "dbip"},
+		{ID: "bad/ID", Name: longName, Kind: "country", URL: "http://geo.example.test/db.mmdb", File: "relative.mmdb"},
+		{ID: "dbip", Name: longName, Kind: "category", File: "relative.mmdb"},
+		{ID: "bad/ID"},
+		{ID: "follow-up", File: "relative.mmdb"},
+	}
+	for i := 0; i < 8; i++ {
+		databases = append(databases, GeoIPDatabase{ID: fmt.Sprintf("extra-%d", i), File: "/synthetic/geo.mmdb"})
+	}
+	assertGeoIPDiagnostics(t, GeoIP{
+		URL: "https://geo.example.test/legacy.mmdb", Databases: databases, DownloadVia: "missing-tunnel",
+	},
+		"geoip: url and file are replaced by geoip.databases",
+		"geoip.databases: at most 12 databases",
+		`geoip.databases[1] "bad/ID": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+		`geoip.databases[1] "bad/ID": name is longer than 64 characters`,
+		`geoip.databases[1] "bad/ID": kind can only be "category"`,
+		`geoip.databases[1] "bad/ID": set either url or file`,
+		`geoip.databases[2] "dbip": duplicate id`,
+		`geoip.databases[2] "dbip": name is longer than 64 characters`,
+		`geoip.databases[2] "dbip": built-in databases cannot change name, kind, url or file`,
+		`geoip.databases[3] "bad/ID": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+		`geoip.databases[3] "bad/ID": set either url or file`,
+		`geoip.databases[4] "follow-up": file must be an absolute path`,
+		`geoip.download_via: unknown connection "missing-tunnel"`,
+	)
+}
+
+func TestGeoIPValidateRegressionLimits(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		assertGeoIPDiagnostics(t, GeoIP{})
+	})
+	t.Run("exact limits", func(t *testing.T) {
+		databases := []GeoIPDatabase{
+			{ID: "dbip", Enabled: true},
+			{ID: "7" + strings.Repeat("a", 38) + "-", Name: strings.Repeat("\u00e9", 64), File: "/synthetic/geo.mmdb"},
+		}
+		for i := 0; i < 10; i++ {
+			databases = append(databases, GeoIPDatabase{ID: fmt.Sprintf("extra-%d", i), File: "/synthetic/geo.mmdb"})
+		}
+		assertGeoIPDiagnostics(t, GeoIP{Databases: databases})
+	})
+	t.Run("ID shape", func(t *testing.T) {
+		assertGeoIPDiagnostics(t, GeoIP{Databases: []GeoIPDatabase{
+			{ID: "", File: "/synthetic/geo.mmdb"},
+			{ID: "-name", File: "/synthetic/geo.mmdb"},
+			{ID: "Upper", File: "/synthetic/geo.mmdb"},
+			{ID: strings.Repeat("a", 41), File: "/synthetic/geo.mmdb"},
+		}},
+			`geoip.databases[0] "": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+			`geoip.databases[1] "-name": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+			`geoip.databases[2] "Upper": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+			`geoip.databases[3] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": id requires lowercase Latin letters, digits and hyphens, up to 40 characters`,
+		)
+	})
+	t.Run("legacy file alone", func(t *testing.T) {
+		assertGeoIPDiagnostics(t, GeoIP{File: "/synthetic/legacy.mmdb"},
+			"geoip: url and file are replaced by geoip.databases")
+	})
+}
+
+func TestGeoIPValidateRegressionBuiltinFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		db   GeoIPDatabase
+	}{
+		{"name", GeoIPDatabase{Name: "Custom name"}},
+		{"kind", GeoIPDatabase{Kind: "category"}},
+		{"URL", GeoIPDatabase{URL: "https://geo.example.test/db.mmdb"}},
+		{"file", GeoIPDatabase{File: "/synthetic/geo.mmdb"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := tc.db
+			db.ID = "dbip"
+			assertGeoIPDiagnostics(t, GeoIP{Databases: []GeoIPDatabase{db}},
+				`geoip.databases[0] "dbip": built-in databases cannot change name, kind, url or file`)
+		})
+	}
+}
+
+func TestGeoIPValidateRegressionCustomSource(t *testing.T) {
+	const httpsError = "requires an HTTPS URL without user name or password"
+	https := "https://geo.example.test:443/db-{month}.mmdb.gz?format=mmdb"
+	for _, tc := range []struct {
+		name string
+		db   GeoIPDatabase
+		want string
+	}{
+		{"HTTPS month template", GeoIPDatabase{URL: https}, ""},
+		{"absolute path", GeoIPDatabase{File: "/synthetic/geo.mmdb", Kind: "category"}, ""},
+		{"neither", GeoIPDatabase{}, "set either url or file"},
+		{"both", GeoIPDatabase{URL: https, File: "/synthetic/geo.mmdb"}, "set either url or file"},
+		{"relative path", GeoIPDatabase{File: "synthetic/geo.mmdb"}, "file must be an absolute path"},
+		{"invalid kind", GeoIPDatabase{URL: https, Kind: "country"}, `kind can only be "category"`},
+		{"malformed URL", GeoIPDatabase{URL: "https://geo.example.test/%ZZ"}, httpsError},
+		{"HTTP", GeoIPDatabase{URL: "http://geo.example.test/db.mmdb"}, httpsError},
+		{"hostless URL", GeoIPDatabase{URL: "https:///db.mmdb"}, httpsError},
+		{"port without a host", GeoIPDatabase{URL: "https://:443/db.mmdb"}, httpsError},
+		{"username only", GeoIPDatabase{URL: "https://placeholder@geo.example.test/db.mmdb"}, httpsError},
+		{"empty user info", GeoIPDatabase{URL: "https://@geo.example.test/db.mmdb"}, httpsError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := tc.db
+			db.ID = "custom-db"
+			g := GeoIP{Databases: []GeoIPDatabase{db}}
+			if tc.want == "" {
+				assertGeoIPDiagnostics(t, g)
+			} else {
+				assertGeoIPDiagnostics(t, g, `geoip.databases[0] "custom-db": `+tc.want)
 			}
 		})
 	}

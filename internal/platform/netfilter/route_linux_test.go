@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
@@ -455,4 +456,336 @@ func TestTProxyRouteCandidatePreflightProjectsOnlyOwnedObjects(t *testing.T) {
 		require.NoError(t, retiring.Release())
 		require.Equal(t, []string{"delete route"}, f.calls, "want only route cleanup")
 	})
+}
+
+func TestDefaultShadowsTProxyRegression(t *testing.T) {
+	const table = unix.RT_TABLE_MAIN
+	unicast := netlink.Route{Table: table, Type: unix.RTN_UNICAST, Priority: 10, LinkIndex: 1}
+	throw := netlink.Route{Table: table, Type: unix.RTN_THROW, Priority: 10}
+	dead := unicast
+	dead.Flags = unix.RTNH_F_DEAD
+	withTOS := unicast
+	withTOS.Tos = 0x10
+	terminal := unicast
+	terminal.Type = unix.RTN_PROHIBIT
+	multipath := unicast
+	multipath.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 2}, {LinkIndex: 3}}
+	noFirstIndex := multipath
+	noFirstIndex.MultiPath = []*netlink.NexthopInfo{{}, {LinkIndex: 2}}
+
+	for _, tc := range []struct {
+		name            string
+		routes          []netlink.Route
+		suppressDefault bool
+		suppressGroup   int32
+		shadows         bool
+	}{
+		{name: "dead and TOS defaults leave no generic candidate", routes: []netlink.Route{dead, withTOS}, suppressGroup: -1},
+		{name: "first throw wins a metric tie", routes: []netlink.Route{throw, unicast}, suppressGroup: -1},
+		{name: "first unicast wins a metric tie", routes: []netlink.Route{unicast, throw}, suppressGroup: -1, shadows: true},
+		{name: "terminal route bypasses both suppressors", routes: []netlink.Route{terminal}, suppressDefault: true, suppressGroup: 3, shadows: true},
+		{name: "prefix suppression does not require the link", routes: []netlink.Route{unicast}, suppressDefault: true, suppressGroup: 3},
+		{name: "interface suppression uses first nexthop group", routes: []netlink.Route{multipath}, suppressGroup: 3},
+		{name: "zero first nexthop index does not fall back", routes: []netlink.Route{noFirstIndex}, suppressGroup: 3, shadows: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only the first usable multipath link exists in this in-memory inventory.
+			f := &routingFixture{routes: tc.routes, links: map[int]netlink.Link{
+				2: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Group: 3}},
+			}}
+			view := (&routeInspection{ops: f}).view()
+			shadows, err := view.DefaultShadowsTProxy(table, tc.suppressDefault, tc.suppressGroup)
+			require.NoError(t, err)
+			require.Equal(t, tc.shadows, shadows)
+		})
+	}
+
+	t.Run("missing selected link keeps its rule and table context", func(t *testing.T) {
+		want := (TProxyRoute{Mark: 0x400, Table: 101}).rule()
+		view := (&routeInspection{ops: &routingFixture{routes: []netlink.Route{unicast}}}).view()
+		data := policyRuleMessage(unix.FR_ACT_TO_TBL, table, 0x400, 0x400, 10099,
+			nl.NewRtAttr(unix.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(3)))
+
+		matched, err := view.MatchingPolicyRule(data, want)
+		wantDiagnostic := "inspect table 254 for policy rule at priority 10099: " + unix.ENODEV.Error()
+		require.False(t, matched)
+		require.ErrorIs(t, err, unix.ENODEV)
+		require.EqualError(t, err, wantDiagnostic)
+	})
+}
+
+func TestLocalDefaultReportsSlotState(t *testing.T) {
+	want := netlink.Route{Table: 101, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST, LinkIndex: 2}
+	specific, otherMetric, otherTOS, incompatible := want, want, want, want
+	specific.Dst = &net.IPNet{IP: net.IPv4(192, 0, 2, 0).To4(), Mask: net.CIDRMask(24, 32)}
+	otherMetric.Priority = 10
+	otherTOS.Tos = 16
+	incompatible.Scope = netlink.SCOPE_LINK
+	listErr := errors.New("synthetic route list failure")
+	for _, tt := range []struct {
+		name            string
+		fixture         routingFixture
+		found, occupied bool
+		err             error
+	}{
+		{"other_slots_only", routingFixture{routes: []netlink.Route{specific, otherMetric, otherTOS}}, false, false, nil},
+		{"compatible_after_incompatible", routingFixture{routes: []netlink.Route{incompatible, want}}, true, true, nil},
+		{"incompatible_then_other_metric", routingFixture{routes: []netlink.Route{incompatible, otherMetric}}, false, true, nil},
+		{"list_failed", routingFixture{routeListErr: listErr}, false, false, listErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			view := routeInspection{ops: &tt.fixture}
+			found, occupied, err := view.localDefault(&want)
+			require.Equal(t, tt.found, found)
+			require.Equal(t, tt.occupied, occupied)
+			if tt.err == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.err)
+			}
+			assert.Empty(t, tt.fixture.calls, "inspection changed objects")
+		})
+	}
+}
+
+func TestLocalDefaultMatchFieldEquality(t *testing.T) {
+	want := netlink.Route{
+		Dst:       &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)},
+		Priority:  10,
+		Tos:       16,
+		Type:      unix.RTN_LOCAL,
+		Scope:     netlink.SCOPE_HOST,
+		LinkIndex: 2,
+	}
+	for _, tt := range []struct {
+		name      string
+		edit      func(*netlink.Route)
+		wantIndex int
+	}{
+		{"same_default", nil, 0},
+		{"specific_destination", func(rt *netlink.Route) {
+			rt.Dst = &net.IPNet{IP: net.IPv4(192, 0, 2, 0).To4(), Mask: net.CIDRMask(24, 32)}
+		}, -1},
+		{"different_metric", func(rt *netlink.Route) { rt.Priority++ }, -1},
+		{"different_tos", func(rt *netlink.Route) { rt.Tos++ }, -1},
+		{"different_scope", func(rt *netlink.Route) { rt.Scope = netlink.SCOPE_LINK }, -1},
+		{"different_link", func(rt *netlink.Route) { rt.LinkIndex++ }, -1},
+		{"gateway", func(rt *netlink.Route) { rt.Gw = net.IPv4(192, 0, 2, 1).To4() }, -1},
+		{"multipath", func(rt *netlink.Route) {
+			rt.MultiPath = []*netlink.NexthopInfo{{LinkIndex: rt.LinkIndex}}
+		}, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			route := want
+			if tt.edit != nil {
+				tt.edit(&route)
+			}
+			got, _ := topology.FindLocalDefault([]netlink.Route{route}, &want)
+			assert.Equal(t, tt.wantIndex, got, "local default index")
+		})
+	}
+}
+
+func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
+	const mark, table, priority = 0x400, 1001, 10100
+	want := (TProxyRoute{Mark: mark, Table: table}).rule()
+	want.Type = unix.FR_ACT_TO_TBL
+
+	lookup := func(extra ...*nl.RtAttr) []byte {
+		return policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority, extra...)
+	}
+	permanent := lookup(
+		nl.NewRtAttr(unix.FRA_SUPPRESS_PREFIXLEN, nl.Uint32Attr(^uint32(0))),
+		nl.NewRtAttr(unix.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(^uint32(0))),
+		nl.NewRtAttr(unix.FRA_PAD, nil),
+	)
+	nl.DeserializeRtMsg(permanent).Flags = unix.FIB_RULE_PERMANENT
+	ipv6 := lookup()
+	nl.DeserializeRtMsg(ipv6).Family = unix.AF_INET6
+	withTOS := lookup()
+	nl.DeserializeRtMsg(withTOS).Tos = 0x10
+	invertedLookup := lookup()
+	nl.DeserializeRtMsg(invertedLookup).Flags = unix.FIB_RULE_INVERT
+	unknownFlag := lookup()
+	nl.DeserializeRtMsg(unknownFlag).Flags = 1 << 31
+	inverted := func(at uint32) []byte {
+		data := policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, at)
+		nl.DeserializeRtMsg(data).Flags = unix.FIB_RULE_INVERT
+		return data
+	}
+	iif := nl.NewRtAttr(unix.FRA_IIFNAME, []byte("lan0\x00"))
+
+	const conflict = "conflicting policy rule"
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		matches bool
+		err     string
+	}{
+		{name: "extended table comes from the attribute", data: lookup(), matches: true},
+		{name: "permanent rule with disabled suppressors and padding", data: permanent, matches: true},
+		{name: "different address family", data: ipv6},
+		{name: "different family ignores malformed attributes", data: slices.Concat(ipv6, []byte{0})},
+		{name: "later terminal rule is ignored", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority+1)},
+		{name: "earlier matching terminal rule shadows", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1), err: "terminal policy rule at priority 10099"},
+		{name: "earlier lookup with unspecified table does not shadow", data: policyRuleMessage(unix.FR_ACT_TO_TBL, unix.RT_TABLE_UNSPEC, mark, mark, priority-1)},
+		{name: "earlier inverted matching mark does not shadow", data: inverted(priority - 1)},
+		{name: "earlier terminal with interface selector is ignored", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1, iif)},
+		{name: "equal priority inverted rule still conflicts", data: inverted(priority), err: conflict},
+		{name: "otherwise identical inverted lookup conflicts", data: invertedLookup, err: conflict},
+		{name: "otherwise identical lookup with unknown flag conflicts", data: unknownFlag, err: conflict},
+		{name: "equal priority disjoint mark does not conflict", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, 0, mark, priority)},
+		{name: "equal priority different marks overlap under shared mask bits", data: policyRuleMessage(unix.FR_ACT_TO_TBL, table, 0x600, 0x600, priority), err: conflict},
+		{name: "equal priority TOS selector conflicts", data: withTOS, err: conflict},
+		{name: "equal priority interface selector conflicts", data: lookup(iif), err: conflict},
+		{name: "equal priority active prefix suppressor conflicts", data: lookup(nl.NewRtAttr(unix.FRA_SUPPRESS_PREFIXLEN, nl.Uint32Attr(0))), err: conflict},
+		{name: "equal priority active interface group suppressor conflicts", data: lookup(nl.NewRtAttr(unix.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(0))), err: conflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// These cases require no route lookup; no route operations are supplied.
+			view := (&routeInspection{}).view()
+			matched, err := view.MatchingPolicyRule(tc.data, want)
+			checkPolicyRuleRegressionOutcome(t, matched, err, tc.matches, tc.err)
+		})
+	}
+}
+
+func TestMatchingPolicyRuleRegressionLegacyEncoding(t *testing.T) {
+	const mark, table = 0x400, 101
+	want := (TProxyRoute{Mark: mark, Table: table}).rule()
+	want.Type = unix.FR_ACT_TO_TBL
+	hdr := nl.RtMsg{RtMsg: unix.RtMsg{Family: unix.AF_INET, Table: table, Type: unix.FR_ACT_TO_TBL}}
+	// Older dumps may omit both the extended table attribute and the mark mask.
+	data := append(hdr.Serialize(), nl.NewRtAttr(unix.FRA_PRIORITY, nl.Uint32Attr(10100)).Serialize()...)
+	data = append(data, nl.NewRtAttr(unix.FRA_FWMARK, nl.Uint32Attr(mark)).Serialize()...)
+
+	allBits := ^uint32(0)
+	view := (&routeInspection{}).view()
+	matched, err := view.MatchingPolicyRule(data, want)
+	checkPolicyRuleRegressionOutcome(t, matched, err, false, "conflicting policy rule")
+	want.Mask = &allBits
+	matched, err = view.MatchingPolicyRule(data, want)
+	checkPolicyRuleRegressionOutcome(t, matched, err, true, "")
+}
+
+func TestMatchingPolicyRuleRegressionDumpOrder(t *testing.T) {
+	const mark, table, priority = 0x400, 101, 10100
+	want := (TProxyRoute{Mark: mark, Table: table}).rule()
+	want.Type = unix.FR_ACT_TO_TBL
+	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority)
+	terminal := policyRuleMessage(unix.FR_ACT_BLACKHOLE, 0, mark, mark, priority)
+	earlier := policyRuleMessage(unix.FR_ACT_UNREACHABLE, 0, mark, mark, priority-2)
+	next := policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1)
+
+	for _, tc := range []struct {
+		name    string
+		rules   [][]byte
+		retired bool
+		matches bool
+		err     string
+	}{
+		{name: "only matching rule is retired", rules: [][]byte{exact}, retired: true},
+		{name: "retirement leaves one compatible duplicate", rules: [][]byte{exact, exact}, retired: true, matches: true},
+		{name: "compatible rule does not hide a later entry at the same priority", rules: [][]byte{exact, terminal}, err: "conflicting policy rule"},
+		{name: "first shadow wins in dump order", rules: [][]byte{next, earlier, exact}, err: "terminal policy rule at priority 10099"},
+		{name: "first shadow wins in reversed dump order", rules: [][]byte{earlier, next, exact}, err: "terminal policy rule at priority 10098"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := routeInspection{ops: &routingFixture{rules: tc.rules}}
+			if tc.retired {
+				view.retireRule = want
+			}
+			matched, err := view.existingPolicyRule(want)
+			checkPolicyRuleRegressionOutcome(t, matched, err, tc.matches, tc.err)
+		})
+	}
+}
+
+func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
+	const mark, table, priority = 0x400, 101, 10100
+	want := (TProxyRoute{Mark: mark, Table: table}).rule()
+	want.Type = unix.FR_ACT_TO_TBL
+	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority)
+	later := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority+1)
+	attr := nl.NewRtAttr(unix.FRA_PRIORITY, nl.Uint32Attr(priority)).Serialize()
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"short rule header", exact[:unix.SizeofRtMsg-1]},
+		{"short attribute header", slices.Concat(exact, attr[:unix.SizeofRtAttr-1])},
+		{"later rule with short attribute header", slices.Concat(later, attr[:unix.SizeofRtAttr-1])},
+		{"short attribute value", slices.Concat(exact, attr[:len(attr)-1])},
+		{"missing numeric value", slices.Concat(exact, nl.NewRtAttr(unix.FRA_FWMASK, nil).Serialize())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A compatible entry must not hide a decoding error later in the dump.
+			view := routeInspection{ops: &routingFixture{rules: [][]byte{exact, tc.data}}}
+			matched, err := view.existingPolicyRule(want)
+			require.False(t, matched)
+			require.ErrorIs(t, err, topology.ErrInvalidPolicyRule)
+		})
+	}
+}
+
+func checkPolicyRuleRegressionOutcome(t *testing.T, matched bool, err error, wantMatch bool, wantErr string) {
+	t.Helper()
+	assert.Equal(t, wantMatch, matched, "matched (error: %v)", err)
+	if wantErr == "" {
+		assert.NoError(t, err)
+	} else {
+		assert.ErrorContains(t, err, wantErr)
+	}
+}
+
+func TestTProxyRoutePreflightReportsListFailure(t *testing.T) {
+	listErr := errors.New("synthetic route list failure")
+	f := &routingFixture{routeListErr: listErr}
+	p := TProxyRoute{Mark: 0x400, Table: 101}
+	rt := netlink.Route{Table: p.Table, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST, LinkIndex: 2}
+	const want = "inspect local default route in table 101: synthetic route list failure"
+	err := p.preflight(f, &rt, nil)
+	assert.ErrorIs(t, err, listErr)
+	assert.EqualError(t, err, want)
+	assert.Empty(t, f.calls, "failed preflight changed objects")
+}
+
+func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
+	owned := netlink.Route{Table: 101, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST, LinkIndex: 2}
+	first, duplicate, last, otherTable := owned, owned, owned, owned
+	first.Priority, last.Priority = 10, 20
+	duplicate.Dst = &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	otherTable.Table = 102
+	f := &routingFixture{routes: []netlink.Route{first, owned, duplicate, last, otherTable}}
+	view := (&routeInspection{ops: f, retireRoute: &owned}).view()
+	for _, tt := range []struct {
+		name  string
+		table int
+		want  []netlink.Route
+	}{
+		{"owned_table", 101, []netlink.Route{first, duplicate, last}},
+		{"other_table", 102, []netlink.Route{otherTable}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := view.Routes(tt.table)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got, "projected routes")
+			assert.Empty(t, f.calls, "route inspection changed objects")
+		})
+	}
+}
+
+func TestExistingPolicyRuleDiscardsInterruptedMatch(t *testing.T) {
+	const mark, table = 0x400, 101
+	want := (TProxyRoute{Mark: mark, Table: table}).rule()
+	want.Type = unix.FR_ACT_TO_TBL
+	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, RulePriority)
+	dumpErr := errors.New("synthetic interrupted rule dump")
+	f := &routingFixture{rules: [][]byte{exact}, ruleDumpErr: dumpErr}
+	view := routeInspection{ops: f}
+	found, err := view.existingPolicyRule(want)
+	assert.False(t, found)
+	assert.ErrorIs(t, err, dumpErr)
+	assert.Empty(t, f.calls, "rule inspection changed objects")
 }

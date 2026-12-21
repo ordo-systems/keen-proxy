@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -712,4 +714,470 @@ func TestWritePrivateSyncsFileAndDirAndPropagatesErrors(t *testing.T) {
 		require.ErrorIs(t, err, dirErr, "SetPreferences")
 		assertNoTempFiles(t, m.dir)
 	})
+}
+
+func TestReadInstallMetadataRegression(t *testing.T) {
+	for _, tt := range []struct {
+		name, metadata string
+		want           installState
+	}{
+		{
+			name: "last_fields_win",
+			metadata: "current v9.0.0\nvariant full\nprevious v8.0.0\nprevious_variant lite\n" +
+				"current v2.5.0\nvariant lite\nprevious v2.4.0\nprevious_variant full\n",
+			want: installState{Current: "v2.5.0", Variant: "lite", Previous: releaseIdentity{tag: "v2.4.0", variant: "full"}},
+		},
+		{
+			name:     "absent_history_variant_inherits_current",
+			metadata: "current v2.5.0\nvariant full\nprevious v2.4.0\n",
+			want:     installState{Current: "v2.5.0", Variant: "full", Previous: releaseIdentity{tag: "v2.4.0", variant: "full"}},
+		},
+		{
+			name:     "last_empty_history_variant_disables_history",
+			metadata: "current v2.5.0\nvariant full\nprevious v2.4.0\nprevious_variant lite\nprevious_variant \n",
+			want:     installState{Current: "v2.5.0", Variant: "full"},
+		},
+		{
+			name:     "invalid_last_current_tag_discards_state",
+			metadata: "current v2.5.0\nvariant full\nprevious v2.4.0\ncurrent v2.5.0-rc.1\n",
+		},
+		{
+			name:     "invalid_last_current_variant_discards_state",
+			metadata: "current v2.5.0\nvariant full\nprevious v2.4.0\nvariant  lite\n",
+		},
+		{
+			name:     "invalid_history_tag_preserves_current",
+			metadata: "current v2.5.0\nvariant lite\nprevious v2.04.0\nprevious_variant full\n",
+			want:     installState{Current: "v2.5.0", Variant: "lite"},
+		},
+		{
+			name:     "lines_without_space_are_ignored",
+			metadata: "current v2.5.0\r\nvariant full\r\nvariant\tlite\r\ncurrent\r\n",
+			want:     installState{Current: "v2.5.0", Variant: "full"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, readInstall(strings.NewReader(tt.metadata)), "install state")
+		})
+	}
+
+	t.Run("read_error_discards_state", func(t *testing.T) {
+		r := io.MultiReader(
+			strings.NewReader("current v2.5.0\nvariant full\nprevious v2.4.0\n"),
+			iotest.ErrReader(errors.New("synthetic read error")),
+		)
+		require.Equal(t, installState{}, readInstall(r), "install state after read error")
+	})
+
+	t.Run("accepts_last_byte_without_reading_past_limit", func(t *testing.T) {
+		const metadata = "current v2.5.0\nvariant lite\nprevious v2.4.0\nprevious_variant full"
+		const trailing = "-ignored\nvariant unexpected\n"
+		r := strings.NewReader(strings.Repeat("x", 512-len(metadata)-1) + "\n" + metadata + trailing)
+		want := installState{Current: "v2.5.0", Variant: "lite", Previous: releaseIdentity{tag: "v2.4.0", variant: "full"}}
+		assert.Equal(t, want, readInstall(r), "install state at read limit")
+		assert.Equal(t, len(trailing), r.Len(), "unread bytes")
+	})
+}
+
+func TestPackageMarkerStateRegression(t *testing.T) {
+	tests := []struct {
+		name        string
+		owner       string
+		ownerMode   os.FileMode
+		transaction string
+		lookupError bool
+		managed     bool
+		blocked     error
+	}{
+		{name: "no_markers"},
+		{name: "full_owner_at_limit", owner: "keenproxy" + strings.Repeat(" ", 23), managed: true},
+		{name: "lite_owner_with_whitespace", owner: " \tkeenproxy-lite\n", managed: true},
+		{name: "unknown_owner", owner: "keenproxy-other", blocked: ErrUnavailable},
+		{name: "owner_over_limit", owner: "keenproxy" + strings.Repeat(" ", 24), blocked: ErrUnavailable},
+		{name: "owner_directory", ownerMode: os.ModeDir, blocked: ErrUnavailable},
+		{name: "owner_symlink_to_valid_file", owner: "keenproxy", ownerMode: os.ModeSymlink, blocked: ErrUnavailable},
+		{name: "migration_without_owner", transaction: "migration-in-progress", blocked: ErrBusy},
+		{name: "install_overrides_managed_owner", owner: "keenproxy", transaction: "package-install-in-progress", managed: true, blocked: ErrBusy},
+		{name: "migration_overrides_unknown_owner", owner: "unrecognized", transaction: "migration-in-progress", blocked: ErrBusy},
+		{name: "lookup_errors_remain_busy", lookupError: true, blocked: ErrBusy},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, contents string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600))
+			}
+			write("release", "current v1.2.3\nvariant full\n")
+			const owner = "package-owner"
+			switch tt.ownerMode {
+			case os.ModeDir:
+				require.NoError(t, os.Mkdir(filepath.Join(dir, owner), 0700))
+			case os.ModeSymlink:
+				write("owner-target", tt.owner)
+				require.NoError(t, os.Symlink("owner-target", filepath.Join(dir, owner)))
+			default:
+				if tt.owner != "" {
+					write(owner, tt.owner)
+				}
+			}
+			if tt.transaction != "" {
+				write(tt.transaction, "")
+			}
+			metadata := filepath.Join(dir, "release")
+			if tt.lookupError {
+				// A self-referential link in the parent path fails lookup
+				// without depending on the test process's permissions.
+				require.NoError(t, os.Symlink("loop", filepath.Join(dir, "loop")))
+				metadata = filepath.Join(dir, "loop", "release")
+			}
+			m := &Manager{prefix: dir, dir: dir, metadata: metadata}
+			managed, pending, blocked := m.packageState()
+			wantPending := tt.transaction != "" || tt.lookupError
+			require.Equal(t, tt.managed, managed, "package state managed")
+			require.Equal(t, wantPending, pending, "package state pending")
+			require.Equal(t, tt.blocked, blocked, "package state blocked")
+		})
+	}
+}
+
+func TestPackageMarkerStateWithoutMetadataRegression(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// A marker in the working directory is unrelated to an unconfigured manager.
+	require.NoError(t, os.WriteFile("package-owner", []byte("keenproxy\n"), 0600))
+	m := &Manager{prefix: dir, dir: dir}
+	managed, pending, blocked := m.packageState()
+	require.False(t, managed, "package state without metadata managed")
+	require.False(t, pending, "package state without metadata pending")
+	require.NoError(t, blocked, "package state without metadata blocked")
+}
+
+func writeUpdateAdmissionFixture(t *testing.T, path, text string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(text), 0600))
+}
+
+func TestCheckedUpdateAdmissionRegression(t *testing.T) {
+	t.Run("nil_manager", func(t *testing.T) {
+		var m *Manager
+		require.ErrorIs(t, m.Start("v0.5.0", false), ErrUnavailable)
+	})
+
+	launchErr := errors.New("synthetic start rejection")
+	for _, tt := range []struct {
+		name, target, variant string
+		marker, contents      string
+		rawOnly               bool
+		uninstalled           bool
+		rollback, migrate     bool
+		wantErr               error
+	}{
+		{name: "package_owner_precedes_missing_install", target: "v0.5.0", marker: "package-owner", contents: "keenproxy\n", uninstalled: true, wantErr: ErrPackageManaged},
+		{name: "transaction_precedes_invalid_target", target: "v9.0.0", marker: "migration-in-progress", wantErr: ErrBusy},
+		{name: "missing_install", target: "v0.5.0", uninstalled: true, wantErr: ErrUnavailable},
+		{name: "empty_unchecked_candidate", variant: "lite", wantErr: ErrTarget},
+		{name: "stale_update", target: "v0.6.0", wantErr: ErrTarget},
+		{name: "rollback_target_not_latest", target: "v0.5.0", rollback: true, wantErr: ErrTarget},
+		{name: "checked_rollback_reports_preferences_failure", target: "v0.3.0", rollback: true},
+		{name: "migration_target_before_feed_check", target: "v0.6.0", migrate: true, wantErr: ErrTarget},
+		{name: "checked_migration_requires_feed", target: "v0.5.0", migrate: true, wantErr: ErrMigrationUnavailable},
+		{name: "default_migration_requires_package_assets", target: "v0.5.0", wantErr: ErrMigrationUnavailable, rawOnly: false},
+		{name: "checked_update_preserves_identity_and_error", target: "v0.5.0", rawOnly: true, wantErr: launchErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			metadata := filepath.Join(dir, "installed")
+			if !tt.uninstalled {
+				writeUpdateAdmissionFixture(t, metadata, "current v0.4.0\nvariant full\nprevious v0.3.0\nprevious_variant lite\n")
+			}
+			if tt.marker != "" {
+				writeUpdateAdmissionFixture(t, filepath.Join(dir, tt.marker), tt.contents)
+			}
+			if tt.rawOnly {
+				writeUpdateAdmissionFixture(t, filepath.Join(dir, "raw-only"), "1\n")
+			}
+			variant := tt.variant
+			if variant == "" {
+				variant = "full"
+			}
+			// A regular file cannot hold preferences. Even an admitted rollback
+			// must stop on the read error before saving or calling a launcher.
+			m := &Manager{metadata: metadata, dir: metadata, prefix: dir, latest: releaseInfo{tag: "v0.5.0"}, variant: variant}
+			starts := 0
+			m.start = func(current installState, target releaseIdentity) error {
+				starts++
+				assert.Equal(t, "v0.4.0", current.Current, "start installation: %+v", current)
+				assert.Equal(t, "full", current.Variant, "start installation: %+v", current)
+				assert.Equal(t, releaseIdentity{tag: "v0.5.0", variant: "full"}, target, "start target")
+				return launchErr
+			}
+			var err error
+			if tt.migrate {
+				err = m.MigrateToPackage(tt.target)
+			} else {
+				err = m.Start(tt.target, tt.rollback)
+			}
+			if tt.wantErr == nil {
+				var pathErr *os.PathError
+				if assert.ErrorAs(t, err, &pathErr, "rollback want preferences read error") {
+					assert.Equal(t, filepath.Join(metadata, "preferences.json"), pathErr.Path)
+				}
+			} else {
+				assert.ErrorIs(t, err, tt.wantErr)
+			}
+			wantStarts := 0
+			if errors.Is(tt.wantErr, launchErr) {
+				wantStarts = 1
+			}
+			assert.Equal(t, wantStarts, starts, "start count")
+		})
+	}
+}
+
+func TestScheduledUpdateAdmissionRegression(t *testing.T) {
+	at := time.Date(2026, 11, 7, 4, 30, 59, 0, time.FixedZone("test-local", 3*60*60))
+	for _, tt := range []struct {
+		name, prefs, releaseTag string
+		blockEarly, blockLate   bool
+		cancelAtCheck           bool
+		first, second           time.Time
+		want                    []string
+	}{
+		{name: "ownership_blocks_before_clock_and_check", prefs: `{"enabled":true,"time":"04:30"}`, blockEarly: true},
+		{name: "unreadable_preferences_stop_before_clock"},
+		{name: "wrong_minute_skips_check", prefs: `{"enabled":true,"time":"04:30"}`, first: at.Add(-time.Minute), want: []string{"clock"}},
+		{name: "attempted_today_skips_check", prefs: `{"enabled":true,"time":"04:30","attempt_date":"2026-11-07"}`, want: []string{"clock"}},
+		{name: "cancellation_during_check_skips_recheck", prefs: `{"enabled":true,"time":"04:30"}`, releaseTag: "v0.5.0", cancelAtCheck: true, second: at.Add(time.Second), want: []string{"clock", "check"}},
+		{name: "ownership_rechecked_after_refresh", prefs: `{"enabled":true,"time":"04:30"}`, releaseTag: "v0.5.0", blockLate: true, second: at.Add(time.Second), want: []string{"clock", "check"}},
+		{name: "refresh_crosses_minute", prefs: `{"enabled":true,"time":"04:30"}`, releaseTag: "v0.5.0", second: at.Add(time.Second), want: []string{"clock", "check", "clock"}},
+		{name: "refresh_finds_no_newer_release", prefs: `{"enabled":true,"time":"04:30"}`, releaseTag: "v0.4.0", want: []string{"clock", "check", "clock"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			metadata := filepath.Join(dir, "installed")
+			const installation = "current v0.4.0\nvariant full\n"
+			writeUpdateAdmissionFixture(t, metadata, installation)
+			if tt.blockEarly {
+				writeUpdateAdmissionFixture(t, filepath.Join(dir, "package-install-in-progress"), "")
+			}
+			var blockedMetadata string
+			if tt.blockLate {
+				blocked := filepath.Join(dir, "blocked-installation")
+				require.NoError(t, os.Mkdir(blocked, 0700))
+				blockedMetadata = filepath.Join(blocked, "installed")
+				writeUpdateAdmissionFixture(t, blockedMetadata, installation)
+				writeUpdateAdmissionFixture(t, filepath.Join(blocked, "package-install-in-progress"), "")
+			}
+			prefs := filepath.Join(dir, "preferences.json")
+			if tt.prefs == "" {
+				require.NoError(t, os.Mkdir(prefs, 0700))
+			} else {
+				writeUpdateAdmissionFixture(t, prefs, tt.prefs)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var steps []string
+			m := &Manager{metadata: metadata, dir: dir, arch: "arm64", log: slog.New(slog.DiscardHandler)}
+			m.client = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
+				steps = append(steps, "check")
+				if r.Method != http.MethodGet || r.URL.String() != "https://api.github.com/repos/ordo-systems/keen-proxy/releases/latest" || tt.releaseTag == "" {
+					assert.Failf(t, "unexpected release check", "%s %s", r.Method, r.URL)
+					return nil, errors.New("no synthetic release")
+				}
+				if tt.cancelAtCheck {
+					go cancel()
+					<-ctx.Done()
+					assert.ErrorIs(t, r.Context().Err(), context.Canceled, "release check did not inherit service cancellation")
+				}
+				if blockedMetadata != "" {
+					// Switch to the pre-seeded state without writing a marker during the check.
+					m.metadata = blockedMetadata
+				}
+				body := releaseAssetBody(tt.releaseTag, "keenproxy-linux-arm64", "SHA256SUMS", "S99keenproxy", "install.sh")
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			m.start = func(installState, releaseIdentity) error {
+				steps = append(steps, "start")
+				return errors.New("scheduled admission unexpectedly reached start")
+			}
+			first, second := tt.first, tt.second
+			if first.IsZero() {
+				first = at
+			}
+			if second.IsZero() {
+				second = first
+			}
+			retry := m.scheduled(ctx, func() time.Time {
+				steps = append(steps, "clock")
+				current := first
+				first = second
+				return current
+			})
+			assert.False(t, retry, "scheduled a retry without an attempted start")
+			if len(tt.want) == 0 {
+				assert.Empty(t, steps, "admission steps")
+			} else {
+				assert.Equal(t, tt.want, steps, "admission steps")
+			}
+			if tt.prefs != "" {
+				got, err := os.ReadFile(prefs)
+				if assert.NoError(t, err, "skipped update changed preferences") {
+					assert.Equal(t, tt.prefs, string(got), "skipped update changed preferences")
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateStatusVisibilityRegression(t *testing.T) {
+	checked := time.Date(2026, 12, 1, 3, 5, 0, 0, time.UTC)
+	fallback := Preferences{Time: "04:00"}
+	var job *Job
+	if runtime.GOOS == "linux" {
+		job = &Job{State: "success", Target: "v2.4.0"}
+	}
+	available := Status{
+		Available: true, Current: "v2.5.0", Previous: "v2.4.0",
+		Preferences: Preferences{Enabled: true, Time: "06:20", MigrateToPackage: preferenceBool(true)}, Job: job,
+	}
+	ready := available
+	ready.Latest, ready.CheckedAt = "v2.6.0", &checked
+
+	t.Run("nil_manager_returns_defaults", func(t *testing.T) {
+		var m *Manager
+		assertStatusVisibility(t, m.Status(), Status{Preferences: fallback})
+	})
+	t.Run("missing_metadata_hides_job_and_cache", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		require.NoError(t, os.Remove(m.metadata))
+		assertStatusVisibility(t, m.Status(), Status{Preferences: fallback})
+	})
+	t.Run("package_owner_offers_package_updates_without_rollback", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		writeStatusVisibilityFile(t, m, "package-owner", "keenproxy\n")
+		assertStatusVisibility(t, m.Status(), Status{
+			Available: true, PackageManaged: true, Current: "v2.5.0",
+			CheckedAt: &checked, Preferences: Preferences{Enabled: true, Time: "06:20"}, Job: job,
+		})
+	})
+	t.Run("pending_transaction_without_metadata_keeps_job", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		require.NoError(t, os.Remove(m.metadata))
+		writeStatusVisibilityFile(t, m, "migration-in-progress", "synthetic pending marker\n")
+		assertStatusVisibility(t, m.Status(), Status{
+			PackageTransactionPending: true, Preferences: fallback, Job: job,
+		})
+	})
+	t.Run("matching_checked_variant_publishes_offers_and_preferences", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		assertStatusVisibility(t, m.Status(), ready)
+	})
+	t.Run("failed_check_keeps_timestamp_without_offer", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		m.latest, m.checkFailed = releaseInfo{}, true
+		want := available
+		want.CheckedAt, want.CheckFailed = &checked, true
+		assertStatusVisibility(t, m.Status(), want)
+	})
+	t.Run("stale_variant_hides_cache_but_keeps_entware_history", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		m.variant = "lite"
+		assertStatusVisibility(t, m.Status(), available)
+	})
+	t.Run("unchecked_variant_hides_cache", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, time.Time{})
+		m.latest = releaseInfo{}
+		assertStatusVisibility(t, m.Status(), available)
+	})
+	t.Run("unreadable_preferences_use_defaults_without_hiding_offer", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		path := filepath.Join(m.dir, "preferences.json")
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.Mkdir(path, 0700))
+		want := ready
+		want.Preferences = Preferences{Time: "04:00", MigrateToPackage: preferenceBool(true)}
+		assertStatusVisibility(t, m.Status(), want)
+	})
+	t.Run("native_history_requires_current_variant_confirmation", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		m.platform = "openwrt"
+		m.rollbackReady = releaseIdentity{tag: "v2.4.0", variant: "lite"}
+		assertStatusVisibility(t, m.Status(), ready)
+
+		m.variant = "lite"
+		want := available
+		want.Previous = ""
+		assertStatusVisibility(t, m.Status(), want)
+	})
+	t.Run("concurrent_cache_reads_are_consistent", func(t *testing.T) {
+		m := newStatusVisibilityFixture(t, checked)
+		nextCheck := checked.Add(time.Minute)
+		start, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			for i := range 32 {
+				m.mu.Lock()
+				if i%2 == 0 {
+					m.latest, m.checked, m.checkFailed = releaseInfo{}, nextCheck, true
+				} else {
+					m.latest, m.checked, m.checkFailed = releaseInfo{tag: "v2.6.0"}, checked, false
+				}
+				m.mu.Unlock()
+				runtime.Gosched()
+			}
+		}()
+		close(start)
+		defer func() {
+			const writerTimeout = 5 * time.Second
+			select {
+			case <-done:
+			case <-time.After(writerTimeout):
+				assert.Failf(t, "cache writer timeout", "cache writer did not finish within %s", writerTimeout)
+			}
+		}()
+
+		failed := available
+		failed.CheckedAt, failed.CheckFailed = &nextCheck, true
+		for range 32 {
+			got := m.Status()
+			if got.CheckFailed {
+				assertStatusVisibility(t, got, failed)
+			} else {
+				assertStatusVisibility(t, got, ready)
+			}
+		}
+	})
+}
+
+func newStatusVisibilityFixture(t *testing.T, checked time.Time) *Manager {
+	t.Helper()
+	dir := t.TempDir()
+	m := &Manager{
+		dir: dir, prefix: dir, shell: filepath.Join(dir, "no-shell"),
+		metadata: filepath.Join(dir, "install"), platform: "entware",
+		variant: "full", checked: checked, latest: releaseInfo{tag: "v2.6.0"},
+	}
+	writeStatusVisibilityFile(t, m, "install", "current v2.5.0\nvariant full\nprevious v2.4.0\nprevious_variant lite\n")
+	writeStatusVisibilityFile(t, m, "preferences.json", `{"enabled":true,"time":"06:20"}`)
+	writeStatusVisibilityFile(t, m, "job", "success v2.4.0\n")
+	return m
+}
+
+func writeStatusVisibilityFile(t *testing.T, m *Manager, name, content string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(m.dir, name), []byte(content), 0600))
+}
+
+func assertStatusVisibility(t *testing.T, got, want Status) {
+	t.Helper()
+	if want.Available {
+		_, err := time.Parse(time.RFC3339, got.RouterTime)
+		assert.NoError(t, err, "router time = %q, want RFC3339 time", got.RouterTime)
+		got.RouterTime = ""
+	}
+	require.Equal(t, want, got, "update status")
 }

@@ -3,6 +3,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -633,4 +634,230 @@ func replaceWithSymlink(t *testing.T, path, body string, mode os.FileMode) {
 	writeTreeFile(t, other, body, mode)
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, os.Symlink(other, path))
+}
+
+func TestJobOrdinaryState(t *testing.T) {
+	t.Run("missing_record", func(t *testing.T) {
+		m := &Manager{dir: t.TempDir()}
+		require.Nil(t, m.job(), "job without a record")
+	})
+	for _, tc := range []struct {
+		name, record string
+		want         Job
+	}{
+		{"terminal_success", "success v0.6.1\n", Job{State: "success", Target: "v0.6.1"}},
+		{"terminal_failure", "failed v0.7.2\n", Job{State: "failed", Target: "v0.7.2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{dir: t.TempDir()}
+			writeTreeFile(t, filepath.Join(m.dir, "job"), tc.record, 0600)
+			got := m.job()
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, *got)
+		})
+	}
+	t.Run("running_lock_lifecycle", func(t *testing.T) {
+		m := &Manager{dir: t.TempDir()}
+		path := filepath.Join(m.dir, "job")
+		const record = "running v0.8.3\n"
+		writeTreeFile(t, path, record, 0600)
+		lock, err := os.OpenFile(filepath.Join(m.dir, "job.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = lock.Close() })
+		require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+		got := m.job()
+		require.NotNil(t, got, "job with worker lock")
+		require.Equal(t, Job{State: "running", Target: "v0.8.3"}, *got, "job with worker lock")
+		require.NoError(t, lock.Close())
+		got = m.job()
+		require.NotNil(t, got, "job without worker lock")
+		require.Equal(t, Job{State: "failed", Target: "v0.8.3"}, *got, "job without worker lock")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err, "stored job")
+		require.Equal(t, record, string(raw), "stored job")
+	})
+}
+
+func TestOpenWrtFirmwareOrdinaryQuotedVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name, release, series string
+	}{
+		{"exact_series", "DISTRIB_RELEASE='24.10'\n", "24.10"},
+		{"double_quoted_patch", "DISTRIB_RELEASE=\"25.12.3\"\n", "25.12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "fixture-release")
+			writeTreeFile(t, path, tc.release, 0600)
+			require.True(t, openWrtFirmware(path, tc.series), "release %q did not match series %q", tc.release, tc.series)
+		})
+	}
+}
+
+func TestUpdateConstructorExecutableFileOrdinaryRejections(t *testing.T) {
+	dir := t.TempDir()
+	t.Run("missing", func(t *testing.T) {
+		require.False(t, executableFile(filepath.Join(dir, "absent")), "accepted a missing executable")
+	})
+	t.Run("directory", func(t *testing.T) {
+		require.False(t, executableFile(dir), "accepted a directory as an executable file")
+	})
+}
+
+func TestUpdateConstructorMigrationControllerRequiresBothMarkers(t *testing.T) {
+	const marker = "# KeenProxy Entware service"
+	const lock = "# KEENPROXY_SERVICE_LOCK_TOKEN"
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"marker_only", marker + "\n", false},
+		{"token_only", lock + "\n", false},
+		{"both", marker + "\n" + lock + "\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, _, _ := entwareTree(t)
+			path := filepath.Join(root, "etc/init.d/S99keenproxy")
+			// Replace only the contents of the existing inert fixture.
+			writeTreeFile(t, path, tt.body, 0)
+			require.Equal(t, tt.want, migrationController(path, marker), "migrationController")
+		})
+	}
+}
+
+func TestUpdateConstructorEntwareArchitectureGate(t *testing.T) {
+	t.Run("mapped_arm", func(t *testing.T) {
+		root, exe, config := entwareTree(t)
+		got := newEntware(root, exe, config, "arm", slog.Default())
+		require.NotNil(t, got, "rejected a managed Entware installation on a supported architecture")
+		require.Equal(t, "armv5", got.arch)
+		require.Equal(t, filepath.Join(root, "share/keenproxy/release"), got.metadata)
+		require.Equal(t, filepath.Join(root, "bin/sh"), got.shell)
+	})
+	t.Run("state_blocked", func(t *testing.T) {
+		root, exe, config := entwareTree(t)
+		// A regular ancestor blocks mkdir without relying on permissions.
+		writeTreeFile(t, filepath.Join(root, "var"), "", 0600)
+		var output bytes.Buffer
+		log := slog.New(slog.NewJSONHandler(&output, nil))
+		require.Nil(t, newEntware(root, exe, config, "arm", log), "exposed an Entware updater without a usable state directory")
+
+		// The early architecture and managed-path gates do not log this warning.
+		var warning struct {
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+			Err   string `json:"err"`
+		}
+		require.NoError(t, json.Unmarshal(output.Bytes(), &warning), "expected a state preparation warning, got %q", output.String())
+		require.Equal(t, slog.LevelWarn.String(), warning.Level, "state preparation warning: %+v", warning)
+		require.Equal(t, "could not prepare update state", warning.Msg, "state preparation warning: %+v", warning)
+		require.NotEmpty(t, warning.Err, "state preparation warning: %+v", warning)
+	})
+	t.Run("unknown_arch", func(t *testing.T) {
+		root, exe, config := entwareTree(t)
+		require.Nil(t, newEntware(root, exe, config, "riscv64", slog.Default()), "exposed an Entware updater on an unsupported architecture")
+		_, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates"))
+		require.ErrorIs(t, err, os.ErrNotExist, "unsupported architecture did not leave update state absent")
+	})
+}
+
+func TestIter29UpdateLayoutInputRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	const want = "first fixture line\nsecond fixture line\n"
+	f, err := installerInput(dir, []byte(want))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, f.Close())
+	})
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err, "input directory")
+	require.Empty(t, entries, "want no retained entry")
+	raw, err := io.ReadAll(f)
+	require.NoError(t, err, "input")
+	require.Equal(t, want, string(raw), "want complete bytes")
+}
+
+func TestIter29UpdateLayoutMaintenanceReservation(t *testing.T) {
+	callbackErr := errors.New("fixture maintenance error")
+	t.Run("nil_manager", func(t *testing.T) {
+		var m *Manager
+		calls := 0
+		err := m.WithoutInstall(func() error {
+			calls++
+			return callbackErr
+		})
+		require.ErrorIs(t, err, callbackErr, "nil manager want callback error")
+		require.Equal(t, 1, calls, "nil manager want one call")
+	})
+	t.Run("reservation_releases_on_error", func(t *testing.T) {
+		m := &Manager{dir: t.TempDir()}
+		f, err := os.OpenFile(filepath.Join(m.dir, "job.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		require.NoError(t, err)
+		defer f.Close()
+		calls := 0
+		err = m.WithoutInstall(func() error {
+			calls++
+			require.NoError(t, unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB), "shared lock during callback")
+			require.NoError(t, unix.Flock(int(f.Fd()), unix.LOCK_UN), "release independent shared lock")
+			assert.ErrorIs(t, unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK, "exclusive lock during callback want contention")
+			return callbackErr
+		})
+		require.ErrorIs(t, err, callbackErr, "maintenance want callback error")
+		require.Equal(t, 1, calls, "maintenance want one call")
+		require.NoError(t, unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB), "exclusive lock after callback")
+		err = m.WithoutInstall(func() error {
+			assert.Fail(t, "maintenance ran while the exclusive lock was held")
+			return nil
+		})
+		require.ErrorIs(t, err, ErrBusy, "maintenance with an exclusive lock")
+	})
+	t.Run("pending_transaction_marker", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir, metadata: filepath.Join(dir, "release")}
+		writeTreeFile(t, filepath.Join(dir, "package-install-in-progress"), "", 0600)
+		err := m.WithoutInstall(func() error {
+			assert.Fail(t, "maintenance ran despite the synthetic transaction marker")
+			return nil
+		})
+		require.ErrorIs(t, err, ErrBusy, "maintenance with a transaction marker")
+		f, err := os.OpenFile(filepath.Join(dir, "job.lock"), os.O_RDWR, 0)
+		require.NoError(t, err, "open existing job.lock after marker rejection")
+		lockErr := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		assert.NoError(t, f.Close(), "close independent lock probe")
+		require.NoError(t, lockErr, "exclusive lock after marker rejection")
+	})
+	t.Run("missing_state_directory", func(t *testing.T) {
+		m := &Manager{dir: filepath.Join(t.TempDir(), "missing-state")}
+		err := m.WithoutInstall(func() error {
+			assert.Fail(t, "maintenance ran without acquiring a reservation")
+			return nil
+		})
+		require.ErrorIs(t, err, os.ErrNotExist, "maintenance without a state directory")
+	})
+}
+
+func TestWorkerEnvOrdinaryInputs(t *testing.T) {
+	base := []string{
+		"LANG=C",
+		"KEENPROXY_PLATFORM=entware",
+		"PATH=/fixture/bin",
+		"KEENPROXY_PREFIX=/fixture/previous",
+	}
+	for _, tc := range []struct {
+		name, platform, prefix string
+		want                   []string
+	}{
+		{
+			name: "replace", platform: "openwrt", prefix: "/fixture/native",
+			want: []string{"LANG=C", "PATH=/fixture/bin", "KEENPROXY_PLATFORM=openwrt", "KEENPROXY_PREFIX=/fixture/native"},
+		},
+		{
+			name: "omit_platform", prefix: "/fixture/managed",
+			want: []string{"LANG=C", "PATH=/fixture/bin", "KEENPROXY_PREFIX=/fixture/managed"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, workerEnv(base, tc.platform, tc.prefix), "workerEnv")
+		})
+	}
 }

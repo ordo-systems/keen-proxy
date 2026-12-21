@@ -3,9 +3,17 @@
 ## [1.2.2](https://github.com/ordo-systems/keen-proxy/compare/v1.2.1...v1.2.2) (2026-12-21)
 
 
+### Upgrade notes
+
+- **Package migration warning (see [English](https://github.com/ordo-systems/keen-proxy/blob/f63c8017bae47fd3aef42a62a6a11235cbafdc38/docs/en/getting-started.md#migrate-to-packages) and [Russian](https://github.com/ordo-systems/keen-proxy/blob/f63c8017bae47fd3aef42a62a6a11235cbafdc38/docs/ru/getting-started.md#migrate-to-packages) migration guides):** On supported Entware (excluding `386`) and native OpenWrt 24.10/25.12 raw installations running `v1.2.0` or `v1.2.1` without a saved opt-out, updating to `1.2.2` can automatically migrate the installation to signed package management, including on an already-enabled automatic update schedule without anyone opening the panel (this does not enable automatic updates). To keep a raw installation, clear the migration checkbox under **Settings → Updates** before the update or change the saved choice in the manual confirmation, or pass `--raw`; the opt-out persists until explicitly re-enabled. Package-managed installations do not offer ordinary panel **Roll back**. Pre-supporting updaters such as `v1.1.1` cannot save this preference: their ordinary upgrade to a supporting release stays raw, and the migration default applies to the following eligible update (disable scheduled updates on older panels first if you want to decide beforehand).
+- **Running-updater and Entware `flock` caveat ([#309](https://github.com/ordo-systems/keen-proxy/pull/309)):** Panel updates run the installer embedded in the currently running build, so `1.2.2`'s `flock` prerequisite check, migration gate, and **Settings → Updates** installer log viewer take effect only after the upgrade to `1.2.2` completes. If you are upgrading from an older Entware panel (`v1.2.0` or `v1.2.1`) that lacks `flock` and plan to migrate to packages, install `flock` first (`opkg update && opkg install openssl-util flock`) or disable automatic migration until after upgrading to `1.2.2`, where **Diagnostics** and the migration confirmation modal can check and install missing prerequisites.
+- **Entware package verification paths:** Bootstrap and panel updates verify the cached index with the pinned RSA key, stage the tagged IPK verified against the signed index, and compare the installed binary and service script with the staged files (stock `opkg` still installs by package name, so package hooks may run before a mismatch is detected). Direct Entware `opkg` updates use the `releases/latest/download` feed over verified downloader TLS and do not run the installer's pinned RSA cache check or staged-file comparison.
+- **Release version note:** Shipped as patch release `1.2.2` under explicit maintainer approval (`@atrevido`), including the additive authenticated installer log endpoint (`GET /api/updates/log`) and **Settings → Updates** log viewer introduced in [#309](https://github.com/ordo-systems/keen-proxy/pull/309).
+
+
 ### Bug Fixes
 
-* **updates:** check flock prereq, expose installer logs, and gate package migration ([#309](https://github.com/ordo-systems/keen-proxy/issues/309)) ([7b7cd59](https://github.com/ordo-systems/keen-proxy/commit/7b7cd594b58d98fa8d92ec0c45f06fa633b3284e))
+* **updates:** check `flock` prerequisite, expose authenticated installer log viewer (`GET /api/updates/log` and **Settings → Updates**), and gate Entware package migration ([#309](https://github.com/ordo-systems/keen-proxy/issues/309)) ([7b7cd59](https://github.com/ordo-systems/keen-proxy/commit/7b7cd594b58d98fa8d92ec0c45f06fa633b3284e))
 
 ## [1.2.1](https://github.com/ordo-systems/keen-proxy/compare/v1.2.0...v1.2.1) (2026-12-20)
 

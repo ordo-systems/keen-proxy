@@ -12,8 +12,8 @@ This creates `.venv-docs`, builds the documentation in strict mode with the brow
 
 ```sh
 python3 -m venv .venv-docs
-.venv-docs/bin/pip install -r requirements-docs.txt
-DOCS_SITE_URL=http://localhost:8097/ .venv-docs/bin/mkdocs build --strict
+.venv-docs/bin/pip install -r docs/mkdocs/requirements.txt
+DOCS_SITE_URL=http://localhost:8097/ .venv-docs/bin/mkdocs build -f docs/mkdocs/mkdocs.yml --strict
 cd web
 npm ci
 npm test
@@ -193,7 +193,7 @@ Historical release-asset recovery from `main` is explicitly limited by Git ances
 
 ## Edit and translate
 
-Maintain matching Markdown filenames under `docs/en/` and `docs/ru/`. Navigation is configured in `mkdocs.yml`; the i18n plugin creates language switching and localized search/navigation. Add screenshots under `docs/assets/screenshots/` in both UI languages. Capture only synthetic sessions and update related captions when screens change.
+Maintain matching Markdown filenames under `docs/en/` and `docs/ru/`. Navigation is configured in `docs/mkdocs/mkdocs.yml`; the i18n plugin creates language switching and localized search/navigation. Add screenshots under `docs/assets/screenshots/` in both UI languages. Capture only synthetic sessions and update related captions when screens change.
 
 Demo mode replaces imports of the API module with `web/src/demo/api.ts` through a Vite alias. Its `satisfies` contract catches differences from the normal API. Add behavior tests when extending the adapter; do not add backend networking to simulate a feature.
 

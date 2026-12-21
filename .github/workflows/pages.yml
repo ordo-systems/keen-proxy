@@ -2,10 +2,10 @@ name: Documentation
 
 on:
   pull_request:
-    paths: ['docs/**', 'locales/**', 'overrides/**', 'web/**', 'mkdocs.yml', 'requirements-docs.txt', '.github/workflows/pages.yml']
+    paths: ['docs/**', 'web/**', '.github/workflows/pages.yml']
   push:
     branches: [main]
-    paths: ['docs/**', 'locales/**', 'overrides/**', 'web/**', 'mkdocs.yml', 'requirements-docs.txt', '.github/workflows/pages.yml']
+    paths: ['docs/**', 'web/**', '.github/workflows/pages.yml']
   workflow_dispatch:
     inputs:
       deploy:
@@ -41,8 +41,8 @@ jobs:
         run: make check-language
       - name: Build English and Russian documentation
         run: |
-          pip install -r requirements-docs.txt
-          mkdocs build --strict
+          pip install -r docs/mkdocs/requirements.txt
+          mkdocs build -f docs/mkdocs/mkdocs.yml --strict
       - name: Test and build standalone demo
         working-directory: web
         run: |

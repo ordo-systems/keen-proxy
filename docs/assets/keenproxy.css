@@ -90,7 +90,7 @@ body[data-md-color-scheme][data-md-color-primary] {
   outline-offset: 3px;
 }
 
-/* Demo button before the theme toggle (overrides/partials/palette.html).
+/* Demo button before the theme toggle (docs/mkdocs/overrides/partials/palette.html).
    Uses the panel's primary button colors in both schemes. */
 .kp-demo {
   flex: none;

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/ordo-systems/keen-proxy/compare/v1.2.1...v1.2.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **updates:** check flock prereq, expose installer logs, and gate package migration ([#309](https://github.com/ordo-systems/keen-proxy/issues/309)) ([7b7cd59](https://github.com/ordo-systems/keen-proxy/commit/7b7cd594b58d98fa8d92ec0c45f06fa633b3284e))
+
 ## [1.2.1](https://github.com/ordo-systems/keen-proxy/compare/v1.2.0...v1.2.1) (2026-12-20)
 
 

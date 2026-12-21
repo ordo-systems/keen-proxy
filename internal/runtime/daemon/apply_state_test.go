@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -210,4 +212,99 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppliedIngressWithPendingDependencies(t *testing.T) {
+	const lanName = "br-lan"
+	d := &Daemon{
+		cfg: &model.Config{LAN: model.LAN{Interface: lanName}},
+		interceptionRuntime: interceptionRuntime{
+			plan:                netfilter.Plan{Interfaces: []string{lanName}},
+			topology:            topology.Topology{Ingress: topology.IngressSelection{LegacyInterface: lanName}},
+			ingressInstalled:    true,
+			planOn:              true,
+			dependenciesPending: true,
+		},
+	}
+
+	lan, ingress, known, _ := d.AppliedIngress()
+	assert.Equal(t, lanName, lan.Interface, "pending dependencies: want configured LAN")
+	assert.False(t, known, "pending dependencies: want unknown ingress")
+	assert.Equal(t, topology.IngressSelection{}, ingress, "pending dependencies: want unknown ingress")
+
+	d.mu.Lock()
+	d.dependenciesPending = false
+	d.mu.Unlock()
+	lan, ingress, known, _ = d.AppliedIngress()
+	want := topology.IngressSelection{Interfaces: []string{lanName}, LegacyInterface: lanName}
+	assert.Equal(t, lanName, lan.Interface, "ready dependencies: want configured LAN")
+	assert.True(t, known, "ready dependencies: want known ingress")
+	assert.Equal(t, want, ingress, "ready dependencies")
+}
+
+func TestBoundMembershipRetirementFence(t *testing.T) {
+	const retained = "192.0.2.1/32"
+	const moved = "192.0.2.2/32"
+	const removed = "192.0.2.3/32"
+	const added = "192.0.2.4/32"
+
+	run := func(t *testing.T, d *Daemon, candidate map[string][]string) {
+		t.Helper()
+		var logs bytes.Buffer
+		d.log = slog.New(slog.NewTextHandler(&logs, nil))
+		d.mu.Lock()
+		d.quarantineStaleBoundSourcesLocked(candidate)
+		d.mu.Unlock()
+		assert.Empty(t, logs.String(), "fencing with no active streams emitted a diagnostic")
+	}
+	check := func(t *testing.T, d *Daemon, pending bool, snapshot ndmsSnapshot, quarantined ...string) {
+		t.Helper()
+		assert.Equal(t, pending, d.boundClientFencePending)
+		assert.Equal(t, snapshot, d.boundClientNDMS)
+		want := map[string]bool{}
+		for _, prefix := range quarantined {
+			want[prefix] = true
+		}
+		for _, prefix := range []string{retained, moved, removed, added} {
+			addr := netip.MustParsePrefix(prefix).Addr()
+			assert.Equal(t, want[prefix], d.eng.SourceQuarantined(addr), "source %v quarantined", addr)
+		}
+	}
+	latest := ndmsSnapshot{policies: []NDMSPolicy{{ID: "fresh"}}, hosts: map[string]string{"02:00:00:00:00:01": "fresh"}}
+	previous := ndmsSnapshot{policies: []NDMSPolicy{{ID: "accepted"}}, hosts: map[string]string{"02:00:00:00:00:02": "accepted"}}
+	active := &routeMetadata{boundClientMembers: map[string][]string{"old": {retained, moved}, "gone": {removed}}}
+
+	t.Run("no_retirement", func(t *testing.T) {
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ndmsState{latest: latest}}}
+		run(t, d, map[string][]string{"old": {retained}})
+		check(t, d, false, ndmsSnapshot{})
+
+		d.apply.activeRouteMetadata.Store(active)
+		run(t, d, map[string][]string{"old": {retained, moved, added}, "gone": {removed}})
+		check(t, d, false, ndmsSnapshot{})
+	})
+
+	t.Run("moved_and_removed", func(t *testing.T) {
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ndmsState{latest: latest}}}
+		d.apply.activeRouteMetadata.Store(active)
+		run(t, d, map[string][]string{"old": {retained}, "new": {moved, added}})
+		check(t, d, true, latest, moved, removed)
+
+		// A later fence adds to the old one until a replacement succeeds.
+		d.ndms.latest = previous
+		run(t, d, map[string][]string{"new": {moved}, "gone": {removed}})
+		check(t, d, true, latest, retained, moved, removed)
+	})
+
+	t.Run("failed_observation", func(t *testing.T) {
+		d := &Daemon{
+			deviceRuntime: deviceRuntime{
+				ndms:            ndmsState{latest: latest, reason: ndmsRead},
+				boundClientNDMS: previous,
+			},
+		}
+		d.apply.activeRouteMetadata.Store(&routeMetadata{boundClientMembers: map[string][]string{"only": {removed}}})
+		run(t, d, nil)
+		check(t, d, true, previous, removed)
+	})
 }

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -18,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -818,4 +821,578 @@ func TestGeoDownloadSubscriptionInUse(t *testing.T) {
 			require.Equal(t, tc.want, got, "subscriptionInUseLocked(%q)", feed)
 		})
 	}
+}
+
+func TestGeoDownloadEntryDialHost(t *testing.T) {
+	const host = "Asset.Example"
+	v4First := netip.MustParseAddr("192.0.2.1")
+	v4Next := netip.MustParseAddr("192.0.2.2")
+	v6 := netip.MustParseAddr("2001:db8::1")
+	firstFailure := errors.New("first address unavailable")
+	lastFailure := errors.New("last address unavailable")
+	canceled := errors.New("update replaced while resolving")
+
+	for _, tt := range []struct {
+		name        string
+		v4, v6      string
+		connect     netip.Addr
+		stop        bool
+		wantQueries []string
+		wantDials   []netip.Addr
+		wantErr     error
+		wantText    string
+	}{
+		{
+			name: "ordered aliases and de-duplicated A before fallback to AAAA", v4: "chain", v6: "address",
+			connect: v6, wantQueries: []string{"udp A", "udp AAAA"}, wantDials: []netip.Addr{v4First, v4Next, v6},
+		},
+		{
+			name: "first successful dial ends lookup", v4: "chain", v6: "address",
+			connect: v4First, wantQueries: []string{"udp A"}, wantDials: []netip.Addr{v4First},
+		},
+		{
+			name: "last dial error wins over DNS error", v4: "chain", v6: "refused",
+			wantQueries: []string{"udp A", "udp AAAA"}, wantDials: []netip.Addr{v4First, v4Next}, wantErr: lastFailure,
+		},
+		{
+			name: "truncation and case-changed echoed question are rejected", v4: "truncated", v6: "case-changed",
+			wantQueries: []string{"udp A", "tcp A", "udp AAAA"}, wantText: "usable AAAA answer (NOERROR)",
+		},
+		{
+			name: "refusal survives an empty family", v4: "refused",
+			wantQueries: []string{"udp A", "udp AAAA"}, wantText: "usable A answer (REFUSED)",
+		},
+		{
+			name:        "no addresses in either family",
+			wantQueries: []string{"udp A", "udp AAAA"}, wantText: "DNS returned no addresses for Asset.Example",
+		},
+		{
+			name: "cancellation after reply takes precedence over answer", v4: "chain", stop: true,
+			wantQueries: []string{"udp A"}, wantErr: canceled,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			var queries []string
+			var wg sync.WaitGroup
+			resolver := dnsfront.New(dnsfront.Config{
+				Upstreams:        []model.Upstream{{Kind: model.UpstreamUDP, Host: "192.0.2.53", Port: 53}},
+				RequireBootstrap: true,
+				OnRoute: func(string) {
+					if tt.stop {
+						cancel(canceled)
+					}
+				},
+				DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+					assert.Equal(t, "192.0.2.53:53", address, "unexpected resolver destination")
+					client, peer := net.Pipe()
+					_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
+					wg.Go(func() {
+						defer peer.Close()
+						wire := peer
+						if network == "udp" {
+							wire = geoEntryDatagram{peer}
+						}
+						link := &dns.Conn{Conn: wire, UDPSize: dns.DefaultMsgSize}
+						q, err := link.ReadMsg()
+						if !assert.NoError(t, err, "read synthetic lookup") {
+							return
+						}
+						if !assert.Len(t, q.Question, 1, "invalid canonical question: %v", q.Question) ||
+							!assert.Equal(t, "asset.example.", q.Question[0].Name, "invalid canonical question: %v", q.Question) ||
+							!assert.Equal(t, uint16(dns.ClassINET), q.Question[0].Qclass, "invalid canonical question: %v", q.Question) {
+							return
+						}
+						kind := q.Question[0].Qtype
+						queries = append(queries, network+" "+dns.TypeToString[kind])
+						policy := tt.v4
+						if kind == dns.TypeAAAA {
+							policy = tt.v6
+						}
+						assert.NoError(t, link.WriteMsg(geoEntryDNSAnswer(q, policy)), "write synthetic lookup")
+					})
+					return client, nil
+				},
+			})
+			defer resolver.CloseIdle()
+
+			accepted, peer := net.Pipe()
+			defer accepted.Close()
+			defer peer.Close()
+			var dials []netip.Addr
+			conn, err := geosrs.DialHost(ctx, resolver, host, func(addr netip.Addr) (net.Conn, error) {
+				dials = append(dials, addr)
+				switch addr {
+				case tt.connect:
+					return accepted, nil
+				case v4Next:
+					return nil, lastFailure
+				default:
+					return nil, firstFailure
+				}
+			})
+			wg.Wait()
+			assert.Equal(t, tt.wantQueries, queries, "queries")
+			assert.Equal(t, tt.wantDials, dials, "dials")
+			if tt.connect.IsValid() {
+				assert.NoError(t, err, "dial did not transfer the accepted connection")
+				assert.Same(t, accepted, conn, "dial did not transfer the accepted connection")
+			} else {
+				assert.True(t, conn == nil, "dial returned unexpected conn: %T", conn)
+				assertGeoEntryErrorMatches(t, err, tt.wantErr, tt.wantText)
+			}
+		})
+	}
+}
+
+// The UDP fixture preserves a single DNS message per write; the same pipe
+// without the wrapper uses DNS stream framing for the truncation retry.
+type geoEntryDatagram struct{ net.Conn }
+
+func (c geoEntryDatagram) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.RemoteAddr(), err
+}
+
+func (c geoEntryDatagram) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
+
+func geoEntryDNSAnswer(q *dns.Msg, policy string) *dns.Msg {
+	r := new(dns.Msg).SetReply(q)
+	switch policy {
+	case "chain":
+		r.Answer = []dns.RR{
+			&dns.A{Hdr: geoEntryRR("glue.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 99)},
+			&dns.CNAME{Hdr: geoEntryRR("asset.example.", dns.TypeCNAME), Target: "alias.example."},
+			&dns.A{Hdr: geoEntryRR("asset.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 98)},
+			&dns.A{Hdr: geoEntryRR("alias.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 1)},
+			&dns.A{Hdr: geoEntryRR("ALIAS.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 1)},
+			&dns.A{Hdr: geoEntryRR("alias.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 2)},
+		}
+	case "address":
+		r.Answer = []dns.RR{&dns.AAAA{Hdr: geoEntryRR("asset.example.", dns.TypeAAAA), AAAA: net.ParseIP("2001:db8::1")}}
+	case "truncated":
+		r.Truncated = true
+		r.Answer = []dns.RR{&dns.A{Hdr: geoEntryRR("asset.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 96)}}
+	case "case-changed":
+		r.Question[0].Name = "ASSET.example."
+		r.Answer = []dns.RR{&dns.AAAA{Hdr: geoEntryRR("asset.example.", dns.TypeAAAA), AAAA: net.ParseIP("2001:db8::97")}}
+	case "refused":
+		r.Rcode = dns.RcodeRefused
+		r.Answer = []dns.RR{&dns.A{Hdr: geoEntryRR("asset.example.", dns.TypeA), A: net.IPv4(192, 0, 2, 95)}}
+	}
+	return r
+}
+
+func geoEntryRR(name string, kind uint16) dns.RR_Header {
+	return dns.RR_Header{Name: name, Rrtype: kind, Class: dns.ClassINET, Ttl: 30}
+}
+
+func TestGeoDownloadEntryOpenGuards(t *testing.T) {
+	const selected = "fixture-exit"
+	const feed = "fixture-feed"
+	canceled := errors.New("update replaced")
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	for _, tt := range []struct {
+		name, route string
+		set         func(*Daemon, *geoUpdate, *model.Config)
+		wantErr     error
+		wantText    string
+	}{
+		{"cancellation precedes stopped daemon", "missing", func(d *Daemon, a *geoUpdate, _ *model.Config) {
+			d.closed = true
+			a.cancel(canceled)
+		}, canceled, ""},
+		{"shutdown precedes supersession", "missing", func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.closed, d.geoUpdate = true, nil
+		}, context.Canceled, ""},
+		{"stopped run precedes supersession", "missing", func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.runCtx, d.geoUpdate = stopped, nil
+		}, context.Canceled, ""},
+		{"supersession precedes stopped engine", "missing", func(d *Daemon, a *geoUpdate, _ *model.Config) {
+			d.geoUpdate, a.engineCtx = nil, stopped
+		}, errGeoSuperseded, ""},
+		{"stopped engine precedes route validation", "missing", func(_ *Daemon, a *geoUpdate, _ *model.Config) {
+			a.engineCtx = stopped
+		}, errGeoEngineClosed, ""},
+		{"unknown profile precedes startup gate", "missing", func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+		}, nil, `unknown connection "missing"`},
+		{"block is not a download route", "block", nil, nil, `"block" is not a download route`},
+		{"disabled precedes readiness", selected, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+			cfg.Connections[0].Disabled = true
+		}, nil, `"fixture-exit" is disabled`},
+		{"startup blocked", selected, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+		}, nil, `"fixture-exit" is not running`},
+		{"rollback pending", selected, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.rollbackPending = cfg
+		}, nil, `"fixture-exit" is not running`},
+		{"dependencies pending", selected, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.dependenciesPending = true
+		}, nil, `"fixture-exit" is not running`},
+		{"no active engine", selected, nil, nil, `"fixture-exit" is not running`},
+		{"disabled subscription precedes readiness", feed, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+			cfg.Subscriptions[0].Disabled = true
+		}, nil, `GeoIP download subscription "fixture-feed" is disabled`},
+		{"selection required subscription precedes readiness", feed, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+			cfg.Subscriptions[0].Mode = model.SubscriptionManual
+			cfg.Subscriptions[0].SelectionRequired = true
+		}, nil, `GeoIP download subscription "fixture-feed" requires selecting a connection`},
+		{"subscription startup blocked", feed, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+		}, nil, `GeoIP download subscription "fixture-feed" is not running`},
+		{"subscription no active engine", feed, nil, nil, `GeoIP download subscription "fixture-feed" is not running`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, a := geoEntryAttempt(t, &http.Client{Transport: geoEntryRoundTripper{}})
+			cfg := &model.Config{
+				GeoIP:         model.GeoIP{DownloadVia: tt.route},
+				Connections:   []model.Connection{{ID: selected, Type: model.ConnWireGuard}},
+				Subscriptions: []model.Subscription{{ID: feed, Mode: model.SubscriptionAuto}},
+			}
+			if tt.set != nil {
+				tt.set(d, a, cfg)
+			}
+			initialEngine := a.engineCtx
+			open := d.geoUpdateOptions(a, cfg).OpenClient
+			client, err := open()
+			assert.Nil(t, client)
+			assertGeoEntryErrorMatches(t, err, tt.wantErr, tt.wantText)
+			assert.Nil(t, a.close, "rejected open acquired transport ownership")
+			assert.True(t, a.engineCtx == initialEngine, "rejected open acquired transport ownership")
+		})
+	}
+}
+
+func TestGeoDownloadEntryOpenDirect(t *testing.T) {
+	for _, cfg := range []*model.Config{nil, {}, {GeoIP: model.GeoIP{DownloadVia: "direct"}}} {
+		base := &http.Client{Transport: geoEntryRoundTripper{}}
+		d, a := geoEntryAttempt(t, base)
+		d.apply.startupBlocked = make(chan struct{})
+		client, err := d.geoUpdateOptions(a, cfg).OpenClient()
+		assert.NoError(t, err, "direct fallback (config present=%t)", cfg != nil)
+		assert.Same(t, base, client, "direct fallback did not borrow the injected client (config present=%t)", cfg != nil)
+		assert.Nil(t, a.close, "direct fallback (config present=%t)", cfg != nil)
+		assert.Nil(t, a.engineCtx, "direct fallback (config present=%t)", cfg != nil)
+	}
+}
+
+func TestGeoDownloadEntryOpenDirectOwnsTransport(t *testing.T) {
+	left, peer := net.Pipe()
+	t.Cleanup(func() { left.Close(); peer.Close() })
+	_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
+	serverResult := make(chan error, 1)
+	go func() {
+		r := bufio.NewReader(peer)
+		req, err := http.ReadRequest(r)
+		if err == nil && (req.Host != "asset.example" || req.URL.Path != "/fixture") {
+			err = errors.New("unexpected in-memory HTTP request")
+		}
+		if err == nil {
+			_, err = io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody")
+		}
+		if err == nil {
+			_, err = r.ReadByte()
+		}
+		serverResult <- err
+	}()
+	base := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) { return left, nil },
+	}}
+	d, a := geoEntryAttempt(t, base)
+	open := d.geoUpdateOptions(a, &model.Config{}).OpenClient
+	client, err := open()
+	require.NoError(t, err, "direct open did not own a scoped client")
+	require.NotNil(t, client, "direct open did not own a scoped client")
+	require.NotSame(t, base, client, "direct open did not own a scoped client")
+	require.NotSame(t, base.Transport, client.Transport, "direct open did not own a scoped client")
+	require.Equal(t, 2*time.Second, client.Timeout)
+	require.NotNil(t, a.close)
+	require.Nil(t, a.engineCtx)
+	again, err := open()
+	require.NoError(t, err, "same attempt did not reuse its client")
+	require.Same(t, client, again, "same attempt did not reuse its client")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://asset.example/fixture", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "body", string(body))
+	a.close()
+	assert.ErrorIs(t, <-serverResult, io.EOF, "attempt cleanup did not close the idle transport")
+	cause := errors.New("download route changed")
+	a.cancel(cause)
+	conn, err := client.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "asset.example:80")
+	assert.True(t, conn == nil, "canceled attempt dial returned unexpected conn: %T", conn)
+	assert.ErrorIs(t, err, cause, "canceled attempt dial want its cancellation cause")
+}
+
+func geoEntryAttempt(t *testing.T, client *http.Client) (*Daemon, *geoUpdate) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(nil) })
+	a := &geoUpdate{ctx: ctx, cancel: cancel}
+	return &Daemon{
+		geoRuntime: geoRuntime{
+			geoUpdate: a,
+			geoStore:  &geoip.Store{Client: client},
+		},
+	}, a
+}
+
+type geoEntryRoundTripper struct{}
+
+func (geoEntryRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unexpected request through injected client")
+}
+
+func assertGeoEntryErrorMatches(t *testing.T, err, want error, text string) {
+	t.Helper()
+	if want != nil {
+		assert.ErrorIs(t, err, want)
+		return
+	}
+	assert.ErrorContains(t, err, text)
+}
+
+func TestGeoDNSAnswerCandidatesRegression(t *testing.T) {
+	const origin = "geo.example."
+	a := func(owner, address string) *dns.A {
+		ip := net.ParseIP(address)
+		if ip != nil {
+			ip = ip.To4()
+		}
+		return &dns.A{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: ip}
+	}
+	cname := func(owner, target string) *dns.CNAME {
+		return &dns.CNAME{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: target}
+	}
+	check := func(t *testing.T, kind uint16, answer []dns.RR, addresses ...string) {
+		t.Helper()
+		var want []netip.Addr
+		for _, address := range addresses {
+			want = append(want, netip.MustParseAddr(address))
+		}
+		q := dns.Question{Name: origin, Qtype: kind, Qclass: dns.ClassINET}
+		require.Equal(t, want, geosrs.AnswerIPs(q, answer), "answer candidates")
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		check(t, dns.TypeA, nil)
+	})
+	t.Run("alias_owner_class_order_and_normalization", func(t *testing.T) {
+		const terminal = "terminal.example."
+		wrongClass := a(terminal, "192.0.2.90")
+		wrongClass.Hdr.Class = dns.ClassCHAOS
+		wrongAlias := cname(terminal, "other.example.")
+		wrongAlias.Hdr.Class = dns.ClassCHAOS
+		dup := a(terminal, "192.0.2.20")
+		dup.A = net.ParseIP("::ffff:192.0.2.20")
+		malformed := a(terminal, "192.0.2.30")
+		malformed.A = net.IP{192, 0, 2}
+		check(t, dns.TypeA, []dns.RR{
+			a("other.example.", "192.0.2.80"),
+			a(origin, "192.0.2.70"),
+			cname("GEO.example.", "earlier.example."),
+			a("earlier.example.", "192.0.2.60"),
+			a("TERMINAL.example.", "192.0.2.20"),
+			wrongClass, malformed, dup,
+			&dns.AAAA{Hdr: dns.RR_Header{Name: terminal, Rrtype: dns.TypeAAAA, Class: dns.ClassINET}, AAAA: net.ParseIP("2001:db8::1")},
+			a(terminal, "192.0.2.10"),
+			cname(origin, "hop.example."),
+			cname("HOP.example.", terminal),
+			wrongAlias,
+		}, "192.0.2.20", "192.0.2.10")
+	})
+	t.Run("aaaa_can_return_both_normalized_families", func(t *testing.T) {
+		header := dns.RR_Header{Name: origin, Rrtype: dns.TypeAAAA, Class: dns.ClassINET}
+		check(t, dns.TypeAAAA, []dns.RR{
+			a(origin, "192.0.2.90"),
+			&dns.AAAA{Hdr: header, AAAA: net.ParseIP("2001:db8::2")},
+			&dns.AAAA{Hdr: header, AAAA: net.ParseIP("::ffff:192.0.2.3")},
+			&dns.AAAA{Hdr: header, AAAA: net.ParseIP("2001:db8::1")},
+		}, "2001:db8::2", "192.0.2.3", "2001:db8::1")
+	})
+	t.Run("alias_cycle_discards_addresses", func(t *testing.T) {
+		check(t, dns.TypeA, []dns.RR{
+			cname(origin, "other.example."),
+			cname("other.example.", origin),
+			a(origin, "192.0.2.1"),
+		})
+	})
+	t.Run("alias_depth_limit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			hops int
+			want []string
+		}{
+			{"last_reachable", 15, []string{"192.0.2.1"}},
+			{"first_unreachable", 16, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				name := origin
+				var answer []dns.RR
+				for i := 1; i <= tc.hops; i++ {
+					next := fmt.Sprintf("hop-%d.example.", i)
+					answer = append(answer, cname(name, next))
+					name = next
+				}
+				check(t, dns.TypeA, append(answer, a(name, "192.0.2.1")), tc.want...)
+			})
+		}
+	})
+	t.Run("candidate_limit_stops_scanning", func(t *testing.T) {
+		var answer []dns.RR
+		for i := 1; i <= 17; i++ {
+			answer = append(answer, a(origin, fmt.Sprintf("192.0.2.%d", i)))
+		}
+		answer = append(answer, cname(origin, "too-late.example."), a("too-late.example.", "192.0.2.99"))
+		check(t, dns.TypeA, answer, "192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4",
+			"192.0.2.5", "192.0.2.6", "192.0.2.7", "192.0.2.8", "192.0.2.9", "192.0.2.10",
+			"192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14", "192.0.2.15", "192.0.2.16")
+	})
+}
+
+func TestGeoDownloadInputChangesRegression(t *testing.T) {
+	config := func(route string) *model.Config {
+		return &model.Config{
+			Connections: []model.Connection{
+				{ID: "download", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{PrivateKey: "fixture-key"}},
+				{ID: "other", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{PrivateKey: "other-fixture-key"}},
+			},
+			GeoIP: model.GeoIP{DownloadVia: route, Databases: []model.GeoIPDatabase{
+				{ID: "remote", URL: "https://geo.example/db", Enabled: true},
+				{ID: "local", File: "/synthetic/local.mmdb"},
+			}},
+			DNS: model.DNS{
+				Upstreams: []string{"https://first.example/dns-query", "tls://second.example"},
+				Bootstrap: map[string]string{"first.example": "192.0.2.1", "second.example": "192.0.2.2"},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		route string
+		edit  func(*model.Config)
+		want  bool
+	}{
+		{name: "identical_selected_route", route: "download"},
+		{name: "equivalent_direct_route_ignores_dns_and_tunnel_edits", route: "", edit: func(c *model.Config) {
+			c.GeoIP.DownloadVia = model.TargetDirect
+			c.DNS.Upstreams = nil
+			c.DNS.Bootstrap = nil
+			c.Connections[0].WireGuard.PrivateKey = "rotated-fixture-key"
+		}},
+		{name: "switch_to_direct", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.DownloadVia = model.TargetDirect
+		}, want: true},
+		{name: "select_tunnel", route: model.TargetDirect, edit: func(c *model.Config) {
+			c.GeoIP.DownloadVia = "download"
+		}, want: true},
+		{name: "selected_connection_disabled", route: "download", edit: func(c *model.Config) {
+			c.Connections[0].Disabled = true
+		}, want: true},
+		{name: "unselected_connection_edit", route: "download", edit: func(c *model.Config) {
+			c.Connections[1].WireGuard.PrivateKey = "rotated-fixture-key"
+		}},
+		{name: "selected_route_no_longer_resolves", route: "download", edit: func(c *model.Config) {
+			c.Connections = c.Connections[1:]
+		}, want: true},
+		{name: "dns_upstream_priority_changed", route: "download", edit: func(c *model.Config) {
+			c.DNS.Upstreams[0], c.DNS.Upstreams[1] = c.DNS.Upstreams[1], c.DNS.Upstreams[0]
+		}, want: true},
+		{name: "dns_bootstrap_address_changed", route: "download", edit: func(c *model.Config) {
+			c.DNS.Bootstrap["first.example"] = "192.0.2.3"
+		}, want: true},
+		{name: "ignore_listener_and_lan_resolver_settings", route: "download", edit: func(c *model.Config) {
+			c.DNS.Listen = "192.0.2.8:53"
+			c.DNS.Fallback = "192.0.2.9:53"
+		}},
+		{name: "database_priority_changed", route: model.TargetDirect, edit: func(c *model.Config) {
+			c.GeoIP.Databases[0], c.GeoIP.Databases[1] = c.GeoIP.Databases[1], c.GeoIP.Databases[0]
+		}},
+		{name: "database_enabled_renamed_and_reclassified", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases[1].Enabled = true
+			c.GeoIP.Databases[1].Name = "Local categories"
+			c.GeoIP.Databases[1].Kind = model.GeoIPKindCategory
+		}},
+		{name: "database_added", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases = append(c.GeoIP.Databases, model.GeoIPDatabase{ID: "another", File: "/synthetic/other.mmdb"})
+		}, want: true},
+		{name: "database_removed", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases = c.GeoIP.Databases[:1]
+		}, want: true},
+		{name: "database_id_changed", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases[0].ID = "another"
+		}, want: true},
+		{name: "database_url_changed", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases[0].URL = "https://geo.example/other"
+		}, want: true},
+		{name: "database_file_changed", route: "download", edit: func(c *model.Config) {
+			c.GeoIP.Databases[1].File = "/synthetic/other.mmdb"
+		}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev, next := config(tc.route), config(tc.route)
+			if tc.edit != nil {
+				tc.edit(next)
+			}
+			require.Equal(t, tc.want, geoDownloadChanged(prev, next), "download policy changed")
+		})
+	}
+	t.Run("no_previous_policy", func(t *testing.T) {
+		require.True(t, geoDownloadChanged(nil, config(model.TargetDirect)), "first policy was not recognized as a change")
+	})
+	t.Run("subscription_route_changes", func(t *testing.T) {
+		subConfig := func() *model.Config {
+			c := config("feed")
+			c.Subscriptions = []model.Subscription{{
+				ID: "feed", Name: "Feed", URL: "https://feed.example/list",
+				Mode: model.SubscriptionManual, Selected: "m1", ManualBackups: []string{"m2"},
+			}}
+			c.Connections = append(c.Connections,
+				model.Connection{ID: "m1", Name: "One", Subscription: "feed", Type: model.ConnLink, Link: "vless://one@192.0.2.1:443"},
+				model.Connection{ID: "m2", Name: "Two", Subscription: "feed", Type: model.ConnLink, Link: "vless://two@192.0.2.2:443"},
+			)
+			return c
+		}
+		for _, tc := range []struct {
+			name string
+			edit func(*model.Config)
+			want bool
+		}{
+			{"cosmetic_subscription_and_member_edits", func(c *model.Config) {
+				c.Subscriptions[0].Name = "Renamed"
+				c.Subscriptions[0].URL = "https://feed.example/other"
+				c.Subscriptions[0].AutoUpdate = true
+				c.Subscriptions[0].RefreshInterval = 900
+				c.Subscriptions[0].UserAgent = "Custom/1"
+				c.Subscriptions[0].SendHWID = true
+				c.Connections[2].Name = "Renamed One"
+			}, false},
+			{"subscription_disabled", func(c *model.Config) {
+				c.Subscriptions[0].Disabled = true
+			}, true},
+			{"subscription_selected_member_changed", func(c *model.Config) {
+				c.Subscriptions[0].Selected = "m2"
+			}, true},
+			{"subscription_member_credentials_changed", func(c *model.Config) {
+				c.Connections[2].Link = "vless://rotated@192.0.2.1:443"
+			}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prev, next := subConfig(), subConfig()
+				tc.edit(next)
+				require.Equal(t, tc.want, geoDownloadChanged(prev, next), "download policy changed")
+			})
+		}
+	})
 }

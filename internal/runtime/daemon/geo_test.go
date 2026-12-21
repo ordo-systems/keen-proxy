@@ -7,17 +7,24 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/maxmind/mmdbwriter"
+	"github.com/maxmind/mmdbwriter/mmdbtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -762,4 +769,720 @@ func TestColdStartCountryRecoveryIgnoresUnusedInvalidCategoryDB(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
 	require.NoError(t, err, "recovered country rule set")
 	require.Contains(t, string(raw), "10.5.0.0/24", "recovered country rule set missing expected prefix")
+}
+
+func TestGeoLegacyAdoptionBoundaries(t *testing.T) {
+	const url = "https://geo.example.invalid/database.mmdb"
+	first := model.GeoIPDatabase{ID: "first", URL: url, Enabled: true}
+	next := model.GeoIPDatabase{ID: "next", URL: url, Enabled: true}
+	for _, tc := range []struct {
+		name        string
+		ineligible  bool
+		referenced  bool
+		occupied    bool
+		readOnly    bool
+		invalid     bool
+		wantMove    bool
+		wantLevel   string
+		wantMessage string
+	}{
+		{
+			name: "first_eligible", ineligible: true, wantMove: true,
+			wantLevel: "INFO", wantMessage: "IP database migrated",
+		},
+		{name: "disabled_local_reference", referenced: true},
+		{name: "occupied_first_destination", occupied: true},
+		{
+			name: "rename_failure", readOnly: true,
+			wantLevel: "WARN", wantMessage: "IP database migration failed",
+		},
+		{name: "invalid_legacy", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "geo")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			legacy := filepath.Join(dir, "country.mmdb")
+			if tc.invalid {
+				require.NoError(t, os.WriteFile(legacy, []byte("not an MMDB"), 0o600))
+			} else {
+				require.NoError(t, geoiptest.WriteTestDB(legacy, map[string]string{"192.0.2.0/24": "FI"}))
+				require.NoError(t, os.Chmod(legacy, 0o600))
+			}
+			legacyBytes, err := os.ReadFile(legacy)
+			require.NoError(t, err)
+			dbs := []model.GeoIPDatabase{first, next}
+			if tc.ineligible {
+				dbs = append([]model.GeoIPDatabase{
+					{ID: "disabled", URL: url},
+					{ID: "category", URL: url, Kind: model.GeoIPKindCategory, Enabled: true},
+					{ID: "local", File: filepath.Join(dir, "other.mmdb"), Enabled: true},
+				}, dbs...)
+			}
+			if tc.referenced {
+				// The stored path is deliberately not clean, and the reference
+				// appears after both candidates even though it is disabled.
+				dbs = append(dbs, model.GeoIPDatabase{ID: "reference", File: dir + "/./country.mmdb"})
+			}
+			want := map[string][]byte{"country.mmdb": legacyBytes}
+			if tc.occupied {
+				existing := []byte("existing download")
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "first.mmdb"), existing, 0o600))
+				want["first.mmdb"] = existing
+			}
+			if tc.readOnly {
+				t.Cleanup(func() {
+					assert.NoError(t, os.Chmod(dir, 0o700))
+				})
+				require.NoError(t, os.Chmod(dir, 0o500))
+				err := os.WriteFile(filepath.Join(dir, "permission-probe"), nil, 0o600)
+				if err == nil {
+					t.Skip("process can write to the read-only fixture directory")
+				}
+				require.ErrorIs(t, err, fs.ErrPermission, "read-only fixture")
+			}
+			if tc.wantMove {
+				delete(want, "country.mmdb")
+				want["first.mmdb"] = legacyBytes
+			}
+
+			var logs bytes.Buffer
+			d := &Daemon{geoRuntime: geoRuntime{geoStore: &geoip.Store{Dir: dir}}, log: slog.New(slog.NewJSONHandler(&logs, nil))}
+			d.adoptLegacyGeo(&model.Config{GeoIP: model.GeoIP{Databases: dbs}})
+
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			assert.Len(t, files, len(want), "files: %v", files)
+			for _, file := range files {
+				expected, ok := want[file.Name()]
+				if !assert.True(t, ok && file.Type().IsRegular(), "unexpected entry %s", file.Name()) {
+					continue
+				}
+				got, err := os.ReadFile(filepath.Join(dir, file.Name()))
+				assert.NoError(t, err, "%s unreadable", file.Name())
+				assert.Equal(t, expected, got, "%s contents changed", file.Name())
+			}
+			if tc.wantLevel == "" {
+				assert.Zero(t, logs.Len(), "unexpected migration log: %s", &logs)
+				return
+			}
+			var record struct {
+				Level string
+				Msg   string
+				ID    string
+				Err   string
+			}
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &record), "want one migration log, got %q", &logs)
+			assert.Equal(t, tc.wantLevel, record.Level, "wrong migration log: %+v", record)
+			assert.Equal(t, tc.wantMessage, record.Msg, "wrong migration log: %+v", record)
+			assert.Equal(t, "first", record.ID, "wrong migration log: %+v", record)
+			assert.Equal(t, tc.readOnly, record.Err != "", "wrong migration log: %+v", record)
+		})
+	}
+}
+
+func TestGeoLookupOfflineRegression(t *testing.T) {
+	dir := t.TempDir()
+	fixture := func(id, prefix, code string) string {
+		t.Helper()
+		path := filepath.Join(dir, id+".mmdb")
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		require.NoError(t, geoiptest.WriteTestDB(path, map[string]string{prefix: code}))
+		return path
+	}
+	member := func(id, prefix, code string) geoip.Member {
+		t.Helper()
+		db, err := geoip.Open(fixture(id, prefix, code))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.NoError(t, db.Close())
+		})
+		return geoip.Member{ID: id, DB: db}
+	}
+	const here = "192.0.2.0/24"
+	offline := fixture("off", here, "US")
+	absent := filepath.Join(dir, "absent.mmdb")
+	localMissing := filepath.Join(dir, "local-missing.mmdb")
+	cfg := &model.Config{GeoIP: model.GeoIP{Databases: []model.GeoIPDatabase{
+		{ID: "download", URL: "https://geo.invalid/test.mmdb", File: absent, Enabled: true},
+		{ID: "cat-z", Kind: model.GeoIPKindCategory, File: absent, Enabled: true},
+		{ID: "no-record", File: absent, Enabled: true},
+		{ID: "first", Name: "Priority", File: absent, Enabled: true},
+		{ID: "cat-dup", Kind: model.GeoIPKindCategory, File: absent, Enabled: true},
+		{ID: "second", File: absent, Enabled: true},
+		{ID: "cat-a", Kind: model.GeoIPKindCategory, File: absent, Enabled: true},
+		{ID: "off", File: offline},
+		{ID: "no-file", File: localMissing},
+	}}}
+	d := &Daemon{
+		cfg: cfg,
+		geoRuntime: geoRuntime{
+			geo: geoState{
+				set: geoip.NewSet(
+					member("second", here, "DE"),
+					member("first", here, "FI"),
+					member("no-record", "198.51.100.0/24", "SE"),
+				),
+				cats: geoip.NewSet(
+					member("cat-a", here, "A-LABEL"),
+					member("cat-dup", here, "Z-LABEL"),
+					member("cat-z", here, "Z-LABEL"),
+				),
+			},
+		},
+	}
+	ip := netip.MustParseAddr("::ffff:192.0.2.12")
+	const normalized = "192.0.2.12"
+	empty := GeoLookup{IP: normalized, Results: []GeoLookupResult{}}
+	all := GeoLookup{IP: normalized, Country: "FI", Database: "first",
+		Categories: []string{"Z-LABEL", "A-LABEL"}, Results: []GeoLookupResult{
+			{ID: "download", Name: "download", Enabled: true, Kind: "country", Error: "database not downloaded yet"},
+			{ID: "cat-z", Name: "cat-z", Enabled: true, Kind: "category", Country: "Z-LABEL"},
+			{ID: "no-record", Name: "no-record", Enabled: true, Kind: "country"},
+			{ID: "first", Name: "Priority", Enabled: true, Kind: "country", Country: "FI"},
+			{ID: "cat-dup", Name: "cat-dup", Enabled: true, Kind: "category", Country: "Z-LABEL"},
+			{ID: "second", Name: "second", Enabled: true, Kind: "country", Country: "DE"},
+			{ID: "cat-a", Name: "cat-a", Enabled: true, Kind: "category", Country: "A-LABEL"},
+		}}
+	check := func(t *testing.T, d *Daemon, id string, want GeoLookup, wantErr string) GeoLookup {
+		t.Helper()
+		got, err := d.LookupGeo(ip, id)
+		if wantErr == "" {
+			require.NoError(t, err, "LookupGeo(%q)", id)
+		} else {
+			require.EqualError(t, err, wantErr, "LookupGeo(%q)", id)
+		}
+		require.Equal(t, want, got, "LookupGeo(%q)", id)
+		return got
+	}
+	t.Run("all enabled in config order", func(t *testing.T) {
+		first := check(t, d, "", all, "")
+		first.Results[0].Error = "edited by caller"
+		first.Categories[0] = "edited by caller"
+		check(t, d, "", all, "")
+	})
+	t.Run("select disabled file without publishing it", func(t *testing.T) {
+		check(t, d, "off", GeoLookup{IP: normalized, Country: "US", Database: "off", Results: []GeoLookupResult{
+			{ID: "off", Name: "off", Kind: "country", Country: "US"},
+		}}, "")
+		check(t, d, "", all, "")
+	})
+	t.Run("select category without producing a country", func(t *testing.T) {
+		check(t, d, "cat-a", GeoLookup{IP: normalized, Categories: []string{"A-LABEL"}, Results: []GeoLookupResult{
+			{ID: "cat-a", Name: "cat-a", Enabled: true, Kind: "category", Country: "A-LABEL"},
+		}}, "")
+	})
+	t.Run("local open failure is a result not a selection error", func(t *testing.T) {
+		got, err := d.LookupGeo(ip, "no-file")
+		require.NoError(t, err, "LookupGeo local failure")
+		require.Len(t, got.Results, 1, "LookupGeo local failure = %+v", got)
+		detail := got.Results[0].Error
+		want := GeoLookup{IP: normalized, Results: []GeoLookupResult{{ID: "no-file", Name: "no-file", Kind: "country", Error: detail}}}
+		assert.True(t, strings.HasPrefix(detail, "database failed to open: "), "LookupGeo local failure = %+v; want a local open diagnostic for no-file", got)
+		assert.Contains(t, detail, localMissing, "LookupGeo local failure = %+v", got)
+		assert.Equal(t, want, got)
+	})
+	t.Run("unknown versus not loaded", func(t *testing.T) {
+		check(t, d, "unknown", empty, `unknown database "unknown"`)
+		check(t, &Daemon{cfg: &model.Config{}}, "", empty, "")
+		check(t, &Daemon{}, "unknown", empty, "configuration not loaded")
+	})
+	t.Run("lookups see whole snapshots during publication", func(t *testing.T) {
+		start := make(chan struct{})
+		var workers sync.WaitGroup
+		unloaded := &model.Config{}
+		workers.Go(func() {
+			<-start
+			for i := range 64 {
+				d.mu.Lock()
+				if i%2 == 0 {
+					d.cfg = unloaded
+				} else {
+					d.cfg = cfg
+				}
+				d.mu.Unlock()
+			}
+		})
+		workers.Go(func() {
+			<-start
+			for range 64 {
+				got, err := d.LookupGeo(ip, "")
+				if !assert.NoError(t, err, "LookupGeo returned a partial snapshot: (%+v, %v)", got, err) ||
+					!assert.True(t, reflect.DeepEqual(got, all) || reflect.DeepEqual(got, empty), "LookupGeo returned a partial snapshot: (%+v, %v)", got, err) {
+					return
+				}
+			}
+		})
+		close(start)
+		workers.Wait()
+	})
+}
+
+func TestGeoRecoveryReadinessRegression(t *testing.T) {
+	country := model.Group{Countries: []string{"FI"}}
+	category := model.Group{Categories: []string{"A-LABEL"}}
+	both := model.Group{Countries: []string{"FI"}, Categories: []string{"A-LABEL"}}
+	failedTree := errors.New("synthetic tree validation failure")
+	groups := func(gs ...model.Group) *model.Config { return &model.Config{Groups: gs} }
+	for _, tc := range []struct {
+		name        string
+		cfg         *model.Config
+		countryErr  error
+		categoryErr error
+		want        bool
+	}{
+		{"unloaded", nil, nil, nil, false},
+		{"no requirements", groups(), failedTree, failedTree, true},
+		{"non geo group", groups(model.Group{Entries: []string{"example.test"}}), failedTree, failedTree, true},
+		{"disabled parent", groups(model.Group{Disabled: true, Countries: []string{"FI"}, Categories: []string{"A-LABEL"}}), failedTree, failedTree, true},
+		{"disabled children", groups(model.Group{
+			Countries: []string{"FI"}, Categories: []string{"A-LABEL"},
+			DisabledCountries: []string{" fi "}, DisabledCategories: []string{" a-label "},
+		}), failedTree, failedTree, true},
+		{"healthy country only", groups(country), nil, failedTree, true},
+		{"healthy category only", groups(category), failedTree, nil, true},
+		{"both healthy", groups(both), nil, nil, true},
+		{"country error in mixed group", groups(both), failedTree, nil, false},
+		{"category error in mixed group", groups(both), nil, failedTree, false},
+		{"later country required", groups(category, country), failedTree, nil, false},
+		{"later category required", groups(country, category), nil, failedTree, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Daemon{geoRuntime: geoRuntime{geo: geoState{countryErr: tc.countryErr, categoryErr: tc.categoryErr}}}
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			assert.Equal(t, tc.want, d.geoRecoveryReadyLocked(tc.cfg), "geo recovery readiness")
+		})
+	}
+}
+
+const geoPublicationFixtureEpoch = 1707220800
+
+func writeGeoPublicationFixture(t *testing.T, path string, networks map[string]string) {
+	t.Helper()
+	tree, err := mmdbwriter.New(mmdbwriter.Options{
+		BuildEpoch: geoPublicationFixtureEpoch, DatabaseType: "geo-publication-fixture",
+		RecordSize: 24, IncludeReservedNetworks: true,
+	})
+	require.NoError(t, err)
+	for cidr, label := range networks {
+		_, network, err := net.ParseCIDR(cidr)
+		require.NoError(t, err)
+		require.NoError(t, tree.Insert(network, mmdbtype.Map{"country": mmdbtype.Map{"iso_code": mmdbtype.String(label)}}))
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	require.NoError(t, err)
+	_, writeErr := tree.WriteTo(file)
+	require.NoError(t, errors.Join(writeErr, file.Close()))
+}
+
+func openGeoPublicationFixture(t *testing.T, path string) *geoip.DB {
+	t.Helper()
+	db, err := geoip.Open(path)
+	require.NoError(t, err)
+	return db
+}
+
+func requireGeoPublishedPrefixes(t *testing.T, path string, want ...string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var document struct {
+		Version int
+		Rules   []struct {
+			CIDRs []string `json:"ip_cidr"`
+		}
+	}
+	require.NoError(t, json.Unmarshal(raw, &document))
+	require.Equal(t, 3, document.Version, "%s = %s", filepath.Base(path), raw)
+	require.Len(t, document.Rules, 1, "%s = %s", filepath.Base(path), raw)
+	require.Equal(t, want, document.Rules[0].CIDRs, "%s = %s", filepath.Base(path), raw)
+}
+
+func requireGeoPublicationAbsent(t *testing.T, path string) {
+	t.Helper()
+	_, err := os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist, "%s: want no publication", filepath.Base(path))
+}
+
+func TestGeoRuleSetPublication(t *testing.T) {
+	t.Run("country and category share a key", func(t *testing.T) {
+		dir := t.TempDir()
+		openSet := func(name, prefix string) *geoip.Set {
+			t.Helper()
+			path := filepath.Join(dir, name+".mmdb")
+			writeGeoPublicationFixture(t, path, map[string]string{prefix: "US"})
+			set := geoip.NewSet(geoip.Member{DB: openGeoPublicationFixture(t, path)})
+			t.Cleanup(set.Close)
+			return set
+		}
+		d := &Daemon{opt: Options{RuleSetDir: dir}}
+		d.geo.set = openSet("country", "192.0.2.0/24")
+		d.geo.cats = openSet("category", "198.51.100.0/24")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.NoError(t, d.writeCountrySetsLocked([]string{"US"}))
+		require.NoError(t, d.writeCategorySetsLocked([]string{"US"}))
+		requireGeoPublishedPrefixes(t, filepath.Join(dir, "geoip-us.json"), "192.0.2.0/24")
+		requireGeoPublishedPrefixes(t, filepath.Join(dir, "geocat-us.json"), "198.51.100.0/24")
+	})
+
+	for _, tc := range []struct {
+		name, prefix                    string
+		target, other, empty, unwritten string
+		want                            []string
+		write                           func(*Daemon, []string) error
+	}{
+		{
+			name: "country", prefix: "geoip-", target: "US", other: "DE", empty: "CA", unwritten: "GB",
+			want: []string{"192.0.3.0/24"}, write: (*Daemon).writeCountrySetsLocked,
+		},
+		{
+			name: "category", prefix: "geocat-", target: "ZULU", other: "ALPHA", empty: "BRAVO", unwritten: "MIKE",
+			want: []string{"192.0.2.0/23"}, write: (*Daemon).writeCategorySetsLocked,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, second := filepath.Join(dir, "first.mmdb"), filepath.Join(dir, "second.mmdb")
+			writeGeoPublicationFixture(t, first, map[string]string{"192.0.2.0/24": tc.other})
+			writeGeoPublicationFixture(t, second, map[string]string{"192.0.2.0/23": tc.target})
+			var active *geoip.Set
+			openMember := func(path string) geoip.Member {
+				db := openGeoPublicationFixture(t, path)
+				t.Cleanup(func() {
+					// Before ownership transfers, this cleanup owns the reader.
+					if active == nil {
+						db.Close()
+					}
+				})
+				return geoip.Member{DB: db}
+			}
+			active = geoip.NewSet(openMember(first), openMember(second))
+			t.Cleanup(active.Close)
+			badPath := filepath.Join(dir, "bad.mmdb")
+			writeSharedTreeMMDB(t, badPath)
+			bad := geoip.NewSet(geoip.Member{DB: openGeoPublicationFixture(t, badPath)})
+			t.Cleanup(bad.Close)
+			d := &Daemon{opt: Options{RuleSetDir: dir}}
+			activeSet, ownErr, otherErr := &d.geo.set, &d.geo.countryErr, &d.geo.categoryErr
+			if tc.name == "category" {
+				activeSet, ownErr, otherErr = &d.geo.cats, &d.geo.categoryErr, &d.geo.countryErr
+			}
+			*activeSet = active
+			*otherErr = errors.New("other kind failed tree validation")
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			pathOf := func(key string) string { return filepath.Join(dir, tc.prefix+strings.ToLower(key)+".json") }
+			write := func(keys ...string) error { return tc.write(d, keys) }
+			remove := func(path string) {
+				t.Helper()
+				require.NoError(t, os.Remove(path))
+			}
+
+			// A category with overlap is unioned; an unrequested country
+			// still masks a lower-priority country's prefix. Neither writer
+			// publishes files from the other kind or unrequested keys.
+			require.NoError(t, write(tc.target, tc.empty))
+			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
+			requireGeoPublishedPrefixes(t, pathOf(tc.empty), "255.255.255.255/32")
+			requireGeoPublicationAbsent(t, pathOf(tc.other))
+			remove(pathOf(tc.target))
+
+			treeErr := errors.New("requested kind failed tree validation")
+			*ownErr = treeErr
+			require.NoError(t, write(), "no requested sets")
+			require.ErrorIs(t, write(tc.target), treeErr, "tree preflight with cached output")
+			requireGeoPublicationAbsent(t, pathOf(tc.target))
+			*ownErr = nil
+
+			// A cache miss with an invalid reader must not publish the
+			// earlier cached item or the missing one. A cache-only retry
+			// can still republish from the previously rendered bytes.
+			*activeSet = bad
+			require.ErrorIs(t, write(tc.target, tc.other), geoip.ErrInvalidTree, "cache miss")
+			requireGeoPublicationAbsent(t, pathOf(tc.target))
+			requireGeoPublicationAbsent(t, pathOf(tc.other))
+			require.NoError(t, write(tc.target), "cache-only retry")
+			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
+			remove(pathOf(tc.target))
+
+			// A destination that is a directory fails after the earlier
+			// request, before the later one. In particular do not sort.
+			*activeSet = active
+			require.NoError(t, os.Mkdir(pathOf(tc.other), 0o700))
+			err := write(tc.target, tc.other, tc.unwritten)
+			var pathErr *os.PathError
+			require.ErrorAs(t, err, &pathErr, "failed publication: want destination error for %s", tc.other)
+			require.Equal(t, pathOf(tc.other), pathErr.Path)
+			require.Equal(t, "publish rule set", pathErr.Op)
+			requireGeoPublishedPrefixes(t, pathOf(tc.target), tc.want...)
+			requireGeoPublicationAbsent(t, pathOf(tc.unwritten))
+		})
+	}
+}
+
+func geoPublicationSnapshotDaemon(t *testing.T, databases ...model.GeoIPDatabase) *Daemon {
+	t.Helper()
+	d := &Daemon{
+		log:        slog.New(slog.DiscardHandler),
+		geoRuntime: geoRuntime{geoStore: &geoip.Store{Dir: t.TempDir()}},
+		cfg:        &model.Config{GeoIP: model.GeoIP{Databases: databases}},
+	}
+	t.Cleanup(func() {
+		d.geo.set.Close()
+		d.geo.cats.Close()
+	})
+	return d
+}
+
+func writeGeoPublicationState(t *testing.T, d *Daemon, id string, state geoip.State) {
+	t.Helper()
+	raw, err := json.Marshal(state)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(d.geoStore.Dir, id+".json"), raw, 0o600))
+}
+
+func TestGeoDatabaseSnapshotProjection(t *testing.T) {
+	t.Run("no_config", func(t *testing.T) {
+		d := &Daemon{}
+		raw, err := json.Marshal(d.GeoDatabases())
+		require.NoError(t, err)
+		require.Equal(t, "[]", string(raw))
+	})
+	t.Run("ordered_metadata_and_source_state", func(t *testing.T) {
+		local := filepath.Join(t.TempDir(), "local.mmdb")
+		d := geoPublicationSnapshotDaemon(t,
+			model.GeoIPDatabase{ID: "local", File: local, Name: "Local labels", Kind: model.GeoIPKindCategory, Enabled: true},
+			model.GeoIPDatabase{ID: "retry", URL: "https://geo.invalid/retry", Enabled: true},
+			model.GeoIPDatabase{ID: "disabled", URL: "https://geo.invalid/disabled"},
+			model.GeoIPDatabase{ID: "dbip", Enabled: true},
+			model.GeoIPDatabase{ID: "replacement", URL: "https://geo.invalid/new", Enabled: true},
+			model.GeoIPDatabase{ID: "unchecked", URL: "https://geo.invalid/unchecked", Enabled: true},
+		)
+		writeGeoPublicationFixture(t, local, map[string]string{"192.0.2.0/24": "ZULU"})
+		writeGeoPublicationFixture(t, d.geoStore.Path("disabled"), map[string]string{"192.0.2.0/24": "CA"})
+		writeGeoPublicationFixture(t, d.geoStore.Path("dbip"), map[string]string{"192.0.2.0/24": "US"})
+		checked := time.Date(2026, 1, 21, 12, 0, 0, 0, time.UTC)
+		updated := checked.Add(-time.Hour)
+		writeGeoPublicationState(t, d, "local", geoip.State{Error: "local state must not be used"})
+		writeGeoPublicationState(t, d, "retry", geoip.State{
+			Source: "url:https://geo.invalid/retry", Version: "prior", Checked: checked, Updated: updated, Failures: 2, Error: "retry download failed",
+		})
+		writeGeoPublicationState(t, d, "disabled", geoip.State{
+			Source: "url:https://geo.invalid/disabled", Version: "pinned", Checked: checked, Updated: updated,
+		})
+		writeGeoPublicationState(t, d, "dbip", geoip.State{
+			Source: "url:https://download.db-ip.com/free/dbip-country-lite-{month}.mmdb.gz", Checked: checked,
+		})
+		writeGeoPublicationState(t, d, "replacement", geoip.State{
+			Source: "url:https://geo.invalid/old", Version: "stale", Checked: checked, Updated: updated, Failures: 8, Error: "stale source error",
+		})
+		writeGeoPublicationState(t, d, "unchecked", geoip.State{Source: "url:https://geo.invalid/unchecked"})
+		d.mu.Lock()
+		d.reloadGeoLocked(d.cfg)
+		d.mu.Unlock()
+		require.NoError(t, os.Remove(d.geoStore.Path("dbip")))
+		// Metadata for an active reader must still be present after its
+		// on-disk path disappears. A later real lookup must still work.
+		start := time.Now()
+		got := d.GeoDatabases()
+		end := time.Now()
+		built := time.Unix(geoPublicationFixtureEpoch, 0).Format("2006-01-02")
+		const fixtureType = "geo-publication-fixture"
+		want := []GeoDatabaseInfo{
+			{ID: "local", Name: "Local labels", Kind: "category", Enabled: true, Local: true, Loaded: true, Present: true, Built: built, Type: fixtureType},
+			{ID: "retry", Name: "retry", Kind: "country", Enabled: true, Version: "prior", Checked: checked, Updated: updated, Failures: 2, Error: "retry download failed", Next: checked.Add(20 * time.Minute)},
+			{ID: "disabled", Name: "disabled", Kind: "country", Present: true, Built: built, Type: fixtureType, Version: "pinned", Checked: checked, Updated: updated},
+			{ID: "dbip", Name: "DB-IP IP to Country Lite", Builtin: true, Kind: "country", Enabled: true, Loaded: true, Present: true, Built: built, Type: fixtureType, Checked: checked, Next: checked.Add(24 * time.Hour)},
+			{ID: "replacement", Name: "replacement", Kind: "country", Enabled: true, Error: "database not downloaded yet"},
+			{ID: "unchecked", Name: "unchecked", Kind: "country", Enabled: true, Error: "database not downloaded yet"},
+		}
+		require.Len(t, got, len(want))
+		for i, row := range got {
+			if want[i].ID == "replacement" || want[i].ID == "unchecked" {
+				assert.False(t, row.Next.Before(start), "%s next = %v; want immediate eligibility in [%v, %v]", want[i].ID, row.Next, start, end)
+				assert.False(t, row.Next.After(end), "%s next = %v; want immediate eligibility in [%v, %v]", want[i].ID, row.Next, start, end)
+				row.Next = time.Time{}
+			}
+			assert.Equal(t, want[i], row, "row %d", i)
+		}
+		gotLookup, err := d.LookupGeo(netip.MustParseAddr("192.0.2.1"), "")
+		require.NoError(t, err)
+		require.Equal(t, "dbip", gotLookup.Database)
+		require.Equal(t, "US", gotLookup.Country)
+		require.Equal(t, []string{"ZULU"}, gotLookup.Categories)
+	})
+	t.Run("snapshot_during_reload", func(t *testing.T) {
+		local := filepath.Join(t.TempDir(), "local.mmdb")
+		d := geoPublicationSnapshotDaemon(t, model.GeoIPDatabase{ID: "local", File: local, Enabled: true})
+		writeGeoPublicationFixture(t, local, map[string]string{"192.0.2.0/24": "US"})
+		reload := func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			d.reloadGeoLocked(d.cfg)
+		}
+		reload()
+		var worker sync.WaitGroup
+		worker.Go(func() {
+			for range 12 {
+				reload()
+			}
+		})
+		defer worker.Wait()
+		for range 12 {
+			got := d.GeoDatabases()
+			require.Len(t, got, 1, "snapshot during reload = %+v; want loaded local database", got)
+			require.Equal(t, "local", got[0].ID)
+			require.True(t, got[0].Loaded)
+			require.True(t, got[0].Present)
+			require.Equal(t, "geo-publication-fixture", got[0].Type)
+		}
+	})
+}
+
+func TestReloadGeoKeepsFirstInvalidTreePerKind(t *testing.T) {
+	dir := t.TempDir()
+	shared, malformed, good := filepath.Join(dir, "shared.mmdb"), filepath.Join(dir, "malformed.mmdb"), filepath.Join(dir, "good.mmdb")
+	writeSharedTreeMMDB(t, shared)
+	raw, err := os.ReadFile(shared)
+	require.NoError(t, err)
+	// Reuse the synthetic metadata and data from the shared-tree fixture.
+	// Change only the root's left pointer to 10000 (a 24-bit record offset
+	// past all data), as in geoip's malformed-traversal fixture.
+	copy(raw[:3], []byte{0, 0x27, 0x10})
+	require.NoError(t, os.WriteFile(malformed, raw, 0o600))
+	writeGeo(t, good, map[string]string{"192.0.2.0/24": "FI"})
+
+	checkFixture := func(path string, sharedTree bool) string {
+		t.Helper()
+		db, err := geoip.Open(path)
+		require.NoError(t, err, "fixture must open before tree validation")
+		defer db.Close()
+		err = db.CheckTree(t.Context())
+		require.ErrorIs(t, err, geoip.ErrInvalidTree, "%s tree error", filepath.Base(path))
+		if sharedTree {
+			require.ErrorIs(t, err, geoip.ErrTooManyNetworks, "%s tree error", filepath.Base(path))
+		} else {
+			require.NotErrorIs(t, err, geoip.ErrTooManyNetworks, "%s tree error", filepath.Base(path))
+		}
+		return err.Error()
+	}
+	sharedError := checkFixture(shared, true)
+	malformedError := checkFixture(malformed, false)
+	require.NotEqual(t, sharedError, malformedError, "invalid trees must expose distinguishable diagnostics")
+	t.Logf("synthetic tree errors: shared=%q malformed=%q", sharedError, malformedError)
+	cat := model.GeoIPKindCategory
+	dbs := []model.GeoIPDatabase{
+		{ID: "disabled", File: malformed},
+		{ID: "country-shared", File: shared, Enabled: true},
+		{ID: "category-malformed", File: malformed, Kind: cat, Enabled: true},
+		{ID: "missing", File: filepath.Join(dir, "missing.mmdb"), Enabled: true},
+		{ID: "country-malformed", File: malformed, Enabled: true},
+		{ID: "category-shared", File: shared, Kind: cat, Enabled: true},
+		{ID: "country-good", File: good, Enabled: true},
+		{ID: "category-good", File: good, Kind: cat, Enabled: true},
+	}
+	wantInvalid := map[string]bool{"country-shared": true, "country-malformed": true, "category-shared": true, "category-malformed": true}
+	d := &Daemon{log: slog.New(slog.DiscardHandler)}
+	t.Cleanup(func() { d.geo.set.Close(); d.geo.cats.Close() })
+	for _, tt := range []struct {
+		name                string
+		reverse             bool
+		countryErr, catsErr string
+	}{
+		{"mixed", false, sharedError, malformedError},
+		{"reversed", true, malformedError, sharedError},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			order := slices.Clone(dbs)
+			if tt.reverse {
+				slices.Reverse(order)
+			}
+			d.mu.Lock()
+			d.reloadGeoLocked(&model.Config{GeoIP: model.GeoIP{Databases: order}})
+			d.mu.Unlock()
+			checkFirst := func(kind string, got error, want string) {
+				t.Helper()
+				assert.ErrorIs(t, got, geoip.ErrInvalidTree, "%s first tree error", kind)
+				assert.EqualError(t, got, want, "%s first tree error", kind)
+			}
+			checkFirst("country", d.geo.countryErr, tt.countryErr)
+			checkFirst("category", d.geo.categoryErr, tt.catsErr)
+			assert.Equal(t, wantInvalid, d.geo.invalid, "invalid databases")
+			assert.Len(t, d.geo.errs, 5, "expected exactly four tree errors and one open error: %v", d.geo.errs)
+			assert.True(t, strings.HasPrefix(d.geo.errs["missing"], "database failed to open: "), "missing error: %v", d.geo.errs)
+			for _, id := range []string{"country-shared", "country-malformed", "category-shared", "category-malformed"} {
+				want := malformedError
+				if strings.HasSuffix(id, "-shared") {
+					want = sharedError
+				}
+				assert.Equal(t, "database failed validation: "+want, d.geo.errs[id], "%s diagnostic", id)
+			}
+			if got := d.geo.set.Members(); assert.Len(t, got, 1, "loaded country databases = %v; want only country-good", got) {
+				assert.Equal(t, "country-good", got[0].ID)
+			}
+			if got := d.geo.cats.Members(); assert.Len(t, got, 1, "loaded category databases = %v; want only category-good", got) {
+				assert.Equal(t, "category-good", got[0].ID)
+			}
+		})
+	}
+}
+
+func TestGeoReloadRetiresBothOwnedSetsAfterLocalOpenFailure(t *testing.T) {
+	dir := t.TempDir()
+	const subnet = "192.0.2.0/24"
+	addr := netip.MustParseAddr("192.0.2.1")
+	fixture := func(id, filename, kind, value string) model.GeoIPDatabase {
+		t.Helper()
+		path := filepath.Join(dir, filename)
+		writeGeoPublicationFixture(t, path, map[string]string{subnet: value})
+		return model.GeoIPDatabase{ID: id, File: path, Kind: kind, Enabled: true}
+	}
+	country := fixture("country-fixture", "older-country.mmdb", "", "US")
+	category := fixture("category-fixture", "older-category.mmdb", model.GeoIPKindCategory, "ALPHA")
+	d := geoPublicationSnapshotDaemon(t, country, category)
+	reload := func(cfg *model.Config) (*geoip.Set, *geoip.Set) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.cfg = cfg
+		d.reloadGeoLocked(cfg)
+		return d.geo.set, d.geo.cats
+	}
+	checkLookup := func(wantCountry, wantCategory string) {
+		t.Helper()
+		got, err := d.LookupGeo(addr, "")
+		require.NoError(t, err, "lookup")
+		require.Equal(t, wantCountry, got.Country)
+		require.Equal(t, country.ID, got.Database)
+		require.Equal(t, []string{wantCategory}, got.Categories)
+	}
+
+	oldCountries, oldCategories := reload(d.cfg)
+	t.Cleanup(oldCountries.Close)
+	t.Cleanup(oldCategories.Close)
+	checkLookup("US", "ALPHA")
+
+	missing := model.GeoIPDatabase{ID: "missing-local", File: filepath.Join(dir, "absent.mmdb"), Enabled: true}
+	reload(&model.Config{GeoIP: model.GeoIP{Databases: []model.GeoIPDatabase{
+		missing,
+		fixture(country.ID, "newer-country.mmdb", "", "FI"),
+		fixture(category.ID, "newer-category.mmdb", model.GeoIPKindCategory, "BRAVO"),
+	}}})
+	require.Zero(t, oldCountries.Len(), "reload left members in the previous country set")
+	require.Zero(t, oldCategories.Len(), "reload left members in the previous category set")
+	checkLookup("FI", "BRAVO")
+
+	rows := d.GeoDatabases()
+	require.Len(t, rows, 3, "want first local failure followed by both loaded replacements, got %+v", rows)
+	require.Equal(t, missing.ID, rows[0].ID)
+	require.False(t, rows[0].Loaded)
+	require.False(t, rows[0].Present)
+	require.True(t, strings.HasPrefix(rows[0].Error, "database failed to open: "), "rows[0].Error = %q", rows[0].Error)
+	require.Contains(t, rows[0].Error, "absent.mmdb")
+	require.Equal(t, country.ID, rows[1].ID)
+	require.True(t, rows[1].Loaded)
+	require.Empty(t, rows[1].Error)
+	require.Equal(t, category.ID, rows[2].ID)
+	require.True(t, rows[2].Loaded)
+	require.Empty(t, rows[2].Error)
 }

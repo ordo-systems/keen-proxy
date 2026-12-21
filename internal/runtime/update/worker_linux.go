@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -78,17 +79,21 @@ func (m *Manager) startWorkerMode(current installState, target releaseIdentity, 
 			return ErrPackageManaged
 		}
 	case workerMigratePreferred:
-		if managed || rawOnly || !m.canMigrate() || m.installed() != current ||
-			(m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready) {
+		if managed || rawOnly || !m.canMigrate() || m.installed() != current {
 			return ErrMigrationUnavailable
+		}
+		if m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready {
+			return fmt.Errorf("%w: entware prerequisites not ready", ErrMigrationUnavailable)
 		}
 		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
 			return ErrTarget
 		}
 	case workerMigrateExplicit:
-		if managed || !m.canMigrate() || m.installed() != current ||
-			(m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready) {
+		if managed || !m.canMigrate() || m.installed() != current {
 			return ErrMigrationUnavailable
+		}
+		if m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready {
+			return fmt.Errorf("%w: entware prerequisites not ready", ErrMigrationUnavailable)
 		}
 		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
 			return ErrTarget

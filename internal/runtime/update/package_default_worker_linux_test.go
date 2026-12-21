@@ -519,11 +519,16 @@ func TestMigrationBlockedWhenEntwarePrereqsMissing(t *testing.T) {
 			mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
 			m.Check(context.Background(), true)
 
-			// Preferred, explicit, and scheduled migrations are all rejected with ErrMigrationUnavailable.
-			require.ErrorIs(t, m.Start("v0.5.0", false), ErrMigrationUnavailable)
-			require.ErrorIs(t, m.Install("v0.5.0", false, preferenceBool(true)), ErrMigrationUnavailable)
-			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable)
-			require.ErrorIs(t, m.startWorkerMode(m.installed(), releaseIdentity{tag: "v0.5.0", variant: "full"}, tools.PackageInstall, workerMigratePreferred), ErrMigrationUnavailable)
+			// Preferred, explicit, and scheduled migrations are all rejected with a wrapped ErrMigrationUnavailable.
+			for _, migErr := range []error{
+				m.Start("v0.5.0", false),
+				m.Install("v0.5.0", false, preferenceBool(true)),
+				m.MigrateToPackage("v0.5.0"),
+				m.startWorkerMode(m.installed(), releaseIdentity{tag: "v0.5.0", variant: "full"}, tools.PackageInstall, workerMigratePreferred),
+			} {
+				require.ErrorIs(t, migErr, ErrMigrationUnavailable)
+				require.ErrorContains(t, migErr, "entware prerequisites not ready")
+			}
 			assertPackageDefaultWorkerAbsent(t, root, "pkg-args")
 
 			// Explicit raw standalone update still succeeds.

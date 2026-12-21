@@ -328,6 +328,7 @@ function handleError(err: unknown, action: Action, signIn: boolean) {
   closeToken()
   if (action.kind === 'install-prereqs') {
     prereqsInstallError.value = t(code === 409 ? 'entwarePackages.installConflict' : 'entwarePackages.installFailed')
+    void fetchEntwarePrereqs()
     return
   }
   error.value = t(code === 409 ? 'updates.stateChanged' : 'updates.requestFailed')

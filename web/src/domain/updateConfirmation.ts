@@ -1,5 +1,29 @@
-import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
+import type { EntwarePackageDiagnostics, UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
 import { updatePanelMode, updatesAvailable } from './updatePanel.ts'
+
+export type MigrationPrereqIssue =
+  | 'loading'
+  | 'probe-failed'
+  | 'missing-packages'
+  | 'opkg-unavailable'
+  | 'config-issues'
+  | null
+
+// Evaluate whether Entware prerequisites currently block switching a raw install to a package.
+export function migrationPrereqIssue(
+  prereqs: EntwarePackageDiagnostics | undefined,
+  loading: boolean,
+  probeFailed: boolean,
+): MigrationPrereqIssue {
+  if (prereqs && !prereqs.applicable) return null
+  if (loading) return 'loading'
+  if (probeFailed) return 'probe-failed'
+  if (!prereqs || prereqs.ready) return null
+  if (!prereqs.opkg_available) return 'opkg-unavailable'
+  if (prereqs.config_unreadable || prereqs.config_issues.length > 0) return 'config-issues'
+  if (prereqs.packages.some((p) => !p.installed)) return 'missing-packages'
+  return null
+}
 
 // Historical raw installations have no saved value. Explicit raw installs return false.
 export function migrationPreferred(prefs: UpdatePreferences) {

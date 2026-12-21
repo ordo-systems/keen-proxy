@@ -1,5 +1,5 @@
 import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
-import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
+import type { TProxyReadiness, UpdateInstallerLog, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { DirectSourceAddress, EntwarePackageDiagnostics, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './domain/resourceExchange'
@@ -126,6 +126,7 @@ export const api = {
   session: (open = false) => request<Session>('GET', `/api/session${open ? '?open=1' : ''}`),
   status: () => request<Status>('GET', '/api/status'),
   updates: () => request<UpdateStatus>('GET', '/api/updates'),
+  updateLog: () => request<UpdateInstallerLog>('GET', '/api/updates/log'),
   checkUpdates: () => request<UpdateStatus>('POST', '/api/updates/check', {}),
   saveUpdatePreferences: (prefs: UpdatePreferences) => request<UpdateStatus>('PUT', '/api/updates/preferences', prefs),
   installUpdate: (selection: UpdateSelection) => request<UpdateStatus>('POST', '/api/updates/install', selection),

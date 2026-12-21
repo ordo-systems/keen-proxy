@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
@@ -61,6 +62,30 @@ type installState struct {
 type Job struct {
 	State  string `json:"state"`
 	Target string `json:"target"`
+}
+
+// InstallerLog holds a bounded, sanitized tail of the updater worker's installer.log.
+type InstallerLog struct {
+	Available bool   `json:"available"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+const maxInstallerLogBytes = 64 * 1024
+
+func sanitizeInstallerLog(raw []byte) string {
+	s := strings.ToValidUTF8(string(raw), "\uFFFD")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // Status exposes release information and progress without leaking installer logs.

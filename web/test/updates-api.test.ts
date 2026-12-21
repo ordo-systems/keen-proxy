@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { api, ApiError, setUnauthorizedHandler } from '../src/api.ts'
-import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../src/domain/updateConfirmation.ts'
+import { api as demoAPI } from '../src/demo/api.ts'
+import { createDemoUpdates } from '../src/demo/updates.ts'
+import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationPrereqIssue, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../src/domain/updateConfirmation.ts'
 import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../src/domain/updatePanel.ts'
 import en from '../src/locales/en.ts'
 import ru from '../src/locales/ru.ts'
-import type { UpdateStatus } from '../src/types.ts'
+import type { EntwarePackageDiagnostics, UpdateInstallerLog, UpdateStatus } from '../src/types.ts'
 
 test('update commands use the session and send the confirmed release tag', async (t) => {
   const calls: { url: string; method?: string; credentials?: string; body: unknown }[] = []
@@ -309,4 +311,105 @@ test('a rejected token retry stays local but an expired session requests login',
   assert.equal(signIn.mock.callCount(), 0)
   await assert.rejects(api.updates(), { status: 401 })
   assert.equal(signIn.mock.callCount(), 1)
+})
+
+test('updateLog fetches /api/updates/log with same-origin credentials', async (t) => {
+  const payload: UpdateInstallerLog = { available: true, content: 'line 1\nline 2\n', truncated: true }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(payload))
+
+  assert.deepEqual(await api.updateLog(), payload)
+  assert.equal(fetch.mock.callCount(), 1)
+  const [url, init] = fetch.mock.calls[0]!.arguments as unknown as [string, RequestInit]
+  assert.equal(url, '/api/updates/log')
+  assert.equal(init.method, 'GET')
+  assert.equal(init.credentials, 'same-origin')
+})
+
+test('demo updateLog is unavailable before install and returns a synthetic log after install', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected fetch'))
+  assert.deepEqual(await demoAPI.updateLog(), { available: false, content: '' })
+
+  const sim = createDemoUpdates()
+  assert.deepEqual(sim.log(), { available: false, content: '' })
+  const before = sim.status()
+  assert.ok(before.previous)
+  sim.install({ rollback: true, target: before.previous! })
+  const during = sim.log()
+  assert.equal(during.available, true)
+  assert.ok(during.content.includes(before.previous!))
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('migrationPrereqIssue classifies loading, probe failure, applicability, and blocking causes', () => {
+  const base: EntwarePackageDiagnostics = {
+    applicable: true,
+    ready: false,
+    can_install: true,
+    opkg_available: true,
+    packages: [
+      { name: 'openssl-util', installed: false },
+      { name: 'wget-ssl', installed: true },
+      { name: 'ca-bundle', installed: true },
+      { name: 'curl', installed: true },
+      { name: 'flock', installed: true },
+    ],
+    config_issues: [],
+    token_required: true,
+  }
+
+  assert.equal(migrationPrereqIssue(undefined, true, false), 'loading')
+  assert.equal(migrationPrereqIssue(undefined, false, true), 'probe-failed')
+  assert.equal(migrationPrereqIssue(undefined, false, false), null)
+  assert.equal(migrationPrereqIssue({ ...base, applicable: false }, false, false), null)
+  assert.equal(migrationPrereqIssue({ ...base, applicable: false }, true, false), null)
+  assert.equal(migrationPrereqIssue({ ...base, applicable: false }, false, true), null)
+  assert.equal(migrationPrereqIssue({ ...base, ready: true }, false, false), null)
+  assert.equal(migrationPrereqIssue({ ...base, ready: true }, true, false), 'loading')
+  assert.equal(migrationPrereqIssue({ ...base, ready: true }, false, true), 'probe-failed')
+  assert.equal(migrationPrereqIssue({ ...base, opkg_available: false }, false, false), 'opkg-unavailable')
+  assert.equal(migrationPrereqIssue({ ...base, config_unreadable: true }, false, false), 'config-issues')
+  assert.equal(migrationPrereqIssue({ ...base, config_issues: ['no_check_certificate'] }, false, false), 'config-issues')
+  assert.equal(migrationPrereqIssue(base, false, false), 'missing-packages')
+  assert.equal(
+    migrationPrereqIssue({ ...base, packages: base.packages.map((p) => ({ ...p, installed: true })) }, false, false),
+    null,
+  )
+})
+
+test('new update log, prereq, and flock locale keys stay in sync across en and ru', () => {
+  assert.ok(en.entwarePackages.purposes.flock.length > 0)
+  assert.ok(ru.entwarePackages.purposes.flock.length > 0)
+
+  const newUpdateKeys = [
+    'viewLog',
+    'hideLog',
+    'logRefresh',
+    'logCopy',
+    'logCopied',
+    'logCopyFailed',
+    'logLoading',
+    'logError',
+    'logRetry',
+    'logEmpty',
+    'logTruncated',
+    'prereqsLoading',
+    'prereqsProbeFailed',
+    'prereqsMissing',
+    'prereqsOpkgUnavailable',
+    'prereqsConfigUnreadable',
+    'prereqsConfigIssues',
+    'installPrereqs',
+    'retryPrereqs',
+  ] as const
+
+  for (const key of newUpdateKeys) {
+    assert.equal(typeof en.updates[key], 'string', `en.updates.${key} must be a string`)
+    assert.equal(typeof ru.updates[key], 'string', `ru.updates.${key} must be a string`)
+    assert.ok(en.updates[key].length > 0, `en.updates.${key} must be non-empty`)
+    assert.ok(ru.updates[key].length > 0, `ru.updates.${key} must be non-empty`)
+  }
+  assert.ok(en.updates.prereqsMissing.includes('{packages}'))
+  assert.ok(ru.updates.prereqsMissing.includes('{packages}'))
+  assert.ok(en.updates.prereqsConfigIssues.includes('{options}'))
+  assert.ok(ru.updates.prereqsConfigIssues.includes('{options}'))
 })

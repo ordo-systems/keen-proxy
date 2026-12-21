@@ -97,14 +97,14 @@ func TestEntwarePrereqsProbeStates(t *testing.T) {
 	require.False(t, status.CanInstall, "empty prefix: unexpected status %+v", status)
 	require.False(t, status.OpkgAvailable, "empty prefix: unexpected status %+v", status)
 	require.True(t, status.ConfigUnreadable, "empty prefix: unexpected status %+v", status)
-	wantNames := []string{"openssl-util", "wget-ssl", "ca-bundle", "curl"}
+	wantNames := []string{"openssl-util", "wget-ssl", "ca-bundle", "curl", "flock"}
 	require.Len(t, status.Packages, len(wantNames), "packages: %+v", status.Packages)
 	for i, name := range wantNames {
 		require.Equal(t, name, status.Packages[i].Name, "package %d: %+v", i, status.Packages[i])
 		require.False(t, status.Packages[i].Installed, "package %d: %+v", i, status.Packages[i])
 	}
 
-	// Add opkg, clean opkg.conf, wget-nossl (no +https), symlink ca-bundle, non-executable curl.
+	// Add opkg, clean opkg.conf, wget-nossl (no +https), symlink ca-bundle, non-executable curl and flock.
 	writeCleanOpkgConf(t, prefix)
 	writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), "#!/bin/sh\nexit 0\n", 0755)
 	writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho 'GNU Wget 1.21 built on linux-gnu.'\necho '-https +ipv6'\n", 0755)
@@ -112,6 +112,7 @@ func TestEntwarePrereqsProbeStates(t *testing.T) {
 	writePrereqFile(t, realCA, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", 0644)
 	require.NoError(t, os.Symlink(realCA, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")))
 	writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\n", 0644)
+	writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\n", 0644)
 
 	status = m.EntwarePrereqs(ctx)
 	require.True(t, status.OpkgAvailable, "partial prefix: unexpected status %+v", status)
@@ -122,12 +123,13 @@ func TestEntwarePrereqsProbeStates(t *testing.T) {
 		require.False(t, pkg.Installed, "expected %s to be rejected, got installed: %+v", pkg.Name, status.Packages)
 	}
 
-	// Replace with valid openssl, wget-ssl (+https), regular non-empty ca-bundle, executable curl.
+	// Replace with valid openssl, wget-ssl (+https), regular non-empty ca-bundle, executable curl and flock.
 	writePrereqFile(t, filepath.Join(prefix, "bin/openssl"), "#!/bin/sh\nexit 0\n", 0755)
 	writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho 'GNU Wget 1.21 built on linux-gnu.'\necho '+digest +https +ipv6'\n", 0755)
 	require.NoError(t, os.Remove(filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt")))
 	writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", 0644)
 	require.NoError(t, os.Chmod(filepath.Join(prefix, "bin/curl"), 0755))
+	require.NoError(t, os.Chmod(filepath.Join(prefix, "bin/flock"), 0755))
 
 	status = m.EntwarePrereqs(ctx)
 	require.True(t, status.Applicable, "ready prefix: unexpected status %+v", status)
@@ -264,6 +266,7 @@ func TestEntwarePrereqsInstallBusyAndIdempotent(t *testing.T) {
 		writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho '+https'\n", 0755)
 		writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
 		writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
+		writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
 
 		status, err := m.InstallEntwarePrereqs(ctx)
 		require.NoError(t, err, "idempotent install returned error")
@@ -281,9 +284,10 @@ func TestEntwarePrereqsInstallMissingOnlyAndCleanEnv(t *testing.T) {
 
 	m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
 	writeCleanOpkgConf(t, prefix)
-	// Pre-install curl and ca-bundle; leave openssl-util and wget-ssl missing.
+	// Pre-install curl, ca-bundle, and flock; leave openssl-util and wget-ssl missing.
 	writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
 	writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
+	writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
 
 	logFile := filepath.Join(prefix, "opkg.log")
 	envFile := filepath.Join(prefix, "opkg.env")
@@ -482,6 +486,7 @@ func TestEntwarePrereqsInstallSeparateTimeoutBudgets(t *testing.T) {
 		writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
 		writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho +https\n", 0755)
 		writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
+		writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
 
 		// Update sleeps 1s (< 1.4s) and install sleeps 2s (> 1.4s update timeout,
 		// < 3.5s install timeout), proving install receives both a fresh and
@@ -641,5 +646,69 @@ exit 0
 		lock, lockErr := m.lock(unix.LOCK_EX)
 		require.NoError(t, lockErr, "job.lock remained held after pipe-holding child cleanup")
 		_ = lock.Close()
+	})
+}
+
+func TestProbeFlock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("standalone bin/flock", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
+		require.True(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("non-executable bin/flock without busybox", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0644)
+		require.False(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("busybox --list includes flock", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "bin/busybox"), "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nflock\\nwget\\n'\n  exit 0\nfi\nexit 1\n", 0755)
+		require.True(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("busybox --list excludes flock", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "bin/busybox"), "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nflockx\\nmyflock\\nwget\\n'\n  exit 0\nfi\nexit 1\n", 0755)
+		require.False(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("missing both bin/flock and bin/busybox", func(t *testing.T) {
+		prefix := t.TempDir()
+		require.False(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("standalone sbin/flock", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "sbin/flock"), "#!/bin/sh\nexit 0\n", 0755)
+		require.True(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("sbin/busybox --list includes flock", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "sbin/busybox"), "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nflock\\nwget\\n'\n  exit 0\nfi\nexit 1\n", 0755)
+		require.True(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("first executable busybox in PATH order wins", func(t *testing.T) {
+		prefix := t.TempDir()
+		writePrereqFile(t, filepath.Join(prefix, "bin/busybox"), "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nwget\\n'\n  exit 0\nfi\nexit 1\n", 0755)
+		writePrereqFile(t, filepath.Join(prefix, "sbin/busybox"), "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nflock\\nwget\\n'\n  exit 0\nfi\nexit 1\n", 0755)
+		require.False(t, probeFlock(ctx, prefix))
+	})
+
+	t.Run("flockSearchDirs scopes system dirs to /opt", func(t *testing.T) {
+		require.Equal(t,
+			[]string{"/opt/bin", "/opt/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"},
+			flockSearchDirs("/opt"),
+		)
+		prefix := t.TempDir()
+		require.Equal(t,
+			[]string{filepath.Join(prefix, "bin"), filepath.Join(prefix, "sbin")},
+			flockSearchDirs(prefix),
+		)
 	})
 }

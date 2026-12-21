@@ -17,6 +17,7 @@ import (
 	"testing/iotest"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1180,4 +1181,11 @@ func assertStatusVisibility(t *testing.T, got, want Status) {
 		got.RouterTime = ""
 	}
 	require.Equal(t, want, got, "update status")
+}
+
+func TestSanitizeInstallerLog(t *testing.T) {
+	raw := []byte("line1\r\nstep 1\rstep 2\n\tcol1\x00\x07\x1b[32mok\x7f\xff\n")
+	got := sanitizeInstallerLog(raw)
+	require.True(t, utf8.ValidString(got))
+	require.Equal(t, "line1\nstep 1\nstep 2\n\tcol1[32mok\uFFFD\n", got)
 }

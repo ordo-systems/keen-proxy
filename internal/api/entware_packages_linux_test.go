@@ -44,7 +44,7 @@ func TestEntwarePackagesInstallHTTPFlow(t *testing.T) {
 	s, prefix, logBuf := setupEntwareServer(t)
 	h := s.Handler()
 
-	// Pre-install curl and ca-bundle; leave openssl-util and wget-ssl missing.
+	// Pre-install curl and ca-bundle; leave openssl-util, wget-ssl, and flock missing.
 	writeExecFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
 	writeExecFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
 
@@ -65,6 +65,10 @@ if [ "$1" = "install" ]; then
       wget-ssl)
         printf '#!/bin/sh\necho +https\n' > "` + filepath.Join(prefix, "bin/wget") + `"
         chmod 755 "` + filepath.Join(prefix, "bin/wget") + `"
+        ;;
+      flock)
+        printf '#!/bin/sh\nexit 0\n' > "` + filepath.Join(prefix, "bin/flock") + `"
+        chmod 755 "` + filepath.Join(prefix, "bin/flock") + `"
         ;;
     esac
   done
@@ -128,6 +132,7 @@ exit 0
 	require.True(t, got.OpkgAvailable, "unexpected post-install status: %+v", got)
 	require.False(t, got.ConfigUnreadable, "unexpected post-install status: %+v", got)
 	require.True(t, got.TokenRequired, "unexpected post-install status: %+v", got)
+	require.Len(t, got.Packages, 5, "expected all five prerequisite packages, got %+v", got.Packages)
 	for _, pkg := range got.Packages {
 		require.True(t, pkg.Installed, "expected all packages installed after 200, got %+v", got.Packages)
 	}

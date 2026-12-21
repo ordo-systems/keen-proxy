@@ -114,10 +114,10 @@ make build-router-lite
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-Для установки подписанного пакета установите `openssl-util` из доверенного репозитория Entware. Если нет совместимых `iptables` и `iptables-restore`, установите пакет `iptables` из Entware. Проверьте [требования к межсетевому экрану](getting-started.md#package-feeds). При временной установке без пакета по умолчанию и при явном `--raw` утилита `openssl-util` для проверки пакетов не нужна.
+Для установки подписанного пакета установите `openssl-util` и `flock` из доверенного репозитория Entware. Если нет совместимых `iptables` и `iptables-restore`, установите пакет `iptables` из Entware. Проверьте [требования к межсетевому экрану](getting-started.md#package-feeds). При временной установке без пакета по умолчанию и при явном `--raw` утилита `openssl-util` для проверки пакетов не нужна.
 
 ```sh
-opkg update && opkg install openssl-util
+opkg update && opkg install openssl-util flock
 ```
 
 Если совместимых утилит межсетевого экрана нет, выполните `opkg install iptables`.

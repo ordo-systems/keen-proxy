@@ -3,6 +3,11 @@
 package update
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,12 +82,18 @@ func (m *Manager) startWorkerMode(current installState, target releaseIdentity, 
 		if managed || rawOnly || !m.canMigrate() || m.installed() != current {
 			return ErrMigrationUnavailable
 		}
+		if m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready {
+			return fmt.Errorf("%w: entware prerequisites not ready", ErrMigrationUnavailable)
+		}
 		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
 			return ErrTarget
 		}
 	case workerMigrateExplicit:
 		if managed || !m.canMigrate() || m.installed() != current {
 			return ErrMigrationUnavailable
+		}
+		if m.entwarePrereqsApplicable() && !m.EntwarePrereqs(context.Background()).Ready {
+			return fmt.Errorf("%w: entware prerequisites not ready", ErrMigrationUnavailable)
 		}
 		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
 			return ErrTarget
@@ -168,4 +179,51 @@ func workerEnv(base []string, platform, prefix string) []string {
 		env = append(env, "KEENPROXY_PLATFORM="+platform)
 	}
 	return append(env, "KEENPROXY_PREFIX="+prefix)
+}
+
+// InstallerLog reads a bounded, sanitized tail of the updater worker's installer.log.
+func (m *Manager) InstallerLog() (InstallerLog, error) {
+	if m == nil || m.dir == "" {
+		return InstallerLog{}, nil
+	}
+	path := filepath.Join(m.dir, "installer.log")
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return InstallerLog{}, nil
+		}
+		return InstallerLog{}, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return InstallerLog{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return InstallerLog{}, errors.New("installer log is not a regular file")
+	}
+
+	var truncated bool
+	if size := info.Size(); size > maxInstallerLogBytes {
+		if _, err := f.Seek(size-maxInstallerLogBytes, io.SeekStart); err != nil {
+			return InstallerLog{}, err
+		}
+		truncated = true
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxInstallerLogBytes))
+	if err != nil {
+		return InstallerLog{}, err
+	}
+	if truncated {
+		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 && idx+1 < len(raw) {
+			raw = raw[idx+1:]
+		}
+	}
+	return InstallerLog{
+		Available: true,
+		Content:   sanitizeInstallerLog(raw),
+		Truncated: truncated,
+	}, nil
 }

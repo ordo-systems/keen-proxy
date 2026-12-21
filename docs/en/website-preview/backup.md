@@ -5,8 +5,8 @@ Save a full configuration before changing routes, updating KeenProxy, or moving 
 ## Make a private backup
 
 1. On the router panel, review and **Apply** any edits you want to keep. Wait for any configuration save warning to clear before restarting or shutting down. An Apply error means you should fix the draft first; a save warning can mean the changes are already live but not yet safely on disk.
-2. Open **Settings → YAML configuration** and choose **Download full YAML**. It exports the applied settings, not the draft. Label the file with the date, release and Full/Lite variant.
-3. Store the file somewhere private. It can contain connection credentials and private URLs. **Redacted support YAML** is not a restorable backup. On 1.x, copying `config.yaml` alone is not enough: rules live in managed storage outside that file.
+2. Open **Settings → YAML configuration** and choose **Download full YAML**. It exports the applied settings—including `interception_bypass` rules and `system.log_level`—not the draft. Label the file with the date, release and Full/Lite variant.
+3. Store the file somewhere private. It can contain connection credentials and private URLs. **Redacted support YAML** omits connection secrets, the GeoSite URL, and the entire `interception_bypass` list; it is not a restorable backup. On 1.x, copying `config.yaml` alone is not enough: rules live in managed storage outside that file.
 
 ![Settings navigation with the DNS section open](../assets/screenshots/en-settings.png)
 
@@ -19,7 +19,7 @@ Save a full configuration before changing routes, updating KeenProxy, or moving 
 ## Restore on the same router
 
 1. Keep LAN or SSH recovery access. Applying a backup can change routes or DNS for other devices. Back up the current settings first and save any draft edits you need elsewhere: the import replaces the entire shared draft.
-2. In **Settings → YAML configuration**, choose **Import file** (or paste the YAML), then **Validate import** and **Load into draft**. To preview the previous successfully saved snapshot instead, use **Restore previous YAML**. If it is missing or unreadable, use a known-good full export.
+2. In **Settings → YAML configuration**, choose **Import file** (or paste the YAML), then **Validate import** and **Load into draft**. To preview the previous successfully saved snapshot instead, use **Restore previous YAML**. If it is missing or unreadable, use a known-good full export. A portable YAML backup keeps `lan.strict_ingress` but omits `lan.confirmed_lans`: portable import rejects a populated `lan.confirmed_lans`, and **Restore previous YAML** does not restore revoked or replaced confirmations. After either kind of restore, review and reconfirm any affected LAN interfaces that require confirmation.
 3. If the draft refers to missing Native SRS files, upload the matching binaries in Native SRS before applying. Do not create new sets or change group references just to restore them. A missing or mismatched file prevents Apply from replacing the current policy.
 4. Review the draft, then choose **Apply**. Check **Diagnostics** for active interception and test DNS and a known route from one affected device. If Apply fails, read the error and correct the draft. If a save warning remains, wait for it to clear before restarting.
 

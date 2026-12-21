@@ -1,6 +1,6 @@
 # Give a tunnel a backup
 
-If you have two VPN servers, KeenProxy can try the second when the first stops responding. Start with two enabled standalone [connections](connections.html) that each work on their own. For a test, use a primary profile that only your test device depends on, not one shared by the rest of the household or used for DNS.
+If you have two VPN servers, KeenProxy can try the second when the first stops responding. Start with two enabled standalone [connections](connections.html) that each work on their own. For a test, use a primary profile that only your test device depends on, not one shared by the rest of the household or used for DNS. Ordered manual backup servers inside a provider feed are configured on the subscription card itself (see [Subscriptions](subscriptions.html)), not on the Failover screen.
 
 ## Set the backup on the primary
 
@@ -14,7 +14,7 @@ If you have two VPN servers, KeenProxy can try the second when the first stops r
 
 On the test device, open a fresh connection that uses the primary. If you control a dedicated test endpoint, make that endpoint temporarily unavailable without switching off the profile in KeenProxy. Give the periodic checks time to detect the outage and reach the failure threshold shown under **Global timing**. Then check **Active exit** in **Failover** and look for the switch in **Logs → Audit**. Try the same site again in a new connection. Restore the endpoint and check that KeenProxy returns to the primary after the configured period of sustained success.
 
-Switching can close open connections. Automatic checks use HTTP, so a healthy backup doesn't prove your particular site, UDP app, or DNS resolver works. Turning a profile off and applying skips it in the chain; that does not test automatic failure detection.
+Switching can close open connections. If the routing engine could not confirm a selector switch, KeenProxy shows a warning and logs `selector did not switch` in **Logs → System**; as subsequent probe results arrive, it retries aligning the chain's selectors with the recorded choice until they agree again (or the engine is replaced). Automatic checks use HTTP, so a healthy backup doesn't prove your particular site, UDP app, or DNS resolver works. Turning a profile off and applying skips it in the chain; that does not test automatic failure detection.
 
 ## Avoid an unintended direct route
 

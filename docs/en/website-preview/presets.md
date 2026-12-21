@@ -17,6 +17,12 @@ On the test device, open a fresh connection to a domain in the list, such as `st
 
 If another group won, check [rule priority](rules.html). If only part of the service works, check the failed request: the preset may not include its destination, and IP ranges can match traffic from other services too. The list doesn't change what KeenProxy can intercept: it does not cover IPv6, and eligible application UDP requires TPROXY.
 
+## Pin a preset to one subscription server
+
+If an installed preset targets a [subscription](subscriptions.html), open **Rules → Presets → Open rule**, choose the subscription, select a specific server instead of **Whole subscription**, and choose **Apply**. Reordering or renaming that server in the feed keeps the pin as long as its ID stays the same.
+
+If the pinned server disappears from the feed or the server or subscription is disabled, the rule shows a warning (reported as `pin_blocked` in the diagnostic ZIP) and blocks only matching traffic rather than falling back to another server or **Direct**. To restore normal feed selection, choose **Whole subscription** (or pick another available server) in **Open rule** and **Apply**. Changing the rule's target clears the pin.
+
 ## Keep it as-is or undo
 
 Leave **Update with new app versions** off if you want to review future catalog changes yourself. To undo the new rule before applying, use **Discard** (it clears the whole draft). After applying, switch off the new group under **Rules → Whitelist** and choose **Apply** again. Other rules still apply.

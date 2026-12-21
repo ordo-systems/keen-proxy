@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make meson ninja-build openssl pkg-config zlib1g-dev zstd \
     && rm -rf /var/lib/apt/lists/*
 
-COPY packaging-ci/setup-tools.sh /tmp/setup-tools.sh
+COPY packaging/ci/setup-tools.sh /tmp/setup-tools.sh
 RUN bash /tmp/setup-tools.sh /usr/local/bin && rm /tmp/setup-tools.sh
 
 # Add the OpenWrt 24.10 opkg client for disposable native lifecycle checks.

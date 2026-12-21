@@ -50,7 +50,7 @@ done
 if [[ "$RELEASE_NATIVE" == true ]]; then assets+=(keenproxy.openwrt); fi
 
 if [[ "$release_packages" == true ]]; then
-    names=$(python3 -I "$workflow_root/packaging-ci/package-assets.py" \
+    names=$(python3 -I "$workflow_root/packaging/ci/package-assets.py" \
         "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt")
     mapfile -t package_assets <<< "$names"
     assets+=("${package_assets[@]}")
@@ -236,12 +236,12 @@ enforce_package_release() {
         fail 'package-install.sh is missing from the retained payload'
     cmp -s "$tagged" package-install.sh ||
         fail 'retained package-install.sh differs from the tagged source'
-    python3 -I "$workflow_root/packaging-ci/package-keys.py" \
+    python3 -I "$workflow_root/packaging/ci/package-keys.py" \
         verify-keys "$tagged" keenproxy.pub keenproxy.pem
     [[ "$release_package_digest" =~ ^[0-9a-f]{64}$ ]] ||
         fail 'new package-supporting release requires a verified package artifact digest'
     local actual_package_digest
-    actual_package_digest=$(python3 -I "$workflow_root/packaging-ci/package-integrity.py" \
+    actual_package_digest=$(python3 -I "$workflow_root/packaging/ci/package-integrity.py" \
         digest "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt" "$PWD" --staged) ||
         fail 'cannot compute the retained package artifact digest'
     [[ "$actual_package_digest" == "$release_package_digest" ]] ||
@@ -318,7 +318,7 @@ if [[ "$RELEASE_RECOVERY" == false ]]; then
     # Verify the actual public latest/download endpoints fail closed here; this
     # cannot prevent or undo publication and must not retry or replace assets.
     if [[ "$latest" == true && "$release_packages" == true ]]; then
-        if ! python3 -I "$workflow_root/packaging-ci/package-integrity.py" \
+        if ! python3 -I "$workflow_root/packaging/ci/package-integrity.py" \
             verify-latest "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt" "$PWD"; then
             printf 'Release %s post-publication public Latest check failed after publication; the release is already public. Block the bootstrap-default switch; do not retry or replace assets.\n' \
                 "$RELEASE_TAG" >&2

@@ -15,7 +15,7 @@ def allowed(path: Path) -> bool:
         return True
     if path.parts[:3] == ('web', 'src', 'locales'):
         return path.name in ('ru.ts', 'redesign.ts') or path.name.endswith('.ru.ts')
-    return path.parent == Path('locales') and path.name.endswith('.ru.yml')
+    return path.parent == Path('docs/mkdocs') and path.name.endswith('.ru.yml')
 
 
 def violations(root: Path, paths: list[Path]) -> list[str]:

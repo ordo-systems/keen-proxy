@@ -9,7 +9,7 @@ Run these commands from the repository root with Python 3.10 or later:
 
 ```sh
 python3 -m venv .agents-work/website-venv
-.agents-work/website-venv/bin/python -m pip install -r requirements-docs.txt
+.agents-work/website-venv/bin/python -m pip install -r docs/mkdocs/requirements.txt
 .agents-work/website-venv/bin/python website/build.py
 python3 -m http.server 8765 --bind 127.0.0.1 --directory .agents-work/website
 ```

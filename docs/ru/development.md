@@ -12,8 +12,8 @@ make docs-preview
 
 ```sh
 python3 -m venv .venv-docs
-.venv-docs/bin/pip install -r requirements-docs.txt
-DOCS_SITE_URL=http://localhost:8097/ .venv-docs/bin/mkdocs build --strict
+.venv-docs/bin/pip install -r docs/mkdocs/requirements.txt
+DOCS_SITE_URL=http://localhost:8097/ .venv-docs/bin/mkdocs build -f docs/mkdocs/mkdocs.yml --strict
 cd web
 npm ci
 npm test
@@ -193,7 +193,7 @@ AWG stress до начала нагрузки включает захват за
 
 ## Редактирование и переводы
 
-Поддерживайте одинаковые Markdown-файлы в `docs/en/` и `docs/ru/`. Навигация задаётся в `mkdocs.yml`; i18n-плагин добавляет переключение языка, перевод навигации и поиск. Скриншоты на обоих языках сохраняйте в `docs/assets/screenshots/`. Снимайте только синтетические сеансы и обновляйте подписи при изменении экранов.
+Поддерживайте одинаковые Markdown-файлы в `docs/en/` и `docs/ru/`. Навигация задаётся в `docs/mkdocs/mkdocs.yml`; i18n-плагин добавляет переключение языка, перевод навигации и поиск. Скриншоты на обоих языках сохраняйте в `docs/assets/screenshots/`. Снимайте только синтетические сеансы и обновляйте подписи при изменении экранов.
 
 Demo-режим подменяет импорт API на `web/src/demo/api.ts` через alias Vite. Проверка `satisfies` выявляет расхождения с обычным API. При расширении адаптера добавляйте поведенческие тесты; не имитируйте функции настоящими сетевыми запросами.
 

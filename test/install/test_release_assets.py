@@ -24,9 +24,9 @@ import urllib.parse
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
 PUBLISH = ROOT / 'tools/publish-release-assets.sh'
-PACKAGE_ASSETS = ROOT / 'packaging-ci/package-assets.py'
-PACKAGE_KEY_TOOL = ROOT / 'packaging-ci/package-keys.py'
-PACKAGE_INTEGRITY = ROOT / 'packaging-ci/package-integrity.py'
+PACKAGE_ASSETS = ROOT / 'packaging/ci/package-assets.py'
+PACKAGE_KEY_TOOL = ROOT / 'packaging/ci/package-keys.py'
+PACKAGE_INTEGRITY = ROOT / 'packaging/ci/package-integrity.py'
 PACKAGE_TABLE = '# Fixture architecture map\n\namd64 x64-3.2 entware\namd64 x86_64 openwrt\n'
 PACKAGE_KEYS = {'keenproxy.pub', 'keenproxy.pem'}
 PACKAGE_FEED = {
@@ -142,11 +142,11 @@ class PackageSigningIsolationTest(unittest.TestCase):
     def run_signing(self, tmp, *, usign_public, tagged=None, output_pub=None, output_pem=None,
                     omit_pub=False, omit_pem=False):
         root = Path(tmp)
-        (root / 'packaging-ci').mkdir(parents=True)
-        shutil.copyfile(PACKAGE_KEY_TOOL, root / 'packaging-ci/package-keys.py')
+        (root / 'packaging/ci').mkdir(parents=True)
+        shutil.copyfile(PACKAGE_KEY_TOOL, root / 'packaging/ci/package-keys.py')
         trusted = root / 'packaging'
         untrusted = root / 'release-source/packaging'
-        trusted.mkdir()
+        trusted.mkdir(exist_ok=True)
         untrusted.mkdir(parents=True)
         (untrusted / 'build.sh').write_text('touch "$GITHUB_WORKSPACE/untrusted-ran"\n')
         (trusted / 'build.sh').write_text(r'''
@@ -1269,10 +1269,10 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
         catalog = self.root / 'release-source/internal/domain/catalog'
         catalog.mkdir(parents=True)
         (catalog / 'presets.version').write_text('v0.5.0\n')
-        (self.root / 'packaging-ci').mkdir()
-        shutil.copyfile(PACKAGE_ASSETS, self.root / 'packaging-ci/package-assets.py')
-        shutil.copyfile(PACKAGE_KEY_TOOL, self.root / 'packaging-ci/package-keys.py')
-        wrapper = self.root / 'packaging-ci/package-integrity.py'
+        (self.root / 'packaging/ci').mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACKAGE_ASSETS, self.root / 'packaging/ci/package-assets.py')
+        shutil.copyfile(PACKAGE_KEY_TOOL, self.root / 'packaging/ci/package-keys.py')
+        wrapper = self.root / 'packaging/ci/package-integrity.py'
         wrapper.write_text(textwrap.dedent('''\
 import os
 import sys
@@ -1289,7 +1289,6 @@ if args and args[0] == 'verify-latest':
     sys.exit(0)
 os.execv(sys.executable, [sys.executable, '-I', real] + args)
 ''') % str(PACKAGE_INTEGRITY))
-        (self.root / 'packaging').mkdir()
         (self.root / 'packaging/architectures.txt').write_text(PACKAGE_TABLE)
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,

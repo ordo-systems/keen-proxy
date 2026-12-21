@@ -23,7 +23,7 @@ Make sure `curl` and CA certificates are installed using your firmware's package
 
 ## Run the native installer
 
-Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership), then paste this into the OpenWrt root shell. `KEENPROXY_PLATFORM=openwrt` selects native OpenWrt, not Entware. An explicit `--raw` install saves the opt-out from package migration.
+Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership), then paste this into the OpenWrt root shell. `KEENPROXY_PLATFORM=openwrt` selects native OpenWrt, not Entware. Signed native packages are available for OpenWrt 24.10 (`opkg`) and 25.12 (`apk`); other OpenWrt releases stay on the raw path. An explicit `--raw` install saves the opt-out from package migration. For manual signed feed setup on 24.10 (`opkg`) or 25.12 (`apk`), see [native OpenWrt package feeds](https://ordo-systems.github.io/keen-proxy/getting-started/#package-feeds).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
@@ -31,9 +31,15 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 The script downloads and checks the published stable release, installs the program at `/usr/bin/keenproxy`, and registers and starts the service. On a clean install the settings are at `/etc/keenproxy/config.yaml`. They use `br-lan` as the initial LAN bridge, the interface that receives traffic from the local network. If your bridge has a different name, use that interface in [the interception settings](https://ordo-systems.github.io/keen-proxy/user-guide/#multiple-lan-interfaces) before testing.
 
-## Check startup and recover if needed
+## Optional native nftables interception
 
-The default interception backend is iptables. If you opt into [native nftables interception](https://ordo-systems.github.io/keen-proxy/getting-started/#openwrt-firewall-backend), keep the iptables tools for protected updates.
+The default interception backend is `iptables`. Native IPv4 `nftables` interception (`firewall: {backend: nftables}` in YAML) is opt-in and manages its own `ip keenproxy` table without changing firewall4 configuration.
+
+- **Requirements:** `inet fw4` table, `nft` with JSON support (`nftables-json`, not `nftables-nojson` — verify with `nft -j -a list tables`), kernel support (`kmod-nft-core`, `kmod-nf-conntrack`, `kmod-nft-nat`, `kmod-nft-fib`, plus `kmod-nft-tproxy` and IPv4 policy routing for UDP TPROXY), and a fixed non-zero `dns.listen` port. Keep compatible `iptables` tools for protected updates.
+- **Limitations and transitions:** Native `nftables` does not support FakeIP or `openwrt_scope`. Switch between `openwrt_scope` and `nftables` in two Applies through plain `iptables` first.
+- **Downgrading:** Before rolling back to a release that predates `firewall.backend`, remove the entire top-level `firewall` section in YAML and Apply while still on the newer release (`firewall: {backend: iptables}` is rejected by older releases). See the [OpenWrt firewall backend guide](https://ordo-systems.github.io/keen-proxy/getting-started/#openwrt-firewall-backend).
+
+## Check startup and recover if needed
 
 From the same shell you can check the service:
 

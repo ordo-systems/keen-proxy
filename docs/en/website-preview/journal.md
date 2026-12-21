@@ -6,9 +6,13 @@ Use Logs to see which route KeenProxy chose, whether an Apply or firewall recove
 
 ![Routing log with sample decisions and column filters](../assets/screenshots/en-journal.png)
 
-- **Routing** shows decisions. Use search and the column filters to find the client, destination, exit and rule. An entry records the decision, not a successful data transfer.
+- **Routing** shows decisions. Use search and the column filters to find the client (by source IP or client name), destination, exit and rule. When known from applied settings or unique recent discovery, the client name appears beside the source IP in the panel; ambiguous entries and history restored from disk show only the IP, and client names are never written to journal files or exports. An entry records the decision, not a successful data transfer.
 - **Audit** shows actions such as Apply and firewall recovery. Start here if a problem began right after a change.
 - **System** shows daemon and engine messages. **Hide remote QUIC stream cancellations with code 0** defaults to on. Untick it to see those entries; they are still included in exports, and code 0 does not prove a transfer succeeded.
+
+After refreshing router status, the panel displays timestamps in the router's time zone (falling back to the browser's local time if no usable zone is available; recorded event times do not change). What gets written to disk is controlled by **Log level for journal files** (`system.log_level`) in [Settings → System](settings.html): `info` (default) writes routing, audit, and system events to rotated files (`routes.jsonl`, `audit.jsonl`, `system.jsonl`), while `error` or `silent` reduces or stops disk writes and keeps recent ordinary events in memory only (lost on restart).
+
+If a device marked **Not included** appears in **Routing**, check **Protocol** and **Connection**: `DNS` with **Block** means KeenProxy blocked an intercepted DNS query (DNS interception is separate from device participation), whereas **TCP** or **UDP** with a tunnel or block decision means application traffic was intercepted (compare the IP and timestamp with the policy active at that time, then retest with a fresh connection).
 
 TCP destination port 22 alone does not establish that the connection used SSH or identify where it originated. Don't infer the client from the error text or a nearby routing entry.
 

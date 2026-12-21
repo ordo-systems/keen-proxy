@@ -16,7 +16,7 @@ Connect over SSH and make sure you are in the router's Entware shell as `root`, 
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership). For signed packages, run `opkg update && opkg install openssl-util flock` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, run `opkg install iptables` and check [firewall requirements](https://ordo-systems.github.io/keen-proxy/getting-started/#package-feeds). The temporary raw default does not need `openssl-util` for package verification or save an opt-out; explicit `--raw` saves the opt-out.
+Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership). Signed Entware packages are published for supported architectures excluding `386`. A fresh install currently defaults to raw without saving an opt-out; an explicit `--raw` saves the opt-out, while an existing package installation stays package-managed. For signed packages, run `opkg update && opkg install openssl-util flock` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, run `opkg install iptables` and check [firewall requirements](https://ordo-systems.github.io/keen-proxy/getting-started/#package-feeds). On a managed Entware installation with `/opt/bin/opkg`, **Diagnostics** in the panel can also check and install missing prerequisites (`openssl-util`, `flock`, `wget-ssl`, `ca-bundle`, `curl`) from your configured Entware feeds after token confirmation.
 
 Run the bootstrap from `main`. It selects the latest published stable release by default.
 

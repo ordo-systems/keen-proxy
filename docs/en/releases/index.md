@@ -4,7 +4,9 @@ User-facing changes, compatibility notes, and upgrade guidance by version. Some 
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| [1.1.1](1.1.1.md) | See release notes | Group-scoped FakeIP, GeoSite domain categories, and encrypted DNS through a verified router VPN. |
+| [1.2.1](1.2.1.md) | Released on 2026-12-20 | Subscriptions in `geoip.download_via` and redacted `feed egress denied` diagnostics. |
+| [1.2.0](1.2.0.md) | Released on 2026-12-19 | Signed Entware/OpenWrt packages, opt-in native OpenWrt nftables, multi-WAN protection, Direct source binding, native routing exceptions, and UDP DNS fallback. |
+| [1.1.1](1.1.1.md) | Released on 2026-12-12 | Group-scoped FakeIP, GeoSite domain categories, and encrypted DNS through a verified router VPN. |
 | [1.1.0](1.1.0.md) | Released on 2026-12-07 | Clash/Mihomo subscriptions, native SRS, UDP port routing, and IPv4 port forwarding fixes. |
 | [1.0.0](https://github.com/ordo-systems/keen-proxy/releases/tag/v1.0.0) | Released on 2026-12-04 | Split configuration storage, revocable panel sessions, optional HTTPS, and scoped OpenWrt ingress. |
 | [0.14.4](0.14.4.md) | Released on 2026-12-02 | The installer retries the IPv4 NAT check when the `xtables` lock is busy. |

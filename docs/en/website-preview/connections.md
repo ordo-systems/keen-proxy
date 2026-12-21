@@ -6,7 +6,7 @@ A connection is an exit KeenProxy can send traffic through. Add or edit it here,
 
 ![Connections screen with a selected profile and its failover section](../assets/screenshots/en-connections.png)
 
-In **Connections**, choose **Add**. Use **File** if you have a client export, **Link** for a supported single-server link, or **Manual** if you were given individual fields. Available methods depend on the protocol. **Other protocols · JSON** is for a sing-box outbound or endpoint, not for importing a whole router setup. For an existing router tunnel choose [**VPN on the router**](router-vpn.html); KeenProxy uses the selected interface but does not configure or start the tunnel. For a provider's list of servers use [Subscriptions](subscriptions.html) instead.
+In **Connections**, choose **Add**. Use **File** if you have a client export, **Link** for a supported single-server link, or **Manual** if you were given individual fields. Available methods depend on the protocol. When importing VLESS or Trojan links that use REALITY, KeenProxy ignores the `spx` (SpiderX) path parameter and does not implement SpiderX. **Other protocols · JSON** is for a sing-box outbound or endpoint, not for importing a whole router setup. For an existing router tunnel choose [**VPN on the router**](router-vpn.html); KeenProxy uses the selected interface but does not configure or start the tunnel. For a provider's list of servers use [Subscriptions](subscriptions.html) instead.
 
 ![New connection wizard with protocol and import method choices](../assets/screenshots/en-wizard.png)
 

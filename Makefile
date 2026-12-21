@@ -131,16 +131,17 @@ clean:
 # Build the documentation site with the browser demo, as the Pages workflow does.
 DOCS_VENV := .venv-docs
 DOCS_PORT ?= 8097
-$(DOCS_VENV)/bin/mkdocs: docs/mkdocs/requirements.txt
+$(DOCS_VENV)/.website-deps: website/requirements.txt
 	python3 -m venv $(DOCS_VENV)
-	$(DOCS_VENV)/bin/pip install -q -r docs/mkdocs/requirements.txt
+	$(DOCS_VENV)/bin/pip install -q -r website/requirements.txt
 	touch $@
 
-docs: $(DOCS_VENV)/bin/mkdocs
-	DOCS_SITE_URL=http://localhost:$(DOCS_PORT)/ $(DOCS_VENV)/bin/mkdocs build -f docs/mkdocs/mkdocs.yml --strict
+docs: $(DOCS_VENV)/.website-deps
+	$(DOCS_VENV)/bin/python website/build.py --output site --demo-url ../demo/ --check
 	cd web && $(NPM) ci --no-audit --no-fund && $(NPM) run build:demo
 	mkdir -p site/demo
 	cp -R web/dist-demo/. site/demo/
+	touch site/.nojekyll
 
 # Serve the built site at http://localhost:$(DOCS_PORT)/ (Russian at /ru/, demo at /demo/).
 docs-preview: docs

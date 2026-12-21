@@ -23,7 +23,7 @@ command -v opkg || command -v apk
 
 ## Запустите нативную установку
 
-Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership), затем вставьте команду в оболочку OpenWrt под `root`. Переменная `KEENPROXY_PLATFORM=openwrt` выбирает нативный OpenWrt, а не Entware. Явная установка с `--raw` сохраняет отказ от перехода на пакет.
+Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership), затем вставьте команду в оболочку OpenWrt под `root`. Переменная `KEENPROXY_PLATFORM=openwrt` выбирает нативный OpenWrt, а не Entware. Подписанные нативные пакеты доступны для OpenWrt 24.10 (`opkg`) и 25.12 (`apk`); остальные выпуски OpenWrt остаются на установке без пакета. Явная установка с `--raw` сохраняет отказ от перехода на пакет. Ручную настройку подписанного репозитория для 24.10 (`opkg`) и 25.12 (`apk`) см. в разделе [подписанных репозиториев OpenWrt](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#package-feeds).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
@@ -31,9 +31,15 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 Скрипт загружает и проверяет опубликованный стабильный релиз, устанавливает программу в `/usr/bin/keenproxy`, регистрирует и запускает службу. При чистой установке настройки лежат в `/etc/keenproxy/config.yaml`. Начальные настройки используют `br-lan` как мост LAN — интерфейс, через который роутер принимает трафик локальной сети. Если ваш мост называется иначе, выберите нужный интерфейс в [настройках перехвата](https://ordo-systems.github.io/keen-proxy/ru/user-guide/#multiple-lan-interfaces) перед проверкой.
 
-## Проверьте запуск и при необходимости восстановите доступ
+## Опциональный нативный перехват nftables
 
-По умолчанию для перехвата используется iptables. Если включаете [нативный перехват nftables](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#openwrt-firewall-backend), не удаляйте утилиты iptables: они нужны для защищённых обновлений.
+По умолчанию для перехвата используется `iptables`. Нативный перехват IPv4 через `nftables` (`firewall: {backend: nftables}` в YAML) включается по выбору и управляет собственной таблицей `ip keenproxy`, не меняя конфигурацию firewall4.
+
+- **Требования:** таблица `inet fw4`, утилита `nft` с поддержкой JSON (`nftables-json`, не `nftables-nojson` — проверьте командой `nft -j -a list tables`), поддержка в ядре (`kmod-nft-core`, `kmod-nf-conntrack`, `kmod-nft-nat`, `kmod-nft-fib`, а для UDP TPROXY также `kmod-nft-tproxy` и маршрутизация по политикам IPv4) и фиксированный ненулевой порт `dns.listen`. Не удаляйте совместимые утилиты `iptables`: они нужны для защищённых обновлений.
+- **Ограничения и переходы:** нативный `nftables` не поддерживает FakeIP и `openwrt_scope`. Переходите между `openwrt_scope` и `nftables` в два применения через обычный `iptables`.
+- **Откат:** перед откатом на релиз без поддержки `firewall.backend` удалите весь верхнеуровневый раздел `firewall` в YAML и нажмите **Применить** ещё на новой версии (`firewall: {backend: iptables}` старые релизы отклоняют). См. [руководство по бэкенду OpenWrt](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#openwrt-firewall-backend).
+
+## Проверьте запуск и при необходимости восстановите доступ
 
 В той же оболочке проверьте службу:
 

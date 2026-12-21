@@ -36,9 +36,9 @@
   {% block content %}{% endblock %}
   <footer class="footer">
     <div class="shell footer-inner">
-      <div><strong>KeenProxy</strong><small>{{ s.preview }}</small></div>
+      <div><strong>KeenProxy</strong><small>{{ s.edition }}</small></div>
       <div class="footer-links">
-        <a href="{{ published }}">{{ s.published_docs }}</a>
+        <a href="docs.html#technical">{{ s.technical_docs }}</a>
         {% if page != 'index' %}
           <a href="{{ demo }}">{{ s.open_demo }}</a>
         {% endif %}

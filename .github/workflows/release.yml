@@ -482,7 +482,7 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends -y \
             build-essential cmake meson ninja-build pkg-config libssl-dev zlib1g-dev zstd fakeroot openssl
-          bash packaging-ci/setup-tools.sh "$RUNNER_TEMP/package-bin"
+          bash packaging/ci/setup-tools.sh "$RUNNER_TEMP/package-bin"
           echo "$RUNNER_TEMP/package-bin" >> "$GITHUB_PATH"
       - name: Sign packages from the retained release binaries
         env:
@@ -501,7 +501,7 @@ jobs:
             exit 1
           }
           # Reject UNCONFIRMED or malformed pins, including the PEM pin, before writing keys.
-          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+          python3 -I "$GITHUB_WORKSPACE/packaging/ci/package-keys.py" \
             confirm-pins "$tagged_package_install"
           case "$USIGN_PUBLIC" in
             *$'\n\n')
@@ -516,7 +516,7 @@ jobs:
           else
             printf '%s\n' "$USIGN_PUBLIC" > "$keys/usign.pub"
           fi
-          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+          python3 -I "$GITHUB_WORKSPACE/packaging/ci/package-keys.py" \
             verify-pub "$tagged_package_install" "$keys/usign.pub"
           printf '%s\n' "$APK_PRIVATE" > "$keys/apk.pem"
           unset USIGN_SECRET USIGN_PUBLIC APK_PRIVATE
@@ -525,19 +525,19 @@ jobs:
             KEENPROXY_APK_PRIVATE_KEY="$keys/apk.pem" \
             bash "$GITHUB_WORKSPACE/packaging/build.sh" \
               "$RELEASE_TAG" "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/keenproxy-packages"
-          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+          python3 -I "$GITHUB_WORKSPACE/packaging/ci/package-keys.py" \
             verify-keys "$tagged_package_install" \
               "$RUNNER_TEMP/keenproxy-packages/keys/keenproxy.pub" \
               "$RUNNER_TEMP/keenproxy-packages/keys/keenproxy.pem"
       - name: Verify signed package integrity
         id: verify
         run: |
-          digest=$(python3 -I packaging-ci/package-integrity.py verify \
+          digest=$(python3 -I packaging/ci/package-integrity.py verify \
             "$RELEASE_TAG" packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Validate package release files
         run: |
-          python3 -I packaging-ci/package-assets.py "$RELEASE_TAG" \
+          python3 -I packaging/ci/package-assets.py "$RELEASE_TAG" \
             packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages" >/dev/null
       - name: Retain the exact signed package payload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -604,7 +604,7 @@ jobs:
       - name: Add signed packages, public keys, and installer to release checksums
         if: needs.packages.result == 'success'
         run: |
-          names=$(python3 -I packaging-ci/package-assets.py "$RELEASE_TAG" \
+          names=$(python3 -I packaging/ci/package-assets.py "$RELEASE_TAG" \
             packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages" dist)
           mapfile -t package_assets <<< "$names"
           (cd dist && sha256sum "${package_assets[@]}" >> SHA256SUMS)

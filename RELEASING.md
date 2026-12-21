@@ -78,7 +78,7 @@ This checklist is preparation, not authorization to access routers or publish.
 Immediately after publication, use the retained, verified **CI staged release** as `dist`, including its `SHA256SUMS`. Do not use the earlier router-test candidate. Set `RELEASE_TAG` to the tag just published and run from the repository root:
 
 ```sh
-python3 -I packaging-ci/package-integrity.py verify-latest "$RELEASE_TAG" packaging/architectures.txt dist
+python3 -I packaging/ci/package-integrity.py verify-latest "$RELEASE_TAG" packaging/architectures.txt dist
 ```
 
 Check the actual public `latest/download` responses for the indexes and all 12 Entware IPKs: Full and Lite for each of the six supported ABIs. Compare their SHA-256 digests with the retained manifest. Treat any HTTP hop, unverified TLS or incomplete chain, missing asset, wrong release, or digest mismatch as failure. Retain only redacted evidence: the resolved release identity, asset names, digests, results and the scheme and host of each redirect hop. Do not retain signed redirect URLs, query strings, or credentials.

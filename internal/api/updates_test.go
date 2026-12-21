@@ -791,3 +791,107 @@ func TestPackageDefaultDemoUpdatesHTTP(t *testing.T) {
 	got := save(t, `{"enabled":false,"time":"04:00"}`)
 	require.Nil(t, got.Preferences.MigrateToPackage, "demo package-managed schedule save exposed migration preference: %+v", got)
 }
+
+func TestUpdateLogHTTP(t *testing.T) {
+	t.Run("auth and non-demo unavailable response", func(t *testing.T) {
+		s, d := newServer()
+		d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+		h := s.Handler()
+		const untrusted = "192.168.8.10:5000"
+
+		// Untrusted client without token gets 401.
+		w := do(t, h, "GET", "/api/updates/log", "", "", untrusted)
+		require.Equal(t, http.StatusUnauthorized, w.Code, "untrusted without token: %s", w.Body)
+
+		// Trusted LAN client without token gets 200 with unavailable JSON and Cache-Control: no-store.
+		w = do(t, h, "GET", "/api/updates/log", "", "", lan)
+		require.Equal(t, http.StatusOK, w.Code, "trusted without token: %s", w.Body)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		require.JSONEq(t, `{"available":false,"content":""}`, w.Body.String())
+
+		// Untrusted client with valid token gets 200.
+		w = do(t, h, "GET", "/api/updates/log", "", "secret", untrusted)
+		require.Equal(t, http.StatusOK, w.Code, "untrusted with token: %s", w.Body)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		var got update.InstallerLog
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		require.False(t, got.Available)
+		require.Empty(t, got.Content)
+		require.False(t, got.Truncated)
+	})
+
+	t.Run("demo mode before during and after install", func(t *testing.T) {
+		prev := releaseVersion
+		releaseVersion = "v1.2.3"
+		t.Cleanup(func() { releaseVersion = prev })
+
+		s, _ := newDemoHTTP()
+		clock := time.Date(2026, 11, 7, 3, 55, 0, 0, time.UTC)
+		s.D.(*demo.Demo).SetUpdateClock(func() time.Time { return clock })
+		h := s.Handler()
+
+		getLog := func(t *testing.T) update.InstallerLog {
+			t.Helper()
+			w := do(t, h, "GET", "/api/updates/log", "", "secret", lan)
+			require.Equal(t, http.StatusOK, w.Code, "GET /api/updates/log: %s", w.Body)
+			require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+			var out update.InstallerLog
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+			return out
+		}
+
+		before := getLog(t)
+		require.False(t, before.Available)
+		require.Empty(t, before.Content)
+
+		w := do(t, h, "POST", "/api/updates/install", `{"target":"v1.2.2","rollback":true}`, "secret", lan)
+		require.Equal(t, http.StatusAccepted, w.Code, "start demo rollback: %s", w.Body)
+
+		running := getLog(t)
+		require.True(t, running.Available)
+		require.Contains(t, running.Content, "v1.2.2")
+		require.Contains(t, running.Content, "applying update")
+
+		clock = clock.Add(3 * time.Second)
+		done := getLog(t)
+		require.True(t, done.Available)
+		require.Contains(t, done.Content, "v1.2.2")
+		require.Contains(t, done.Content, "update complete")
+	})
+
+	t.Run("redactLogText masks panel token daemon secrets and private feed URLs", func(t *testing.T) {
+		s, d := newServer()
+		s.Token = "panel-secret-token"
+		d.cfg.Connections = []model.Connection{{
+			Outbound: map[string]any{"password": "outbound-secret-password"},
+		}}
+		const publicURL = "https://github.com/ordo-systems/keen-proxy/releases/download/v1.2.1/SHA256SUMS"
+		raw := "token=panel-secret-token password=outbound-secret-password\n" +
+			"Downloading https://user:secretpass@private.feed.example/secret-path/Packages.gz?token=xyz\n" +
+			"Downloading https://user(1):p'ass@private.feed.example/secret/Packages.gz\n" +
+			"Downloading https://[2001:db8::1]:8443/Packages.gz?token=ipv6secret\n" +
+			"Downloading https://cdn.example/feed/Packages.gz?auth=abc123\n" +
+			"Downloading (" + publicURL + ")\n"
+		got := s.redactLogText(raw)
+		for _, secret := range []string{
+			"panel-secret-token",
+			"outbound-secret-password",
+			"user(1)",
+			"p'ass",
+			"user",
+			"secretpass",
+			"private.feed.example",
+			"secret-path",
+			"secret/Packages.gz",
+			"xyz",
+			"ipv6secret",
+			"abc123",
+		} {
+			require.NotContains(t, got, secret)
+		}
+		require.Contains(t, got, "https://•••\n")
+		require.Contains(t, got, "https://[2001:db8::1]:8443/Packages.gz?•••\n")
+		require.Contains(t, got, "https://cdn.example/feed/Packages.gz?•••\n")
+		require.Contains(t, got, "("+publicURL+")\n")
+	})
+}

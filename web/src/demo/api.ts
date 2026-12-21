@@ -172,6 +172,7 @@ export const api = {
     }
   },
   updates: async () => updates.status(),
+  updateLog: () => Promise.resolve(updates.log()),
   checkUpdates: async () => updates.check(),
   saveUpdatePreferences: async (prefs: UpdatePreferences) => updates.save(prefs),
   installUpdate: async (selection: UpdateSelection) => updates.install(selection),

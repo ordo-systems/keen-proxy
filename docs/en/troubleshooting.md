@@ -189,7 +189,7 @@ The Overview shows a warning when KeenProxy confirms a firmware module is presen
 
 Once the module's capability is registered and its file is verified, you can opt in to automatic loading in the same panel. This is separate from **Load module**, requires the same token authorization, and does not need **Apply**. KeenProxy uses the module from the current firmware, without saving a copy. On Keenetic with legacy iptables, if startup reaches the module checks, KeenProxy attempts to load each module you opted in to, regardless of the saved interception mode. This includes `xt_TPROXY` in REDIRECT mode. The opt-in for `xt_comment` also applies before a managed update. Loading a module does not change the interception mode or enable UDP interception in REDIRECT mode. An autoload error for an optional module does not block interception startup; the readiness checks for saved TPROXY mode still apply. Turning autoload off does not unload a running module. The option is stored beside the router configuration and is not part of YAML backups.
 
-For startup failures, check **Logs → System**. For a failure before an update, check the bootstrap output if you ran it over SSH, or `/opt/var/lib/keenproxy/updates/installer.log` for panel and scheduled updates.
+For startup failures, check **Logs → System**. For a failure before an update, check the bootstrap output if you ran it over SSH. For panel and scheduled updates or migrations, you can view the installer log directly in **Settings → Updates** in the web panel, or read `/opt/var/lib/keenproxy/updates/installer.log` over SSH.
 
 If you move the installation to another platform or switch from legacy iptables to nftables, existing opt-ins do not block startup.
 

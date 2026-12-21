@@ -122,10 +122,10 @@ On a [prepared Entware router](docs/en/getting-started.md#prepare-the-router), i
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-For the signed package path, install `openssl-util` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, install Entware's `iptables` package. Check [firewall prerequisites](docs/en/getting-started.md#package-feeds) before proceeding. The transitional raw default and explicit `--raw` do not require `openssl-util` for package verification.
+For the signed package path, install `openssl-util` and `flock` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, install Entware's `iptables` package. Check [firewall prerequisites](docs/en/getting-started.md#package-feeds) before proceeding. The transitional raw default and explicit `--raw` do not require `openssl-util` for package verification.
 
 ```sh
-opkg update && opkg install openssl-util
+opkg update && opkg install openssl-util flock
 ```
 
 If the compatible firewall tools are missing, run `opkg install iptables`.

@@ -7,9 +7,13 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
+
+var logURLPattern = regexp.MustCompile(`(?i)\b(?:https?|ftp)://[^\s"<>]+`)
 
 var browserOrigin = http.NewCrossOriginProtection()
 
@@ -21,6 +25,7 @@ type demoUpdateResponse struct {
 // updateRoutes separates release discovery from operations that can replace the binary.
 func (s *Server) updateRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/updates", s.auth(s.updateStatus))
+	mux.Handle("GET /api/updates/log", s.auth(s.updateLog))
 	mux.Handle("POST /api/updates/check", s.auth(s.checkUpdates))
 	mux.Handle("PUT /api/updates/preferences", s.updateAuthorization(s.updatePreferences))
 	mux.Handle("POST /api/updates/install", s.updateAuthorization(s.installUpdate))
@@ -47,6 +52,85 @@ func (s *Server) updateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.Updates.Status())
+}
+
+func (s *Server) updateLog(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if u, ok := s.demoUpdaterPort(); ok {
+		writeJSON(w, http.StatusOK, u.DemoUpdateLog(releaseVersion))
+		return
+	}
+	if s.Updates == nil {
+		writeJSON(w, http.StatusOK, update.InstallerLog{})
+		return
+	}
+	logData, err := s.Updates.InstallerLog()
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("could not read installer log", "err", err)
+		}
+		writeError(w, http.StatusInternalServerError, "could not read installer log")
+		return
+	}
+	logData.Content = s.redactLogText(logData.Content)
+	writeJSON(w, http.StatusOK, logData)
+}
+
+func (s *Server) redactLogText(text string) string {
+	if text == "" {
+		return text
+	}
+	text = redactLogURLs(text)
+	if s.Token != "" {
+		text = strings.ReplaceAll(text, s.Token, "•••")
+	}
+	if s.D != nil {
+		if mask := s.D.Mask(); mask != nil {
+			text = mask(text)
+		}
+	}
+	return text
+}
+
+func redactLogURLs(text string) string {
+	return logURLPattern.ReplaceAllStringFunc(text, func(raw string) string {
+		urlPart, suffix := splitURLTrailingDelim(raw)
+		sep := strings.Index(urlPart, "://")
+		if sep < 0 {
+			return raw
+		}
+		scheme := urlPart[:sep+3]
+		rest := urlPart[sep+3:]
+		authority := rest
+		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+			authority = rest[:end]
+		}
+		if strings.Contains(authority, "@") {
+			return scheme + "•••" + suffix
+		}
+		if q := strings.IndexByte(rest, '?'); q >= 0 {
+			return scheme + rest[:q] + "?•••" + suffix
+		}
+		return raw
+	})
+}
+
+func splitURLTrailingDelim(raw string) (string, string) {
+	end := len(raw)
+	for end > 0 {
+		ch := raw[end-1]
+		switch {
+		case ch == ',' || ch == '.' || ch == ';' || ch == ':' || ch == '\'':
+			end--
+		case ch == ')' && strings.Count(raw[:end], "(") < strings.Count(raw[:end], ")"):
+			end--
+		case ch == ']' && strings.Count(raw[:end], "[") < strings.Count(raw[:end], "]"):
+			end--
+		default:
+			return raw[:end], raw[end:]
+		}
+	}
+	return raw[:end], raw[end:]
 }
 
 func (s *Server) checkUpdates(w http.ResponseWriter, r *http.Request) {

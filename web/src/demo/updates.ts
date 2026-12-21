@@ -1,6 +1,6 @@
 import release from './release.json' with { type: 'json' }
 import { ApiError } from '../apiError.ts'
-import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
+import type { UpdateInstallerLog, UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
 import { canMigrateToPackage, migrationPreferred } from '../domain/updateConfirmation.ts'
 
 // Display form matches release tags and ui-demo ldflags: v + unprefixed JSON version.
@@ -123,5 +123,30 @@ export function createDemoUpdates({ packageAvailable = true, checkFails = false 
     return status()
   }
 
-  return { status, check, install, save }
+  function log(): UpdateInstallerLog {
+    const state = status()
+    if (!state.job) return { available: false, content: '' }
+    const target = state.job.target
+    const lines = [
+      `[demo] Starting KeenProxy update to ${target}...`,
+      '[demo] Checking target architecture: arm64 (lite)',
+      `[demo] Downloading release archive for ${target}...`,
+      '[demo] Verifying SHA256 checksum...',
+    ]
+    if (migrating || managed) {
+      lines.push('[demo] Switching installation to Entware opkg package...')
+    }
+    if (state.job.state === 'success') {
+      lines.push(
+        `[demo] Installing ${target}...`,
+        '[demo] Restarting keen-proxy service...',
+        `[demo] Update to ${target} completed successfully.`,
+      )
+    } else if (state.job.state === 'failed') {
+      lines.push(`[demo] ERROR: Simulated installation of ${target} failed.`)
+    }
+    return { available: true, content: `${lines.join('\n')}\n` }
+  }
+
+  return { status, check, install, save, log }
 }

@@ -96,6 +96,7 @@ func setupPackageDefaultWorkerFixture(t *testing.T, variant string, optOut bool)
 	writeTreeFile(t, config, "mode: redirect\n", 0600)
 	writeTreeFile(t, m.metadata, "current v0.4.0\nprevious v0.3.0\nvariant "+variant+"\n", 0644)
 	writeTreeFile(t, filepath.Join(root, "bin/opkg"), "", 0755)
+	writeReadyEntwarePrereqs(t, root)
 	if optOut {
 		writeTreeFile(t, filepath.Join(filepath.Dir(m.metadata), "raw-only"), "1\n", 0600)
 	}
@@ -495,6 +496,55 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/upgrade-arguments"
 			scheduledArgs, err := os.ReadFile(filepath.Join(root, "upgrade-arguments"))
 			require.NoError(t, err, "scheduled package upgrade arguments")
 			require.Equal(t, want, string(scheduledArgs), "scheduled package upgrade arguments")
+		})
+	}
+}
+
+func TestMigrationBlockedWhenEntwarePrereqsMissing(t *testing.T) {
+	for _, missing := range []struct {
+		name string
+		rel  string
+	}{
+		{name: "missing_flock", rel: "bin/flock"},
+		{name: "missing_openssl", rel: "bin/openssl"},
+	} {
+		t.Run(missing.name, func(t *testing.T) {
+			oldBootstrap, oldPackage := tools.Bootstrap, tools.PackageInstall
+			tools.Bootstrap = []byte("printf '%s\\n' \"$@\" > \"$KEENPROXY_PREFIX/raw-args\"\n")
+			tools.PackageInstall = []byte("printf '%s\\n' \"$@\" > \"$KEENPROXY_PREFIX/pkg-args\"\n")
+			t.Cleanup(func() { tools.Bootstrap, tools.PackageInstall = oldBootstrap, oldPackage })
+
+			m, root := setupPackageDefaultWorkerFixture(t, "full", false)
+			require.NoError(t, os.Remove(filepath.Join(root, missing.rel)))
+			mockPackageDefaultRelease(m, packageDefaultWorkerRelease("full", "package-install.sh", "keenproxy.pem"))
+			m.Check(context.Background(), true)
+
+			// Preferred, explicit, and scheduled migrations are all rejected with ErrMigrationUnavailable.
+			require.ErrorIs(t, m.Start("v0.5.0", false), ErrMigrationUnavailable)
+			require.ErrorIs(t, m.Install("v0.5.0", false, preferenceBool(true)), ErrMigrationUnavailable)
+			require.ErrorIs(t, m.MigrateToPackage("v0.5.0"), ErrMigrationUnavailable)
+			require.ErrorIs(t, m.startWorkerMode(m.installed(), releaseIdentity{tag: "v0.5.0", variant: "full"}, tools.PackageInstall, workerMigratePreferred), ErrMigrationUnavailable)
+			assertPackageDefaultWorkerAbsent(t, root, "pkg-args")
+
+			// Explicit raw standalone update still succeeds.
+			require.NoError(t, m.Install("v0.5.0", false, preferenceBool(false)))
+			awaitWorkerResult(t, m, "success", "v0.5.0")
+			_, err := os.Stat(filepath.Join(root, "raw-args"))
+			require.NoError(t, err, "standalone update did not run")
+
+			// Rollback still succeeds.
+			require.NoError(t, os.Remove(filepath.Join(root, "raw-args")))
+			require.NoError(t, m.Start("v0.3.0", true))
+			awaitWorkerResult(t, m, "success", "v0.3.0")
+			_, err = os.Stat(filepath.Join(root, "raw-args"))
+			require.NoError(t, err, "rollback did not run")
+
+			// Existing package-managed upgrade still succeeds even without Entware prereqs.
+			writeTreeFile(t, filepath.Join(filepath.Dir(m.metadata), "package-owner"), "keenproxy\n", 0644)
+			require.NoError(t, m.Start("v0.5.0", false))
+			awaitWorkerResult(t, m, "success", "v0.5.0")
+			_, err = os.Stat(filepath.Join(root, "pkg-args"))
+			require.NoError(t, err, "package upgrade did not run")
 		})
 	}
 }

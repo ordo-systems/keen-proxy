@@ -25,3 +25,6 @@ func (*Manager) launchUpgrade(installState, releaseIdentity) error {
 
 // WithoutInstall runs the action directly where managed updates are unavailable.
 func (*Manager) WithoutInstall(action func() error) error { return action() }
+
+// InstallerLog reports no installer log outside Linux.
+func (*Manager) InstallerLog() (InstallerLog, error) { return InstallerLog{}, nil }

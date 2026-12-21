@@ -4,7 +4,7 @@ User-facing changes, compatibility notes, and upgrade guidance by version. Some 
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| [1.2.2](1.2.2.md) | See release notes | Entware `flock` prerequisite check, migration gate, and inline installer log viewer in Settings → Updates. |
+| [1.2.2](1.2.2.md) | Released on 2026-12-21 | Entware `flock` prerequisite check, migration gate, and inline installer log viewer in Settings → Updates. |
 | [1.2.1](1.2.1.md) | Released on 2026-12-20 | Subscriptions in `geoip.download_via` and redacted `feed egress denied` diagnostics. |
 | [1.2.0](1.2.0.md) | Released on 2026-12-19 | Signed Entware/OpenWrt packages, opt-in native OpenWrt nftables, multi-WAN protection, Direct source binding, native routing exceptions, and UDP DNS fallback. |
 | [1.1.1](1.1.1.md) | Released on 2026-12-12 | Group-scoped FakeIP, GeoSite domain categories, and encrypted DNS through a verified router VPN. |

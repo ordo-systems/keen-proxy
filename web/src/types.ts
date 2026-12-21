@@ -302,6 +302,12 @@ export interface UpdateSelection {
   migrate_to_package?: boolean
 }
 
+export interface UpdateInstallerLog {
+  available: boolean
+  content: string
+  truncated?: boolean
+}
+
 export interface UpdateStatus {
   available: boolean
   package_managed?: boolean

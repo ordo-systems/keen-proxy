@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ordo-systems/keen-proxy/tools"
 	"github.com/stretchr/testify/assert"
@@ -443,6 +444,7 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				root, exe, config = entwareTree(t)
 				writeTreeFile(t, filepath.Join(root, "etc/init.d/rc.unslung"), "", 0755)
 				writeTreeFile(t, filepath.Join(root, "etc/init.d/S99keenproxy"), "# KeenProxy Entware service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
+				writeReadyEntwarePrereqs(t, root)
 				m = newEntware(root, exe, config, "arm64", slog.Default())
 				assets = []string{"keenproxy-linux-arm64", "S99keenproxy", "install.sh", "SHA256SUMS"}
 			} else {
@@ -626,6 +628,16 @@ func openWrtTree(t *testing.T) (root, exe, config string) {
 func writeTreeFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(body), mode))
+}
+
+func writeReadyEntwarePrereqs(t *testing.T, prefix string) {
+	t.Helper()
+	writePrereqFile(t, filepath.Join(prefix, "etc/opkg.conf"), "src/gz entware http://bin.entware.net/aarch64-k3.10\ndest root /\n", 0644)
+	writePrereqFile(t, filepath.Join(prefix, "bin/openssl"), "#!/bin/sh\nexit 0\n", 0755)
+	writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho '+https'\n", 0755)
+	writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
+	writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
+	writePrereqFile(t, filepath.Join(prefix, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
 }
 
 func replaceWithSymlink(t *testing.T, path, body string, mode os.FileMode) {
@@ -860,4 +872,128 @@ func TestWorkerEnvOrdinaryInputs(t *testing.T) {
 			require.Equal(t, tc.want, workerEnv(base, tc.platform, tc.prefix), "workerEnv")
 		})
 	}
+}
+
+func TestInstallerLog(t *testing.T) {
+	t.Run("nil manager and empty dir", func(t *testing.T) {
+		var nilMgr *Manager
+		got, err := nilMgr.InstallerLog()
+		require.NoError(t, err)
+		require.Equal(t, InstallerLog{}, got)
+
+		emptyMgr := &Manager{}
+		got, err = emptyMgr.InstallerLog()
+		require.NoError(t, err)
+		require.Equal(t, InstallerLog{}, got)
+	})
+
+	t.Run("missing file returns unavailable without error", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.Equal(t, InstallerLog{Available: false, Content: ""}, got)
+	})
+
+	t.Run("normal file returns full content", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		want := "starting install\nverifying checksum\ndone\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "installer.log"), []byte(want), 0600))
+
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.True(t, got.Available)
+		require.False(t, got.Truncated)
+		require.Equal(t, want, got.Content)
+	})
+
+	t.Run("oversized file returns newline-aligned tail", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+
+		var b strings.Builder
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&b, "line-%04d: padding-payload-to-exceed-sixty-four-kibibytes\n", i)
+		}
+		require.Greater(t, b.Len(), maxInstallerLogBytes)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "installer.log"), []byte(b.String()), 0600))
+
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.True(t, got.Available)
+		require.True(t, got.Truncated)
+		require.LessOrEqual(t, len(got.Content), maxInstallerLogBytes)
+		require.True(t, strings.HasPrefix(got.Content, "line-"), "expected newline-aligned start, got prefix %q", got.Content[:min(len(got.Content), 32)])
+		require.True(t, strings.HasSuffix(got.Content, "line-1999: padding-payload-to-exceed-sixty-four-kibibytes\n"))
+		require.NotContains(t, got.Content, "line-0000:")
+	})
+
+	t.Run("oversized single line with trailing newline preserves tail", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		payload := strings.Repeat("a", maxInstallerLogBytes+1024) + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "installer.log"), []byte(payload), 0600))
+
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.True(t, got.Available)
+		require.True(t, got.Truncated)
+		require.NotEmpty(t, got.Content)
+		require.LessOrEqual(t, len(got.Content), maxInstallerLogBytes)
+		require.True(t, strings.HasSuffix(got.Content, "a\n"))
+	})
+
+	t.Run("oversized single line without trailing newline preserves tail", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		payload := strings.Repeat("b", maxInstallerLogBytes+1024)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "installer.log"), []byte(payload), 0600))
+
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.True(t, got.Available)
+		require.True(t, got.Truncated)
+		require.NotEmpty(t, got.Content)
+		require.Equal(t, maxInstallerLogBytes, len(got.Content))
+	})
+
+	t.Run("symlink is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		target := filepath.Join(dir, "secret.txt")
+		require.NoError(t, os.WriteFile(target, []byte("secret\n"), 0600))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, "installer.log")))
+
+		_, err := m.InstallerLog()
+		require.Error(t, err)
+	})
+
+	t.Run("non-regular file is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "installer.log"), 0700))
+
+		_, err := m.InstallerLog()
+		require.Error(t, err)
+	})
+
+	t.Run("sanitizes CRLF lone CR control chars and invalid UTF-8", func(t *testing.T) {
+		dir := t.TempDir()
+		m := &Manager{dir: dir}
+		raw := []byte("step 1\r\nprogress 50%\rprogress 100%\n\tindented\x00\x07\x1b[31mred\x7f\xff\xfe\n")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "installer.log"), raw, 0600))
+
+		got, err := m.InstallerLog()
+		require.NoError(t, err)
+		require.True(t, got.Available)
+		require.False(t, got.Truncated)
+		require.True(t, utf8.ValidString(got.Content))
+		require.NotContains(t, got.Content, "\r")
+		require.NotContains(t, got.Content, "\x00")
+		require.NotContains(t, got.Content, "\x07")
+		require.NotContains(t, got.Content, "\x1b")
+		require.NotContains(t, got.Content, "\x7f")
+		require.Equal(t, "step 1\nprogress 50%\nprogress 100%\n\tindented[31mred\uFFFD\n", got.Content)
+	})
 }

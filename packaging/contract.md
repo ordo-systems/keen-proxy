@@ -240,8 +240,8 @@ incompatible kernel usable.
 Keep the firmware's standard feeds available and matched to its kernel.
 Entware IPK metadata does not declare these dependencies. Before signed
 installation or migration, provide `curl`, CA certificates, `openssl-util`
-for `Packages.rsa` verification, compatible `iptables` and `iptables-restore`,
-and kernel support separately on Entware.
+for `Packages.rsa` verification, `flock`, compatible `iptables` and
+`iptables-restore`, and kernel support separately on Entware.
 
 ## Installed files and lifecycle
 

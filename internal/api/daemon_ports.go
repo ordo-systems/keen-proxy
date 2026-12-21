@@ -187,6 +187,7 @@ type demoUpdater interface {
 	DemoUpdateCheck(releaseVersion string) update.Status
 	DemoUpdateSave(releaseVersion string, prefs update.Preferences) error
 	DemoUpdateInstall(releaseVersion, target string, rollback bool, migrate *bool) error
+	DemoUpdateLog(releaseVersion string) update.InstallerLog
 }
 
 func (s *Server) isDemo() bool {

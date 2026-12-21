@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 	"github.com/ordo-systems/keen-proxy/tools"
 	"github.com/stretchr/testify/require"
@@ -42,6 +44,12 @@ func newPackageDefaultDispatchServer(t *testing.T, optOut bool) (*Server, string
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/keenproxy/config.yaml"), "mode: redirect\n", 0600)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/keenproxy"), "", 0755)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/opkg"), "", 0755)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/opkg.conf"), "src/gz entware http://bin.entware.net/aarch64-k3.10\ndest root /\n", 0644)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/openssl"), "#!/bin/sh\nexit 0\n", 0755)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/wget"), "#!/bin/sh\necho '+https'\n", 0755)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
+	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "bin/flock"), "#!/bin/sh\nexit 0\n", 0755)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/init.d/rc.unslung"), "", 0755)
 	writePackageDefaultAPIFixtureFile(t, filepath.Join(root, "etc/init.d/S99keenproxy"),
 		"# KeenProxy Entware service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
@@ -196,4 +204,80 @@ func TestPackageDefaultLinuxHTTPInstallDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateLogLinuxHTTP(t *testing.T) {
+	root := t.TempDir()
+	prefix := filepath.Join(root, "opt")
+	dir := filepath.Join(prefix, "var/lib/keenproxy/updates")
+	meta := filepath.Join(prefix, "share/keenproxy/release")
+	writeExecFile(t, meta, "current v0.5.0\nvariant full\n", 0600)
+
+	var logBuf bytes.Buffer
+	s, fake := newServer()
+	s.Token = "panel-secret-token"
+	s.Log = slog.New(slog.NewTextHandler(&logBuf, nil))
+	fake.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	fake.cfg.Connections = []model.Connection{{
+		Outbound: map[string]any{"password": "outbound-secret-password"},
+	}}
+	s.Updates = update.NewAt(meta, dir, prefix, "/bin/sh", "arm64", "entware", s.Log)
+	h := s.Handler()
+
+	// Missing installer.log returns 200 with available=false.
+	w := do(t, h, "GET", "/api/updates/log", "", "panel-secret-token", lan)
+	require.Equal(t, http.StatusOK, w.Code, "missing log: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.JSONEq(t, `{"available":false,"content":""}`, w.Body.String())
+
+	// Present installer.log is returned to a trusted-network peer (without token) with
+	// panel token, daemon secrets, and private package-feed URLs redacted while keeping
+	// normal public release URLs readable.
+	const publicURL = "https://github.com/ordo-systems/keen-proxy/releases/download/v1.2.1/SHA256SUMS"
+	logPath := filepath.Join(dir, "installer.log")
+	require.NoError(t, os.WriteFile(logPath, []byte(
+		"step 1\n"+
+			"auth=panel-secret-token pass=outbound-secret-password\n"+
+			"opkg: Downloading https://user:secretpass@private.feed.example/secret-path/Packages.gz?token=xyz\n"+
+			"opkg: Downloading https://mirror.example/Packages.gz?sig=querysecret\n"+
+			"fetching "+publicURL+"\n"+
+			"done\n",
+	), 0600))
+
+	w = do(t, h, "GET", "/api/updates/log", "", "", lan)
+	require.Equal(t, http.StatusOK, w.Code, "present log: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	var got update.InstallerLog
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.True(t, got.Available)
+	require.False(t, got.Truncated)
+	for _, secret := range []string{
+		"panel-secret-token",
+		"outbound-secret-password",
+		"user",
+		"secretpass",
+		"private.feed.example",
+		"secret-path",
+		"xyz",
+		"querysecret",
+	} {
+		require.NotContains(t, got.Content, secret)
+		require.NotContains(t, w.Body.String(), secret)
+	}
+	require.Contains(t, got.Content, publicURL)
+	require.Contains(t, got.Content, "step 1\n")
+	require.Contains(t, got.Content, "done\n")
+
+	// Symlink installer.log returns generic 500 without leaking filesystem paths.
+	require.NoError(t, os.Remove(logPath))
+	secretTarget := filepath.Join(root, "private-target.txt")
+	require.NoError(t, os.WriteFile(secretTarget, []byte("should not read\n"), 0600))
+	require.NoError(t, os.Symlink(secretTarget, logPath))
+
+	w = do(t, h, "GET", "/api/updates/log", "", "panel-secret-token", lan)
+	require.Equal(t, http.StatusInternalServerError, w.Code, "symlink log: %s", w.Body)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.Contains(t, w.Body.String(), "could not read installer log")
+	require.NotContains(t, w.Body.String(), logPath)
+	require.NotContains(t, w.Body.String(), secretTarget)
 }

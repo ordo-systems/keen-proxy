@@ -16,7 +16,7 @@
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership). Для подписанных пакетов выполните `opkg update && opkg install openssl-util` из доверенного репозитория Entware. Если нет совместимых `iptables` и `iptables-restore`, выполните `opkg install iptables` и проверьте [требования к межсетевому экрану](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#package-feeds). Временная установка без пакета по умолчанию не требует `openssl-util` для проверки пакетов и не сохраняет отказ от перехода. Явный `--raw` сохраняет отказ.
+Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership). Для подписанных пакетов выполните `opkg update && opkg install openssl-util flock` из доверенного репозитория Entware. Если нет совместимых `iptables` и `iptables-restore`, выполните `opkg install iptables` и проверьте [требования к межсетевому экрану](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#package-feeds). Временная установка без пакета по умолчанию не требует `openssl-util` для проверки пакетов и не сохраняет отказ от перехода. Явный `--raw` сохраняет отказ.
 
 Запустите bootstrap из `main`. По умолчанию он выбирает последний опубликованный стабильный релиз.
 

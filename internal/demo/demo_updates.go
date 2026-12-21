@@ -24,17 +24,18 @@ func (e *demoUpdateError) HTTPStatus() int { return e.status }
 // static browser demo: initial raw installation, rollback target, and the
 // migration preference state machine without disk or network effects.
 type demoUpdates struct {
-	mu         sync.Mutex
-	planned    string
-	current    string
-	previous   string
-	managed    bool
-	migrating  bool
-	prefs      update.Preferences
-	job        *update.Job
-	completeAt time.Time
-	checkedAt  time.Time
-	now        func() time.Time
+	mu           sync.Mutex
+	planned      string
+	current      string
+	previous     string
+	managed      bool
+	migrating    bool
+	logMigrating bool
+	prefs        update.Preferences
+	job          *update.Job
+	completeAt   time.Time
+	checkedAt    time.Time
+	now          func() time.Time
 }
 
 // SetUpdateClock overrides the time source used by simulated update schedules and jobs.
@@ -86,6 +87,11 @@ func (d *Demo) DemoUpdateSave(releaseVersion string, prefs update.Preferences) e
 // DemoUpdateInstall starts a simulated update, rollback, or package migration job.
 func (d *Demo) DemoUpdateInstall(releaseVersion, target string, rollback bool, migrate *bool) error {
 	return d.demoUpdates(releaseVersion).install(target, rollback, migrate)
+}
+
+// DemoUpdateLog returns a synthetic installer log after a simulated update or rollback has started.
+func (d *Demo) DemoUpdateLog(releaseVersion string) update.InstallerLog {
+	return d.demoUpdates(releaseVersion).installerLog()
 }
 
 func newDemoUpdates(releaseVersion string, now func() time.Time) *demoUpdates {
@@ -178,6 +184,7 @@ func validDemoTime(value string) bool {
 func (u *demoUpdates) beginLocked(target string, now time.Time, migrate bool) {
 	u.job = &update.Job{State: "running", Target: target}
 	u.migrating = migrate
+	u.logMigrating = migrate
 	u.completeAt = now.Add(demoInstallDelay)
 }
 
@@ -299,4 +306,31 @@ func (u *demoUpdates) install(target string, rollback bool, migrate *bool) error
 	}
 	u.beginLocked(target, now, migrating)
 	return nil
+}
+
+func (u *demoUpdates) installerLog() update.InstallerLog {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.advanceLocked(u.now())
+	if u.job == nil {
+		return update.InstallerLog{}
+	}
+	lines := []string{
+		fmt.Sprintf("keenproxy-installer: target %s (demo)", u.job.Target),
+		"keenproxy-installer: verifying release checksums",
+	}
+	if u.logMigrating {
+		lines = append(lines, "keenproxy-installer: installing package via opkg")
+	} else {
+		lines = append(lines, "keenproxy-installer: extracting binary")
+	}
+	if u.job.State == "running" {
+		lines = append(lines, "keenproxy-installer: applying update...")
+	} else {
+		lines = append(lines, "keenproxy-installer: restarting keenproxy service", "keenproxy-installer: update complete")
+	}
+	return update.InstallerLog{
+		Available: true,
+		Content:   strings.Join(lines, "\n") + "\n",
+	}
 }

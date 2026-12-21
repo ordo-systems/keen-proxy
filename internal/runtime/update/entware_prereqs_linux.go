@@ -23,6 +23,7 @@ import (
 const (
 	wgetVersionTimeout    = 2 * time.Second
 	wgetVersionMaxOutput  = 8 * 1024
+	busyboxListMaxOutput  = 64 * 1024
 	opkgMaxConfigBytes    = 256 * 1024
 	opkgScanMaxLineBytes  = 4 * 1024
 	opkgScanTailOverlap   = 64
@@ -32,7 +33,7 @@ const (
 
 // entwarePrereqPackages is the fixed allowlist of Entware packages checked and
 // installed for package-based updates.
-var entwarePrereqPackages = [...]string{"openssl-util", "wget-ssl", "ca-bundle", "curl"}
+var entwarePrereqPackages = [...]string{"openssl-util", "wget-ssl", "ca-bundle", "curl", "flock"}
 
 // Per-phase opkg timeouts and graceful shutdown window. Kept as package vars so
 // unit tests can exercise timeout and signal escalation paths deterministically.
@@ -252,6 +253,8 @@ func (m *Manager) probeEntwarePrereq(ctx context.Context, name string) bool {
 		return err == nil && info.Mode().IsRegular() && info.Size() > 0
 	case "curl":
 		return statExecutableFile(filepath.Join(m.prefix, "bin/curl"))
+	case "flock":
+		return probeFlock(ctx, m.prefix)
 	default:
 		return false
 	}
@@ -290,6 +293,54 @@ func probeWgetSSL(ctx context.Context, path string) bool {
 		return false
 	}
 	return strings.Contains(out.buf.String(), "+https")
+}
+
+func flockSearchDirs(prefix string) []string {
+	dirs := []string{
+		filepath.Join(prefix, "bin"),
+		filepath.Join(prefix, "sbin"),
+	}
+	if filepath.Clean(prefix) == "/opt" {
+		dirs = append(dirs, "/usr/bin", "/usr/sbin", "/bin", "/sbin")
+	}
+	return dirs
+}
+
+func probeFlock(ctx context.Context, prefix string) bool {
+	dirs := flockSearchDirs(prefix)
+	for _, dir := range dirs {
+		if statExecutableFile(filepath.Join(dir, "flock")) {
+			return true
+		}
+	}
+	for _, dir := range dirs {
+		busybox := filepath.Join(dir, "busybox")
+		if statExecutableFile(busybox) {
+			return probeBusyBoxFlock(ctx, busybox)
+		}
+	}
+	return false
+}
+
+func probeBusyBoxFlock(ctx context.Context, busybox string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, wgetVersionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, busybox, "--list")
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.Stdin = nil
+	configureProcessGroup(cmd)
+	out := &limitedBuffer{limit: busyboxListMaxOutput}
+	cmd.Stdout = out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out.buf.String(), "\n") {
+		if strings.TrimSpace(line) == "flock" {
+			return true
+		}
+	}
+	return false
 }
 
 func scanEntwareOpkgConfig(prefix string) ([]string, bool) {

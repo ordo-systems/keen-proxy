@@ -6,7 +6,7 @@ Follow a laptop opening `shop.example`. Finding the site's IP address and choosi
 
 If the laptop needs a fresh lookup and sends ordinary IPv4 DNS on port 53 through a configured LAN interface, the router redirects the query to KeenProxy. That can happen even if the laptop picked a public DNS server or its client policy is **Not included**. A configured DNS source exception skips this redirect for that device's port 53 queries.
 
-KeenProxy checks whether to block the name, then asks an upstream resolver if needed. The resolver can be reached directly or through an eligible connection, according to [DNS settings](dns.html). Encrypted DNS upstreams protect the leg **from the router to the resolver**; they do not encrypt an ordinary lookup between the laptop and the router.
+KeenProxy checks whether to block the name, then asks an upstream resolver if needed. The resolver can be reached directly or through an eligible connection, according to [DNS settings](dns.html). Encrypted DNS upstreams protect the leg **from the router to the resolver**; they do not encrypt an ordinary lookup between the laptop and the router. If encrypted direct fallback is enabled, you can also separately opt into an unencrypted UDP DNS fallback (`dns.udp_fallback`) used only when both encrypted paths fail at the transport level.
 
 ```text
 DNS: laptop -> KeenProxy DNS -> upstream resolver
@@ -20,7 +20,9 @@ Web: laptop -> router firewall -> KeenProxy routing -> Direct or selected connec
 
 ## 2. The browser connects to the returned address
 
-On the ordinary setup, the firewall hands eligible IPv4 TCP from participating devices to KeenProxy. If the connection exposes a hostname, KeenProxy can match it without changing the original destination. For HTTPS that name can come from TLS SNI, the server name sent when a secure connection starts. If there is no readable name, KeenProxy can use addresses it learned from DNS for a matching domain rule. It does not retry by learned IP just because the visible name did not match.
+On the ordinary setup, the firewall hands eligible IPv4 TCP from participating devices to KeenProxy across a range of local TCP REDIRECT ports (`7901–7932` by default, from `intercept.tcp_port` through `base + 31`) in both REDIRECT and TPROXY modes; TPROXY adds UDP interception on `intercept.udp_port` (`7902` by default). On OpenWrt with the optional native nftables backend, KeenProxy installs its IPv4 hooks in `ip keenproxy` after firewall4 destination NAT (prerouting `-99` for `dns`, `-98` for `tcp_redirect`, `-97` for `udp_tproxy`) and before firewall4 filter rules (`-6` for `dns_guard_forward`, `-5` for `quic_guard` and `dns_guard_input`).
+
+If the connection exposes a hostname, KeenProxy can match it without changing the original destination. For HTTPS that name can come from TLS SNI, the server name sent when a secure connection starts. If there is no readable name, KeenProxy can use addresses it learned from DNS for a matching domain rule. It does not retry by learned IP just because the visible name did not match.
 
 This distinction matters on shared hosting: several sites can use the same address. A stale DNS answer or a lookup outside KeenProxy can leave it without a usable mapping. Encrypted Client Hello (ECH) can hide the real name while exposing a different outer name, which also prevents matching by learned IP. On supported setups, [FakeIP](dns.html) instead gives eligible clients a synthetic address for selected exact names so KeenProxy can recover the name when they connect.
 
@@ -36,10 +38,10 @@ Suppose your laptop is on **Split**, `shop.example` is in a **Direct** group, an
 
 ## Exceptions you can notice
 
-- **Local traffic and IPv6:** traffic switched within the LAN may never reach the router's interception rules. KeenProxy's IPv4 interception does not cover IPv6, even in Full tunnel.
-- **UDP and QUIC:** REDIRECT does not capture ordinary application UDP; TPROXY adds interception for eligible IPv4 UDP. Forwarded UDP/443 from participating clients is rejected in both modes, except for router port forwards. Browsers can often retry over TCP; some applications may fail instead.
+- **Local traffic, native routing exceptions, and IPv6:** traffic switched within the LAN may never reach the router's interception rules. [Native routing exceptions](settings.html) (`interception_bypass`) also skip the KeenProxy engine and its application routing or block rules so the router handles forwarding and NAT natively. KeenProxy's IPv4 interception does not cover IPv6, even in Full tunnel.
+- **UDP, QUIC, and Direct source binding:** REDIRECT does not capture ordinary application UDP; TPROXY adds interception for eligible IPv4 UDP. Forwarded UDP/443 from participating clients is rejected in both modes, except for router port forwards. Browsers can often retry over TCP; some applications may fail instead. A [Direct source address binding](clients.html) applies to intercepted traffic routed **Direct** by the engine (not to bypassed traffic) and switches the shared TPROXY UDP listener to per-destination session grouping for all TPROXY traffic, which can use more memory and affect UDP hole punching.
 - **Browser DNS and cached answers:** browser DNS over HTTPS can bypass KeenProxy's DNS filters. A cached answer can also mean there is no new DNS query to see. Neither tells you by itself which way the later web connection went.
-- **An unavailable tunnel:** a connection can switch to a configured [fallback](failover.html). Direct is not an implicit backup for a tunnel, and DNS has its own failure setting. If KeenProxy stops normally, interception is removed and the router resumes its usual forwarding.
+- **An unavailable tunnel:** a connection can switch to a configured [fallback](failover.html). If KeenProxy cannot confirm a selector switch, the panel marks the exit as unconfirmed (`selector did not switch` in **Logs → System**) and retries alignment on subsequent probes. Direct is not an implicit backup for a tunnel, and DNS has its own failure setting. If KeenProxy stops normally, interception is removed and the router resumes its usual forwarding.
 
 ## Check one visit
 

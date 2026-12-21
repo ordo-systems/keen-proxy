@@ -1,6 +1,6 @@
 # Subscriptions
 
-Use a subscription when your provider gives you a feed of servers and keeps that list up to date. In a rule, select the subscription as the exit; KeenProxy picks a server from it according to your settings.
+Use a subscription when your provider gives you a feed of servers and keeps that list up to date. In a rule, client policy, DNS route, or IP-database download route (**Download through**, `geoip.download_via`), select the subscription itself; KeenProxy picks a server from it according to your settings. Before rolling back a raw installation to `v1.2.0`, switch `geoip.download_via` back to **Direct** or a standalone connection and **Apply**, because `v1.2.0` rejects subscription IDs there.
 
 For an installed preset, choose **Open rule**, select the subscription and pick a specific server. If it disappears or is disabled, matching traffic is blocked. Choose **Whole subscription** and apply to use the feed's selection again.
 
@@ -10,10 +10,10 @@ For an installed preset, choose **Open rule**, select the subscription and pick 
 
 Open **Connections → Subscriptions → Add subscription**. Paste your provider's feed URL and, if you want to check its format first, choose **Preview**. Choose **Save**, review the shared draft, then choose **Apply**. Wait for the first list to be downloaded and activated. The browser demo shows a sample list and cannot fetch your feed.
 
-If your provider specifies a **User-Agent**, enter it before previewing. Once applied, it is used for manual and scheduled refreshes of this feed. To restore the default `KeenProxy` value, clear the field, save, and apply. Do not enter secrets in this field.
+If your provider specifies a **User-Agent**, enter it before previewing. Once applied, it is used for manual and scheduled refreshes of this feed. To restore the default `KeenProxy` value, clear the field, save, and apply. Do not enter secrets in this field. In YAML/JSON (`user_agent`), leading and trailing ASCII spaces are trimmed, the result must be at most 512 bytes (not characters), and ASCII control characters (including tabs and line breaks) are rejected.
 
 - **Automatic · best ping** compares periodic HTTP probe results and can switch new flows to a responding server. This is not ICMP ping, and it does not always switch to a server that's just slightly faster.
-- **Manual** pins the primary you select on the card. Optionally choose **Add backup** for other servers, order them with ↑ and ↓, then **Apply**. After sustained probe failures, the first responsive backup takes over. Switching off the primary or losing it without a clear replacement still blocks traffic until you choose another primary or mode and apply.
+- **Manual** pins the primary you select on the card. Optionally choose **Add backup** for other servers, order them with ↑ and ↓ (`manual_backups` in YAML), then **Apply**. After sustained probe failures, the first responsive backup takes over. A refresh drops unmatched backups and never adds new ones automatically. Disabling the primary blocks the route while keeping the backup list; losing the primary without a clear replacement blocks the route and clears all backups (switching to automatic mode also clears the backup order). Before downgrading to a release without `manual_backups`, remove all backups and apply.
 - **Auto-update** controls later downloads, not the first fetch. For a manual download, apply or discard pending edits, then choose **Refresh**. A downloaded list can wait until connections are idle. **Apply now** on a pending list can interrupt traffic; use it only if that is acceptable.
 
 ## Example: route one work site through a provider feed

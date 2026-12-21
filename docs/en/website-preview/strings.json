@@ -74,7 +74,8 @@
     "panel": "Web panel",
     "maintenance": "Maintenance",
     "help": "Troubleshooting",
-    "reference": "Reference"
+    "reference": "Reference",
+    "technical": "Technical reference"
   },
   "step": "Step",
   "toc": "On this page",
@@ -91,5 +92,5 @@
   "open_image": "Open full-size image",
   "source": "Source on GitHub",
   "license": "GPL-3.0-only",
-  "preview": "Website preview"
+  "preview": "Documentation"
 }

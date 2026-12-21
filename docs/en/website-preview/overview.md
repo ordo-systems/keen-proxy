@@ -6,10 +6,10 @@ Start here when you want to know whether KeenProxy is running, which connections
 
 ![Overview with resource usage, a traffic chart and sample connections](../assets/screenshots/en-overview.png)
 
-- **Routing is running** means the interception firewall is reported active. It does not mean every device participates or every tunnel works. **Needs attention** opens [Diagnostics](diagnostics.html). On Keenetic, a separate module warning can point to missing kernel support for TPROXY or managed updates.
+- **Routing is running** means the interception firewall is reported active. It does not mean every device participates or every tunnel works. **Needs attention** opens [Diagnostics](diagnostics.html). On Keenetic, a separate module warning can point to missing kernel support for TPROXY or managed updates. On OpenWrt, native nftables interception is optional; the default is iptables.
 - The CPU and RAM row covers the whole router. The **KeenProxy** row shows the process's share of router CPU time and its resident memory. If the router is busy but KeenProxy usage is low, look at the router as a whole before changing KeenProxy settings.
 - **Traffic through configured connections** combines observed traffic for those connections, excluding **Direct** and **Block**. A quiet graph can mean no one is using the tunnels. It is not a view of all router traffic or a leak test.
-- Select a connection to see its periodic checks and **Active connections** count. These checks use HTTP, not ICMP ping. A good result does not verify HTTPS, transfer, or the route taken by your device. A release notice takes you to [Updates](updates.html).
+- Select a connection to see its periodic checks and **Active connections** count. These checks use HTTP, not ICMP ping. A good result does not verify HTTPS, transfer, or the route taken by your device. A release notice takes you to [Updates](updates.html), where supported raw and package-managed installations handle upgrades (package installations do not offer panel rollback).
 
 ## Example: the tunnel looks idle after a rule change
 

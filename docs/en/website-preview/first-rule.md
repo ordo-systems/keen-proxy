@@ -30,7 +30,7 @@ A group contains the destinations to match and tells KeenProxy which connection 
 
 1. In **Connections → Clients**, expand the laptop's subnet. Use the laptop's current IPv4 address (its local network address) or MAC address (the identifier its network adapter is using on this network) to identify its row. If it is missing, reconnect it to the LAN and use **Refresh devices and LANs**.
 2. In the **laptop's row**, choose **Split** and turn on participation. Do not turn on the subnet. **Split** uses the rule groups; **Full tunnel** uses the selected default connection instead.
-3. Before applying, check whether any other devices already use **Split**, including through a subnet policy. A new group can affect them even if you leave their settings unchanged. For a one-laptop test, proceed only if no other device uses Split. Review any other pending edits, then choose **Apply**: it activates the entire shared draft, including edits from other screens.
+3. Before applying, check whether any other devices already use **Split**, including through a subnet policy. A new group can affect them even if you leave their settings unchanged. For a one-laptop test, proceed only if no other device uses Split. Choose **Review changes** next to **Apply** to inspect pending additions, edits, and removals across all screens, then choose **Apply**: it activates the entire shared draft, including edits from other screens.
 
 ![Client policies and participation switches in the browser demo](../assets/screenshots/en-clients.png)
 

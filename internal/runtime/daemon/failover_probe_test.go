@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +19,62 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFailoverPickPriorityRegression(t *testing.T) {
+	const downAfter, upAfter = 30 * time.Second, time.Minute
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	ready := &health{known: true, ok: true, since: now.Add(-upAfter)}
+	warming := &health{known: true, ok: true, since: now.Add(-upAfter + time.Nanosecond)}
+	down := &health{known: true, since: now.Add(-downAfter)}
+	failing := &health{known: true, since: now.Add(-downAfter + time.Nanosecond)}
+	unknown := &health{known: true, ok: true, unknown: true, since: now.Add(-time.Hour)}
+	for _, tt := range []struct {
+		name  string
+		chain []string
+		cur   string
+		hs    map[string]*health
+		want  string
+	}{
+		{"empty chain blocks", nil, "active", nil, model.TargetBlock},
+		{"removed active starts at first member", []string{"a", "b"}, "removed", map[string]*health{"b": ready}, "a"},
+		{"removed active tests the default for failure", []string{"a", "b"}, "removed", map[string]*health{"a": down, "b": warming}, "b"},
+		{"one nanosecond before down threshold", []string{"a", "b"}, "a", map[string]*health{"a": failing, "b": ready}, "a"},
+		{"first responsive wins at down threshold", []string{"a", "b", "c"}, "a", map[string]*health{"a": down, "b": warming, "c": ready}, "b"},
+		{"unknown success is not responsive", []string{"a", "b", "c"}, "a", map[string]*health{"a": down, "b": unknown}, "a"},
+		{"first recovered wins at up threshold", []string{"a", "b", "c"}, "c", map[string]*health{"a": ready, "b": ready}, "a"},
+		{"keep waiting one nanosecond before up threshold", []string{"a", "b"}, "b", map[string]*health{"a": warming}, "b"},
+		{"lower priority cannot preempt", []string{"a", "b", "c"}, "b", map[string]*health{"c": ready}, "b"},
+		{"direct can preempt without a health sample", []string{model.TargetDirect, "b"}, "b", nil, model.TargetDirect},
+		{"direct remains usable despite a failure record", []string{"a", model.TargetDirect}, model.TargetDirect, map[string]*health{"a": warming, model.TargetDirect: down}, model.TargetDirect},
+		{"last matching active position defines priority prefix", []string{"a", "b", "a"}, "a", map[string]*health{"b": ready}, "b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, pick(tt.chain, tt.cur, tt.hs, now, downAfter, upAfter), "selected")
+		})
+	}
+}
+
+func TestFailoverProbeAdmissionRegression(t *testing.T) {
+	// No engine, resolver, or socket is started. An intentionally stale target
+	// distinguishes the connection-admission error from a DNS diagnostic.
+	d := &Daemon{failover: failoverRuntime{probeTargetGeneration: 2}}
+	target := probeTarget{rawURL: "http://probe.invalid/", host: "probe.invalid", generation: 1}
+	d.live.Store(&model.Config{
+		Connections: []model.Connection{
+			{ID: "offline"},
+			{ID: "disabled", Disabled: true},
+			{ID: "paused", Subscription: "feed"},
+		},
+		Subscriptions: []model.Subscription{{ID: "feed", Disabled: true}},
+	})
+	for _, id := range []string{"offline", "disabled", "paused", "not-configured"} {
+		t.Run(id, func(t *testing.T) {
+			latency, err := d.probeTarget(context.Background(), id, target)
+			require.Zero(t, latency, "rejected probe should report no latency")
+			require.EqualError(t, err, "connection is not running", "rejected probe")
+		})
+	}
+}
 
 func TestFailoverProbeResolutionAdmission(t *testing.T) {
 	const host = "PrObE.invalid"
@@ -369,6 +426,153 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 			}
 			assert.Equal(t, tc.ids, input, "recovery members alias probed IDs")
 			assert.Equal(t, order, d.failover.chainsLocked()[0].Chain, "recovery members alias configured order")
+		})
+	}
+}
+
+func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
+	const timeout = time.Minute
+	const literalURL = "http://192.0.2.41/probe"
+	ids := []string{"backup", "unconfigured", "primary"}
+
+	t.Run("no_members_skip_target_resolution", func(t *testing.T) {
+		retained := probeAddress{name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41")}
+		d := &Daemon{failover: failoverRuntime{probeAddr: retained}}
+		got := d.probeAllWithTimeouts(t.Context(), nil, literalURL, 0, timeout, timeout)
+		require.NotNil(t, got, "empty cycle: want a nonnil empty map")
+		require.Empty(t, got, "empty cycle: want a nonnil empty map")
+		require.Equal(t, retained, d.failover.probeAddr, "empty cycle: want untouched address")
+	})
+
+	for _, tt := range []struct {
+		name, url, want string
+	}{
+		{"malformed_url_is_a_known_error_for_every_member", "not-a-url", "expected an http:// or https:// URL with a host"},
+		{"literal_target_collects_each_offline_member", literalURL, "connection is not running"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &Daemon{}
+			got := d.probeAllWithTimeouts(t.Context(), ids, tt.url, 0, timeout, timeout)
+			require.Len(t, got, len(ids), "results=%v; want one result for each of %v", got, ids)
+			for _, id := range ids {
+				r := got[id]
+				assert.EqualError(t, r.err, tt.want, "%s: result=%+v", id, r)
+				assert.False(t, r.unknown, "%s: result=%+v", id, r)
+				assert.Zero(t, r.latency, "%s: result=%+v", id, r)
+				assert.Equal(t, recoveryNone, r.recovery, "%s: result=%+v", id, r)
+			}
+		})
+	}
+
+	cancelCause := errors.New("fixture cycle canceled")
+	for _, tt := range []struct {
+		name, wantCause string
+		cancel          bool
+	}{
+		{"active_cycle_records_recovery_for_eligible_members", "protected DNS returned SERVFAIL", false},
+		{"canceled_cycle_keeps_unknown_without_recovery", "fixture cycle canceled", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// No listeners, upstreams or fallback: protected resolution fails in memory.
+			dns := dnsfront.New(dnsfront.Config{})
+			t.Cleanup(func() { _ = dns.Close() })
+			cfg := &model.Config{
+				DNS:         model.DNS{Route: "connection", Connection: "primary"},
+				Connections: []model.Connection{{ID: "primary"}, {ID: "backup"}},
+			}
+			retained := probeAddress{
+				name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41"), resolver: dns, expires: time.Unix(1, 0),
+			}
+			d := &Daemon{
+				cfg:                 cfg,
+				interceptionRuntime: interceptionRuntime{dns: dns},
+				failover: failoverRuntime{
+					probeAddr: retained,
+					chains:    []compile.FailoverChain{{ID: "primary", Chain: []string{"primary", "backup"}}},
+				},
+			}
+			d.live.Store(cfg) // Configured members, but the engine is not running.
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			if tt.cancel {
+				cancel(cancelCause)
+			}
+			input := slices.Clone(ids)
+			got := d.probeAllWithTimeouts(ctx, input, "http://probe.invalid/probe", 0, timeout, timeout)
+			require.Len(t, got, len(ids), "results=%v; want all IDs", got)
+			require.Equal(t, ids, input, "probeAllWithTimeouts mutated input")
+			require.Equal(t, retained, d.failover.probeAddr, "probeAllWithTimeouts changed retained address")
+			for _, id := range ids {
+				r := got[id]
+				wantRecovery := recoveryNone
+				if !tt.cancel && (id == "primary" || id == "backup") {
+					wantRecovery = recoveryFailed
+				}
+				assertProbeResolutionCause(t, r.err, "probe.invalid", tt.wantCause)
+				assert.True(t, r.unknown, "%s: result=%+v", id, r)
+				assert.Zero(t, r.latency, "%s: result=%+v", id, r)
+				assert.Equal(t, wantRecovery, r.recovery, "%s: result=%+v", id, r)
+				if tt.cancel {
+					assert.ErrorIs(t, r.err, cancelCause, "%s: result=%+v", id, r)
+				}
+			}
+		})
+	}
+}
+
+func TestProbeAnswerIPRegression(t *testing.T) {
+	const root = "probe.invalid."
+	const end = "end.probe.invalid."
+	q := dns.Question{Name: root, Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	alias := func(from, to string, ttl uint32) *dns.CNAME {
+		return &dns.CNAME{Hdr: dns.RR_Header{Name: from, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: ttl}, Target: to}
+	}
+	addr := func(owner string, class uint16, ttl uint32, last byte) *dns.A {
+		return &dns.A{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeA, Class: class, Ttl: ttl}, A: net.IPv4(192, 0, 2, last)}
+	}
+	chain := func(hops int) []dns.RR {
+		records := make([]dns.RR, 0, hops+1)
+		name := root
+		for i := 1; i <= hops; i++ {
+			next := fmt.Sprintf("hop-%d.probe.invalid.", i)
+			records = append(records, alias(name, next, 60))
+			name = next
+		}
+		return append(records, addr(name, dns.ClassINET, 10, 30))
+	}
+	for _, tt := range []struct {
+		name string
+		rr   []dns.RR
+		want netip.Addr
+		ttl  uint32
+	}{
+		{
+			name: "first_address_wins_but_later_matching_A_limits_TTL",
+			rr: []dns.RR{
+				addr("other.invalid.", dns.ClassINET, 0, 99),
+				addr(end, dns.ClassCHAOS, 0, 98),
+				addr("END.Probe.Invalid.", dns.ClassINET, 90, 21),
+				addr(end, dns.ClassINET, 15, 20),
+				alias(root, end, 30),
+			},
+			want: netip.MustParseAddr("192.0.2.21"), ttl: 15,
+		},
+		{
+			name: "opposite_address_order_and_short_alias",
+			rr:   []dns.RR{addr(end, dns.ClassINET, 15, 20), addr(end, dns.ClassINET, 90, 21), alias(root, end, 5)},
+			want: netip.MustParseAddr("192.0.2.20"), ttl: 5,
+		},
+		{
+			name: "last_permitted_owner_is_resolved",
+			rr:   chain(15), want: netip.MustParseAddr("192.0.2.30"), ttl: 10,
+		},
+		{name: "terminal_address_beyond_owner_limit_is_not_used", rr: chain(16)},
+		{name: "alias_cycle_returns_no_address_or_lifetime", rr: []dns.RR{alias(root, end, 30), alias(end, root, 40)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ttl := probeAnswerIP(q, tt.rr)
+			assert.Equal(t, tt.want, got, "probeAnswerIP address")
+			assert.Equal(t, tt.ttl, ttl, "probeAnswerIP TTL")
 		})
 	}
 }

@@ -4,19 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"maps"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/require"
+	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
@@ -526,4 +531,673 @@ func TestDevicesProjectPinnedNDMSPolicyWithoutNeighbor(t *testing.T) {
 	require.NotContains(t, string(raw), `"online"`, "observed row must omit online")
 	require.NotContains(t, got, manualMAC, "explicit override must not gain a synthetic row")
 	require.NotContains(t, got, unknownMAC, "MAC outside the accepted overlay must not gain a synthetic row")
+}
+
+func TestNDMSCandidateProjection(t *testing.T) {
+	const (
+		first      = "02:00:00:00:00:01"
+		off        = "02:00:00:00:00:02"
+		unassigned = "02:00:00:00:00:03"
+		foreign    = "02:00:00:00:00:04"
+	)
+	catalog := []NDMSPolicy{{ID: "reserve"}, {ID: "foreign"}, {ID: "split"}, {ID: "off"}}
+	accepted := ndmsRouting{
+		profiles: map[string]bool{"split": true, "off": false, "reserve": false},
+		hosts:    map[string]string{first: "split", off: "off", unassigned: "", foreign: "foreign"},
+		members:  map[string]string{first: "split", off: "", unassigned: "", foreign: ""},
+	}
+	latestHosts := map[string]string{first: "split", off: "reserve", unassigned: "", foreign: "foreign"}
+	for _, tc := range []struct {
+		name                                 string
+		arrange                              func(*ndmsState, *model.Config)
+		want                                 ndmsRouting
+		changed                              bool
+		profilesFrom, hostsFrom, membersFrom string
+		status, reason                       string
+	}{
+		{
+			name:    "unconfigured ignores cached state",
+			arrange: func(_ *ndmsState, cfg *model.Config) { cfg.NDMSProfiles = nil },
+			status:  "ready",
+		},
+		{
+			name: "unavailable platform without an overlay",
+			arrange: func(s *ndmsState, _ *model.Config) {
+				s.latest, s.accepted = ndmsSnapshot{}, ndmsRouting{}
+			},
+			status: "unsupported", reason: "platform",
+		},
+		{
+			name:    "first complete snapshot",
+			arrange: func(s *ndmsState, _ *model.Config) { s.accepted = ndmsRouting{} },
+			want:    ndmsRouting{profiles: accepted.profiles, hosts: latestHosts, members: accepted.members},
+			changed: true, hostsFrom: "latest",
+			status: "stale", reason: "read",
+		},
+		{
+			name: "legacy selection still participates",
+			arrange: func(s *ndmsState, cfg *model.Config) {
+				s.accepted = ndmsRouting{}
+				cfg.NDMSProfiles, cfg.NDMSPolicy, cfg.Groups = nil, "split", nil
+			},
+			want:    ndmsRouting{profiles: map[string]bool{"split": true}, hosts: latestHosts, members: accepted.members},
+			changed: true, hostsFrom: "latest",
+			status: "stale", reason: "read",
+		},
+		{
+			name:    "complete empty host table drops old members",
+			arrange: func(s *ndmsState, _ *model.Config) { s.latest.hosts = nil },
+			want:    ndmsRouting{profiles: accepted.profiles, members: map[string]string{}},
+			changed: true, profilesFrom: "accepted",
+			status: "stale", reason: "read",
+		},
+		{
+			name:         "reordered profiles preserve projection and refresh raw Off assignments",
+			arrange:      func(_ *ndmsState, cfg *model.Config) { slices.Reverse(cfg.NDMSProfiles) },
+			want:         ndmsRouting{profiles: accepted.profiles, hosts: latestHosts, members: accepted.members},
+			profilesFrom: "accepted", hostsFrom: "latest", membersFrom: "accepted",
+			status: "ready",
+		},
+		{
+			name: "host moves while configured profiles stay the same",
+			arrange: func(s *ndmsState, _ *model.Config) {
+				s.latest.hosts[first] = "off"
+			},
+			want: ndmsRouting{
+				profiles: accepted.profiles,
+				hosts:    map[string]string{first: "off", off: "reserve", unassigned: "", foreign: "foreign"},
+				members:  map[string]string{first: "", off: "", unassigned: "", foreign: ""},
+			},
+			changed: true, profilesFrom: "accepted", hostsFrom: "latest",
+			status: "stale", reason: "read",
+		},
+		{
+			name:    "newly enabled profile uses the complete snapshot",
+			arrange: func(_ *ndmsState, cfg *model.Config) { cfg.NDMSProfiles[2].AllGroups = true },
+			want: ndmsRouting{
+				profiles: map[string]bool{"split": true, "off": false, "reserve": true},
+				hosts:    latestHosts,
+				members:  map[string]string{first: "split", off: "reserve", unassigned: "", foreign: ""},
+			},
+			changed: true, hostsFrom: "latest",
+			status: "ready",
+		},
+		{
+			name:    "failed poll with no projection change retains the accepted overlay",
+			arrange: func(s *ndmsState, _ *model.Config) { s.reason = "read" },
+			want:    accepted, profilesFrom: "accepted", hostsFrom: "accepted", membersFrom: "accepted",
+			status: "stale", reason: "read",
+		},
+		{
+			name: "missing catalog entry reprojects the accepted assignments for the same IDs",
+			arrange: func(s *ndmsState, cfg *model.Config) {
+				s.latest.policies = s.latest.policies[:3]
+				cfg.NDMSProfiles[1].AllGroups = true
+			},
+			want: ndmsRouting{
+				profiles: map[string]bool{"split": true, "off": true, "reserve": false},
+				hosts:    accepted.hosts,
+				members:  map[string]string{first: "split", off: "off", unassigned: "", foreign: ""},
+			},
+			changed: true, hostsFrom: "accepted",
+			status: "stale", reason: "policy_missing",
+		},
+		{
+			name: "failed poll reprojects inheritance without dropping explicitly unmapped hosts",
+			arrange: func(s *ndmsState, cfg *model.Config) {
+				s.reason = "read"
+				cfg.NDMSInheritUnassigned = true
+			},
+			want: ndmsRouting{
+				profiles: accepted.profiles, hosts: accepted.hosts, inheritUnassigned: true,
+				members: map[string]string{first: "split", off: "", foreign: ""},
+			},
+			changed: true, hostsFrom: "accepted",
+			status: "stale", reason: "read",
+		},
+		{
+			name: "failed poll cannot reuse an overlay for different IDs",
+			arrange: func(s *ndmsState, cfg *model.Config) {
+				s.reason = "read"
+				cfg.NDMSProfiles[1].ID = "other"
+			},
+			status: "stale", reason: "read",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{
+				NDMSProfiles: []model.NDMSProfile{{ID: "split"}, {ID: "off"}, {ID: "reserve"}},
+				Groups:       []model.Group{{Disabled: true, NDMSProfiles: []string{"split"}}},
+			}
+			d := &Daemon{
+				cfg: cfg,
+				deviceRuntime: deviceRuntime{
+					ndms: ndmsState{
+						accepted: ndmsRouting{
+							profiles: maps.Clone(accepted.profiles), hosts: maps.Clone(accepted.hosts), members: maps.Clone(accepted.members),
+						},
+						latest: ndmsSnapshot{policies: slices.Clone(catalog), hosts: maps.Clone(latestHosts)},
+					},
+				},
+			}
+			tc.arrange(&d.ndms, cfg)
+			before := ndmsState{
+				reason: d.ndms.reason,
+				accepted: ndmsRouting{
+					profiles:          maps.Clone(d.ndms.accepted.profiles),
+					hosts:             maps.Clone(d.ndms.accepted.hosts),
+					members:           maps.Clone(d.ndms.accepted.members),
+					inheritUnassigned: d.ndms.accepted.inheritUnassigned,
+				},
+				latest: ndmsSnapshot{policies: slices.Clone(d.ndms.latest.policies), hosts: maps.Clone(d.ndms.latest.hosts)},
+			}
+			profileOrder := slices.Clone(cfg.NDMSProfiles)
+			d.mu.Lock()
+			got, changed := d.runtimeNDMSCandidateLocked(cfg)
+			d.mu.Unlock()
+			require.Equal(t, tc.changed, changed, "candidate changed")
+			require.Equal(t, tc.want, got, "candidate")
+			require.Equal(t, before, d.ndms, "candidate modified cached state before Apply")
+			require.Equal(t, profileOrder, cfg.NDMSProfiles, "candidate modified configured profile order before Apply")
+			wantStatus := NDMSPolicyStatus{State: tc.status, Reason: tc.reason, Policies: before.latest.policies}
+			if wantStatus.Policies == nil {
+				wantStatus.Policies = []NDMSPolicy{}
+			}
+			assert.Equal(t, wantStatus, d.NDMSPolicy(), "policy status")
+			assertNDMSCandidateMapSource(t, "profiles", got.profiles, d.ndms.accepted.profiles, nil, true, tc.profilesFrom)
+			assertNDMSCandidateMapSource(t, "hosts", got.hosts, d.ndms.accepted.hosts, d.ndms.latest.hosts, "probe", tc.hostsFrom)
+			assertNDMSCandidateMapSource(t, "members", got.members, d.ndms.accepted.members, nil, "probe", tc.membersFrom)
+		})
+	}
+}
+
+// Probe sharing only after checking the synthetic snapshots for unwanted changes.
+func assertNDMSCandidateMapSource[V comparable](t *testing.T, name string, got, accepted, latest map[string]V, value V, want string) {
+	t.Helper()
+	const probe = "02:00:00:00:00:09"
+	if got != nil {
+		got[probe] = value
+		defer delete(got, probe)
+	}
+	_, sharesAccepted := accepted[probe]
+	_, sharesLatest := latest[probe]
+	assert.Equal(t, want == "accepted", sharesAccepted, "%s shares accepted (want %q)", name, want)
+	assert.Equal(t, want == "latest", sharesLatest, "%s shares latest (want %q)", name, want)
+}
+
+func TestNDMSObjectFieldsAndAcceptance(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		body   string
+		fields map[string]json.RawMessage
+		ok     bool
+	}{
+		{
+			name: "single object preserves raw fields and decoded keys",
+			body: " \n" + `{"Name":"\u0041","\u006eame":{"n": 1.20e+03},"items":[1, null],"nothing":null,"":false}` + "\t",
+			fields: map[string]json.RawMessage{
+				"Name":    json.RawMessage(`"\u0041"`),
+				"name":    json.RawMessage(`{"n": 1.20e+03}`),
+				"items":   json.RawMessage(`[1, null]`),
+				"nothing": json.RawMessage(`null`),
+				"":        json.RawMessage(`false`),
+			},
+			ok: true,
+		},
+		{name: "empty object", body: `{}`, fields: map[string]json.RawMessage{}, ok: true},
+		{
+			name: "second JSON value",
+			body: `{"label":"first","value":[1, 2]} {"label":"second"}`,
+			fields: map[string]json.RawMessage{
+				"label": json.RawMessage(`"first"`),
+				"value": json.RawMessage(`[1, 2]`),
+			},
+		},
+		{
+			name:   "trailing invalid token",
+			body:   `{"count":3} tail`,
+			fields: map[string]json.RawMessage{"count": json.RawMessage(`3`)},
+		},
+		{name: "non-object", body: `[]`},
+		{name: "missing value", body: `{"item":`},
+		{name: "missing closing brace", body: `{"item":1`},
+		{name: "mismatched closing delimiter", body: `{]`},
+		{name: "duplicate decoded key after null", body: `{"item":null,"\u0069tem":false}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fields, ok := ndmsObject([]byte(tt.body))
+			assert.Equal(t, tt.ok, ok, "accepted")
+			assert.Equal(t, tt.fields, fields, "fields")
+		})
+	}
+}
+
+func TestNDMSPolicyCachedStatus(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	configured := &model.Config{NDMSProfiles: []model.NDMSProfile{{ID: "selected", AllGroups: true}}}
+	catalog := []NDMSPolicy{{ID: "other", Name: "Other"}, {ID: "selected", Name: "Selected"}}
+	empty := []NDMSPolicy{}
+	selected := ndmsRouting{
+		profiles: map[string]bool{"selected": true},
+		hosts:    map[string]string{mac: "selected"},
+		members:  map[string]string{mac: "selected"},
+	}
+
+	for _, tt := range []struct {
+		name     string
+		cfg      *model.Config
+		policies []NDMSPolicy
+		reason   string
+		accepted ndmsRouting
+		blocked  bool
+		want     NDMSPolicyStatus
+	}{
+		{name: "no_observation", want: NDMSPolicyStatus{State: "unsupported", Policies: empty, Reason: "platform"}},
+		{name: "failure_before_first_catalog", reason: "access", want: NDMSPolicyStatus{State: "unavailable", Policies: empty, Reason: "access"}},
+		{name: "empty_catalog_after_failure", policies: empty, reason: "access", want: NDMSPolicyStatus{State: "stale", Policies: empty, Reason: "access"}},
+		{name: "catalog_without_selection", policies: catalog, want: NDMSPolicyStatus{State: "ready", Policies: catalog}},
+		{name: "pending_selection", cfg: configured, policies: catalog, want: NDMSPolicyStatus{State: "stale", Policies: catalog, Reason: "read"}},
+		{name: "matching_overlay", cfg: configured, policies: catalog, accepted: selected, want: NDMSPolicyStatus{State: "ready", Policies: catalog}},
+		{name: "blocked_startup_ignores_pending_selection", cfg: configured, policies: catalog, blocked: true, want: NDMSPolicyStatus{State: "ready", Policies: catalog}},
+		{name: "blocked_startup_preserves_read_failure", cfg: configured, policies: catalog, reason: "format", blocked: true, want: NDMSPolicyStatus{State: "stale", Policies: catalog, Reason: "format"}},
+		{name: "missing_policy", cfg: configured, policies: catalog[:1], want: NDMSPolicyStatus{State: "stale", Policies: catalog[:1], Reason: "policy_missing"}},
+		{name: "failure_precedes_missing_policy", cfg: configured, policies: catalog[:1], reason: "access", want: NDMSPolicyStatus{State: "stale", Policies: catalog[:1], Reason: "access"}},
+		{name: "platform_overrides_previous_catalog", cfg: configured, policies: catalog, reason: "platform", want: NDMSPolicyStatus{State: "unsupported", Policies: catalog, Reason: "platform"}},
+		{name: "platform_keeps_matching_overlay_selectable", cfg: configured, accepted: selected, want: NDMSPolicyStatus{State: "stale", Policies: empty, Reason: "platform"}},
+		{name: "read_failure_keeps_matching_overlay_selectable", cfg: configured, reason: "read", accepted: selected, want: NDMSPolicyStatus{State: "stale", Policies: empty, Reason: "read"}},
+		{name: "changed_selection_rejects_old_overlay", cfg: &model.Config{NDMSPolicy: "other"}, accepted: selected, want: NDMSPolicyStatus{State: "unsupported", Policies: empty, Reason: "platform"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &Daemon{
+				cfg: tt.cfg,
+				deviceRuntime: deviceRuntime{
+					ndms: ndmsState{
+						latest: ndmsSnapshot{policies: slices.Clone(tt.policies), hosts: map[string]string{mac: "selected"}},
+						reason: tt.reason,
+						accepted: ndmsRouting{
+							profiles: maps.Clone(tt.accepted.profiles),
+							hosts:    maps.Clone(tt.accepted.hosts),
+							members:  maps.Clone(tt.accepted.members),
+						},
+					},
+				},
+				daemonHooks: daemonHooks{
+					readNDMS: func(context.Context) (ndmsSnapshot, string) {
+						require.FailNow(t, "reading cached status must not poll")
+						return ndmsSnapshot{}, ""
+					},
+				},
+			}
+			if tt.blocked {
+				d.apply.startupBlocked = make(chan struct{})
+			}
+
+			got := d.NDMSPolicy()
+			require.Equal(t, tt.want, got, "cached status (including a non-nil policy list)")
+			if len(got.Policies) > 0 {
+				got.Policies[0] = NDMSPolicy{ID: "caller-write"}
+				assert.Equal(t, tt.want, d.NDMSPolicy(), "caller mutation changed cached status")
+			}
+			assert.Equal(t, tt.policies, d.ndms.latest.policies, "status read changed cached policies")
+			assert.Equal(t, map[string]string{mac: "selected"}, d.ndms.latest.hosts, "status read changed cached hosts")
+			assert.Equal(t, tt.reason, d.ndms.reason, "status read changed cached reason")
+			assert.Equal(t, tt.accepted, d.ndms.accepted, "status read changed cached accepted overlay")
+		})
+	}
+
+	t.Run("concurrent_cache_publication", func(t *testing.T) {
+		ready := ndmsState{latest: ndmsSnapshot{policies: slices.Clone(catalog)}}
+		stale := ndmsState{accepted: selected, reason: "access"}
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ready}}
+		start, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			for range 128 {
+				d.mu.Lock()
+				d.cfg, d.ndms = configured, stale
+				d.mu.Unlock()
+				d.mu.Lock()
+				d.cfg, d.ndms = nil, ready
+				d.mu.Unlock()
+			}
+		}()
+		close(start)
+		defer func() { <-done }()
+
+		wantReady := NDMSPolicyStatus{State: "ready", Policies: catalog}
+		wantStale := NDMSPolicyStatus{State: "stale", Policies: empty, Reason: "access"}
+		for range 128 {
+			got := d.NDMSPolicy()
+			require.Contains(t, []NDMSPolicyStatus{wantReady, wantStale}, got, "observed a status from neither published snapshot")
+		}
+	})
+}
+
+const ndmsFixtureURL = "http://ndms.invalid/rci/show/example"
+
+type ndmsFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f ndmsFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// ndmsFixtureBody records consumption and ownership at the HTTP boundary.
+type ndmsFixtureBody struct {
+	reader   io.Reader
+	closeErr error
+	reads    int
+	bytes    int
+	closes   int
+}
+
+func (b *ndmsFixtureBody) Read(p []byte) (int, error) {
+	b.reads++
+	n, err := b.reader.Read(p)
+	b.bytes += n
+	return n, err
+}
+
+func (b *ndmsFixtureBody) Close() error {
+	b.closes++
+	return b.closeErr
+}
+
+type ndmsFixtureReadFunc func([]byte) (int, error)
+
+func (f ndmsFixtureReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func assertNDMSObjectResult(t *testing.T, object map[string]json.RawMessage, reason string, want map[string]json.RawMessage, wantReason string) {
+	t.Helper()
+	assert.Equal(t, wantReason, reason)
+	assert.Equal(t, want, object)
+}
+
+func readNDMSFixture(t *testing.T, ctx context.Context, status int, length int64, body *ndmsFixtureBody) (map[string]json.RawMessage, string) {
+	t.Helper()
+	client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, http.MethodGet, req.Method)
+		assert.Equal(t, ndmsFixtureURL, req.URL.String())
+		assert.Nil(t, req.Body)
+		return &http.Response{
+			StatusCode:    status,
+			Status:        "synthetic-status-detail",
+			ContentLength: length,
+			Body:          body,
+		}, nil
+	})}
+	object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
+	assert.Equal(t, 1, body.closes, "response body close count")
+	return object, reason
+}
+
+func TestReadNDMSObjectStatus(t *testing.T) {
+	for _, tt := range []struct {
+		status int
+		reason string
+	}{
+		{201, "api"}, {204, "api"}, {302, "api"}, {400, "api"},
+		{401, "access"}, {403, "access"}, {404, "api"}, {499, "api"},
+		{500, "read"}, {501, "api"}, {502, "read"}, {600, "read"},
+	} {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			body := &ndmsFixtureBody{reader: strings.NewReader(`{"detail":"synthetic-body-detail"}`)}
+			// Status takes precedence over both the advertised size and body.
+			object, reason := readNDMSFixture(t, context.Background(), tt.status, 1048577, body)
+			assertNDMSObjectResult(t, object, reason, nil, tt.reason)
+			assert.Zero(t, body.reads, "non-OK response body should not be read")
+		})
+	}
+}
+
+func TestReadNDMSObjectDecoding(t *testing.T) {
+	for _, tt := range []struct {
+		name, body, reason string
+		want               map[string]json.RawMessage
+	}{
+		{name: "object", body: " \n{\"item\": {\"nested\": true},\"empty\":null}\t",
+			want: map[string]json.RawMessage{"item": json.RawMessage(`{"nested": true}`), "empty": json.RawMessage("null")}},
+		{name: "empty object", body: `{}`, want: map[string]json.RawMessage{}},
+		{name: "empty response", reason: "format"},
+		{name: "array", body: `[]`, reason: "format"},
+		{name: "null", body: `null`, reason: "format"},
+		{name: "truncated", body: `{"item":`, reason: "format"},
+		{name: "invalid UTF-8", body: "{\"item\":\"\xff\"}", reason: "format"},
+		{name: "duplicate field", body: `{"item":null,"\u0069tem":false}`, reason: "format"},
+		{name: "trailing JSON", body: `{} {}`, reason: "format"},
+		{name: "status error", body: `{"status":[{"status":"error","message":"synthetic-envelope-detail"}]}`, reason: "api"},
+		{name: "status warning", body: `{"status":[{"status":"warning"}]}`, reason: "api"},
+		{name: "status message", body: `{"item":{},"status":[{"status":"mess\u0061ge"},{"status":"warning"}]}`, reason: "api"},
+		{name: "status null", body: `{"status":null}`, reason: "format"},
+		{name: "status object", body: `{"status":{"status":"error"}}`, reason: "format"},
+		{name: "status empty", body: `{"status":[]}`, reason: "format"},
+		{name: "status scalar entry", body: `{"status":["error"]}`, reason: "format"},
+		{name: "status missing level", body: `{"status":[{}]}`, reason: "format"},
+		{name: "status non-string level", body: `{"status":[{"status":1}]}`, reason: "format"},
+		{name: "status wrong case", body: `{"status":[{"status":"ERROR"}]}`, reason: "format"},
+		{name: "status duplicate level", body: `{"status":[{"status":"error","status":"warning"}]}`, reason: "format"},
+		{name: "status bad second entry", body: `{"status":[{"status":"message"},{"status":"unknown"}]}`, reason: "format"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &ndmsFixtureBody{reader: strings.NewReader(tt.body)}
+			object, reason := readNDMSFixture(t, context.Background(), 200, int64(len(tt.body)), body)
+			assertNDMSObjectResult(t, object, reason, tt.want, tt.reason)
+		})
+	}
+}
+
+func TestReadNDMSObjectSize(t *testing.T) {
+	const limit = 1048576 // The accepted wire limit is 1 MiB.
+	for _, tt := range []struct {
+		name            string
+		length          int64
+		size, wantBytes int
+		reason          string
+	}{
+		{"advertised size too large", limit + 1, 2, 0, "format"},
+		{"advertised and actual at limit", limit, limit, limit, ""},
+		{"unknown size at limit", -1, limit, limit, ""},
+		{"unknown size one over", -1, limit + 1, limit + 1, "format"},
+		{"understated size with more unread data", 2, limit + 32, limit + 1, "format"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Padding keeps the whole body valid JSON at either side of the limit.
+			body := &ndmsFixtureBody{reader: strings.NewReader(`{}` + strings.Repeat(" ", tt.size-2))}
+			object, reason := readNDMSFixture(t, context.Background(), 200, tt.length, body)
+			var want map[string]json.RawMessage
+			if tt.reason == "" {
+				want = map[string]json.RawMessage{}
+			}
+			assertNDMSObjectResult(t, object, reason, want, tt.reason)
+			assert.Equal(t, tt.wantBytes, body.bytes)
+			if tt.wantBytes == 0 {
+				assert.Zero(t, body.reads)
+			}
+		})
+	}
+}
+
+func TestReadNDMSObjectLifetime(t *testing.T) {
+	t.Run("bad URL does not reach transport", func(t *testing.T) {
+		client := &http.Client{Transport: ndmsFixtureTransport(func(*http.Request) (*http.Response, error) {
+			assert.Fail(t, "malformed URL reached transport")
+			return nil, errors.New("synthetic transport detail")
+		})}
+		object, reason := readNDMSObject(context.Background(), client, "http://%")
+		assertNDMSObjectResult(t, object, reason, nil, "read")
+	})
+	t.Run("transport error is not exposed", func(t *testing.T) {
+		client := &http.Client{Transport: ndmsFixtureTransport(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("synthetic transport detail")
+		})}
+		object, reason := readNDMSObject(context.Background(), client, ndmsFixtureURL)
+		assertNDMSObjectResult(t, object, reason, nil, "read")
+	})
+	t.Run("in-flight request observes caller cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
+			cancel()
+			assert.Same(t, context.Canceled, req.Context().Err(), "request context error")
+			return nil, context.Canceled
+		})}
+		object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
+		assertNDMSObjectResult(t, object, reason, nil, "read")
+	})
+	t.Run("body read observes caller cancellation and still closes", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		body := &ndmsFixtureBody{}
+		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
+			body.reader = ndmsFixtureReadFunc(func(p []byte) (int, error) {
+				cancel()
+				assert.Same(t, context.Canceled, req.Context().Err(), "request context error during body read")
+				return copy(p, `{}`), context.Canceled
+			})
+			return &http.Response{StatusCode: 200, ContentLength: -1, Body: body}, nil
+		})}
+		object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
+		assertNDMSObjectResult(t, object, reason, nil, "read")
+		assert.Equal(t, 1, body.closes, "canceled response body close count")
+	})
+	t.Run("read error takes precedence over partial bytes and close error", func(t *testing.T) {
+		body := &ndmsFixtureBody{
+			reader: ndmsFixtureReadFunc(func(p []byte) (int, error) {
+				return copy(p, "\xff"), errors.New("synthetic read detail")
+			}),
+			closeErr: errors.New("synthetic close detail"),
+		}
+		object, reason := readNDMSFixture(t, context.Background(), 200, -1, body)
+		assertNDMSObjectResult(t, object, reason, nil, "read")
+	})
+	t.Run("close error does not replace a decoded result", func(t *testing.T) {
+		body := &ndmsFixtureBody{reader: strings.NewReader(`{}`), closeErr: errors.New("synthetic close detail")}
+		object, reason := readNDMSFixture(t, context.Background(), 200, 2, body)
+		assertNDMSObjectResult(t, object, reason, map[string]json.RawMessage{}, "")
+	})
+}
+
+type ndmsSnapshotReply struct {
+	status int
+	json   string
+	read   func(context.Context, []byte) (int, error)
+}
+
+// Script only the transport; the reader still makes and validates both RCI requests.
+func checkNDMSSnapshot(t *testing.T, ctx context.Context, replies []ndmsSnapshotReply, want ndmsSnapshot, wantReason string) {
+	t.Helper()
+	const base = "http://snapshot.invalid"
+	urls := []string{base + "/rci/show/ip/policy", base + "/rci/show/rc/ip/hotspot"}
+	var bodies []*ndmsFixtureBody
+	var contexts []context.Context
+	var budget time.Time
+	start := time.Now()
+	client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
+		i := len(contexts)
+		contexts = append(contexts, req.Context())
+		if i >= len(replies) {
+			assert.Failf(t, "unexpected request", "request %d: %s %s", i+1, req.Method, req.URL)
+			return nil, errors.New("unexpected synthetic request")
+		}
+		assert.Equal(t, http.MethodGet, req.Method, "request %d method", i+1)
+		assert.Equal(t, urls[i], req.URL.String(), "request %d url", i+1)
+		assert.Nil(t, req.Body, "request %d body", i+1)
+		assert.Empty(t, req.Header, "request %d headers", i+1)
+		deadline, ok := req.Context().Deadline()
+		if i == 0 {
+			budget = deadline
+			assert.True(t, ok && !deadline.Before(start.Add(2*time.Second)) && !deadline.After(time.Now().Add(2*time.Second)),
+				"catalog request did not receive the two-second snapshot budget")
+		} else {
+			assert.True(t, ok && deadline.Equal(budget), "hotspot request did not share the catalog deadline")
+			assert.Equal(t, 1, bodies[i-1].closes, "catalog response closes before hotspot request")
+		}
+
+		reply := replies[i]
+		body := &ndmsFixtureBody{reader: strings.NewReader(reply.json), closeErr: errors.New("synthetic close detail")}
+		if reply.read != nil {
+			body.reader = ndmsFixtureReadFunc(func(p []byte) (int, error) { return reply.read(req.Context(), p) })
+		}
+		bodies = append(bodies, body)
+		return &http.Response{StatusCode: reply.status, ContentLength: -1, Body: body}, nil
+	})}
+
+	got, reason := readNDMSSnapshot(ctx, client, base)
+	assert.Equal(t, wantReason, reason)
+	assert.Equal(t, want, got)
+	assert.Len(t, contexts, len(replies))
+	for i, reqCtx := range contexts {
+		assert.Same(t, context.Canceled, reqCtx.Err(), "request %d context after return", i+1)
+	}
+	for i, body := range bodies {
+		assert.Equal(t, 1, body.closes, "response %d closes", i+1)
+		if replies[i].status != 200 {
+			assert.Zero(t, body.reads, "non-OK response %d reads", i+1)
+		}
+	}
+}
+
+func TestReadNDMSSnapshotRegressionSuccess(t *testing.T) {
+	t.Run("empty but present", func(t *testing.T) {
+		checkNDMSSnapshot(t, context.Background(), []ndmsSnapshotReply{
+			{status: 200, json: `{}`}, {status: 200, json: `{"host":[]}`},
+		}, ndmsSnapshot{policies: []NDMSPolicy{}, hosts: map[string]string{}}, "")
+	})
+	t.Run("sorted policies, verbatim names, normalized hosts", func(t *testing.T) {
+		checkNDMSSnapshot(t, context.Background(), []ndmsSnapshotReply{
+			{status: 200, json: `{"z":{"description":" \t"},"a":{"description":"  Selected  ","mark":1},"m":{}," x ":{}}`},
+			{status: 200, json: `{"host":[{"mac":"02-00-00-00-00-AA","policy":"a"},{"mac":"0200.0000.00bb"},{"mac":"02:00:00:00:00:CC","policy":" x "}]}`},
+		}, ndmsSnapshot{
+			policies: []NDMSPolicy{
+				{ID: " x ", Name: " x "}, {ID: "a", Name: "  Selected  "}, {ID: "m", Name: "m"}, {ID: "z", Name: "z"},
+			},
+			hosts: map[string]string{"02:00:00:00:00:aa": "a", "02:00:00:00:00:bb": "", "02:00:00:00:00:cc": " x "},
+		}, "")
+	})
+}
+
+func TestReadNDMSSnapshotRegressionFailures(t *testing.T) {
+	const catalog = `{"a":{"description":"Selected"}}`
+	for _, tt := range []struct {
+		name, reason string
+		catalog      ndmsSnapshotReply
+		hotspot      ndmsSnapshotReply
+	}{
+		{name: "catalog access", reason: "access", catalog: ndmsSnapshotReply{status: 401, json: `{"private":"catalog detail"}`}},
+		{name: "catalog api envelope", reason: "api", catalog: ndmsSnapshotReply{status: 200, json: `{"status":[{"status":"error","message":"catalog detail"}]}`}},
+		{name: "catalog row", reason: "format", catalog: ndmsSnapshotReply{status: 200, json: `{"a":null}`}},
+		{name: "blank catalog id", reason: "format", catalog: ndmsSnapshotReply{status: 200, json: `{" \t":{}}`}},
+		{name: "description type", reason: "format", catalog: ndmsSnapshotReply{status: 200, json: `{"a":{"description":false}}`}},
+		{name: "hotspot upstream failure", reason: "read", hotspot: ndmsSnapshotReply{status: 503, json: `{"private":"hotspot detail"}`}},
+		{name: "hotspot absent", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{}`}},
+		{name: "hotspot null", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":null}`}},
+		{name: "host row", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[[]]}`}},
+		{name: "mac type", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":false}]}`}},
+		{name: "mac length", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":"02:00:00:00:00:00:00:01"}]}`}},
+		{name: "normalized mac collision including default", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":"02-00-00-00-00-01"},{"mac":"02:00:00:00:00:01","policy":"a"}]}`}},
+		{name: "policy type", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":"02:00:00:00:00:01","policy":null}]}`}},
+		{name: "explicit empty policy", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":"02:00:00:00:00:01","policy":""}]}`}},
+		{name: "unknown policy after known host", reason: "format", hotspot: ndmsSnapshotReply{status: 200, json: `{"host":[{"mac":"02:00:00:00:00:01","policy":"a"},{"mac":"02:00:00:00:00:02","policy":"other"}]}`}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replies := []ndmsSnapshotReply{tt.catalog}
+			if tt.hotspot.status != 0 {
+				replies = []ndmsSnapshotReply{{status: 200, json: catalog}, tt.hotspot}
+			}
+			checkNDMSSnapshot(t, context.Background(), replies, ndmsSnapshot{}, tt.reason)
+		})
+	}
+}
+
+func TestReadNDMSSnapshotRegressionCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	checkNDMSSnapshot(t, ctx, []ndmsSnapshotReply{
+		{status: 200, json: `{"a":{}}`},
+		{status: 200, read: func(reqCtx context.Context, p []byte) (int, error) {
+			cancel()
+			assert.Same(t, context.Canceled, reqCtx.Err(), "hotspot read context")
+			return copy(p, `{"host":[]}`), context.Canceled
+		}},
+	}, ndmsSnapshot{}, "read")
 }

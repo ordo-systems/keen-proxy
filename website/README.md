@@ -10,7 +10,7 @@ local preview:
 
 ```sh
 python3 -m venv .agents-work/website-venv
-.agents-work/website-venv/bin/python -m pip install -r docs/mkdocs/requirements.txt
+.agents-work/website-venv/bin/python -m pip install -r website/requirements.txt
 .agents-work/website-venv/bin/python website/build.py --check
 python3 -m http.server 8765 --bind 127.0.0.1 --directory .agents-work/website
 ```
@@ -21,7 +21,8 @@ Run the build command again and refresh the browser after editing. Serve it over
 HTTP so that the browser can load the local search index.
 
 To build the production output used by GitHub Pages (with the colocated
-standalone demo under `site/demo/`):
+standalone demo under `site/demo/`), run `make docs` (or `make docs-preview` to
+serve it on `http://127.0.0.1:8097/`), or invoke the generator directly:
 
 ```sh
 .agents-work/website-venv/bin/python website/build.py --output site --demo-url ../demo/ --check

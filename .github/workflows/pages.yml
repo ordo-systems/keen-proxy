@@ -41,7 +41,7 @@ jobs:
         run: make check-language
       - name: Build English and Russian documentation
         run: |
-          pip install -r docs/mkdocs/requirements.txt
+          pip install -r website/requirements.txt
           python3 website/build.py --output site --demo-url ../demo/ --check
       - name: Test and build standalone demo
         working-directory: web

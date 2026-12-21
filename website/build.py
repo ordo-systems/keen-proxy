@@ -7,6 +7,7 @@ import posixpath
 import re
 import struct
 import sys
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 from shutil import copyfile
@@ -273,7 +274,12 @@ def check_output(output, html_files, demo_url):
                 continue
             if parsed.scheme in {"http", "https"}:
                 if raw_ref.startswith(SITE) and raw_ref != demo_url:
-                    errors.append(f"{rel_path}: unrewritten site URL in <{tag}>: {raw_ref}")
+                    if rel_path == "404.html":
+                        target = (output / unquote(raw_ref.removeprefix(SITE))).resolve()
+                        if not target.is_relative_to(output) or not target.is_file():
+                            errors.append(f"{rel_path}: missing site target in <{tag}>: {raw_ref}")
+                    else:
+                        errors.append(f"{rel_path}: unrewritten site URL in <{tag}>: {raw_ref}")
                 continue
             if raw_ref == demo_url:
                 target = (path.parent / unquote(parsed.path)).resolve()
@@ -323,6 +329,31 @@ def check_output(output, html_files, demo_url):
         if not (output / rel).is_file():
             errors.append(f"missing required legacy path: {rel}")
 
+    if not (output / "404.html").is_file():
+        errors.append("missing required file: 404.html")
+
+    sitemap_path = output / "sitemap.xml"
+    if not sitemap_path.is_file():
+        errors.append("missing required file: sitemap.xml")
+    else:
+        try:
+            sitemap_root = ET.parse(sitemap_path).getroot()
+        except ET.ParseError as exc:
+            errors.append(f"sitemap.xml: invalid XML: {exc}")
+        else:
+            ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+            urls = sitemap_root.findall(f"{ns}url")
+            if not urls:
+                errors.append("sitemap.xml: expected non-empty <url> list")
+            for url_elem in urls:
+                loc = url_elem.findtext(f"{ns}loc", "")
+                if not loc.startswith(SITE):
+                    errors.append(f"sitemap.xml: unexpected <loc>: {loc}")
+                else:
+                    target = (output / unquote(loc.removeprefix(SITE))).resolve()
+                    if not target.is_relative_to(output) or not target.is_file():
+                        errors.append(f"sitemap.xml: missing target for <loc>: {loc}")
+
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
@@ -365,6 +396,7 @@ def build(guide_root=DOCS, output=OUTPUT, demo_url=SITE + "demo/", check=False):
         f"release-{version}": f"releases/{version}.md" for version in sorted(versions)
     }
     titles_by_locale = {}
+    canonical_pages = []
 
     for locale, alternate in (LOCALES, LOCALES[::-1]):
         directory = guide_root / locale / "website-preview"
@@ -394,12 +426,29 @@ def build(guide_root=DOCS, output=OUTPUT, demo_url=SITE + "demo/", check=False):
             template = env.get_template("guide.html" if article else f"{page}.html")
             parent = "releases" if page.startswith("release-") else None
             group, previous, following = ("reference", None, None) if parent else guide_navigation(page)
-            pages[f"{locale}/{page}.html"] = template.render(
+            rel_page = f"{locale}/{page}.html"
+            canonical_pages.append(rel_page)
+            pages[rel_page] = template.render(
                 **context, page=page, article=article, parent=parent,
                 active_group=group, previous_page=previous, next_page=following,
                 platform_paths=("prepare", "openwrt") if page == "requirements" else (),
             )
         pages[f"{locale}/search.json"] = json.dumps(index, ensure_ascii=False)
+
+    pages["404.html"] = env.get_template("404.html").render(
+        site=SITE,
+        en=translations["en"],
+        ru=translations["ru"],
+        ru_heading="\u0421\u0442\u0440\u0430\u043d\u0438\u0446\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430",
+        ru_body="\u0417\u0430\u043f\u0440\u043e\u0448\u0435\u043d\u043d\u0430\u044f \u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0430 \u043d\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u043b\u0438 \u0431\u044b\u043b\u0430 \u043f\u0435\u0440\u0435\u043c\u0435\u0449\u0435\u043d\u0430.",
+    )
+
+    urlset = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
+    for rel_page in sorted(canonical_pages):
+        url_elem = ET.SubElement(urlset, "url")
+        ET.SubElement(url_elem, "loc").text = SITE + rel_page
+    ET.indent(urlset, space="  ")
+    pages["sitemap.xml"] = ET.tostring(urlset, encoding="unicode", xml_declaration=True)
 
     legacy_slugs = {
         published_route(source).rstrip("/"): page

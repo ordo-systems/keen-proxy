@@ -2,11 +2,11 @@
 
 ## Build locally
 
-Use Python 3.12+ and Node 22.12+ to build the static documentation site and standalone browser demo in `site/`:
+Use Python 3.12+ and Node 22.12+ to build the static documentation site and standalone browser demo in `site/` with `make docs` (or `make docs-preview` to serve it locally on port `8097`), or run the steps directly:
 
 ```sh
 python3 -m venv .venv-docs
-.venv-docs/bin/pip install -r docs/mkdocs/requirements.txt
+.venv-docs/bin/pip install -r website/requirements.txt
 .venv-docs/bin/python website/build.py --output site --demo-url ../demo/ --check
 cd web
 npm ci

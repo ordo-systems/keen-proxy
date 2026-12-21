@@ -13,7 +13,7 @@ For Keenetic and Netcraze, check the Entware architecture for your exact model: 
 
 For OpenWrt, Full and Lite builds are available for ARM64, ARM32 (ARMv5 or later, soft float), x86-64 (baseline v1), 32-bit x86 (requires SSE2), and both little- and big-endian MIPS (soft float). See the [build list](https://ordo-systems.github.io/keen-proxy/getting-started/#experimental-openwrt-support). A compatible processor alone does not establish firmware support.
 
-Signed packages are published for supported Entware architectures excluding `386`, and for native OpenWrt 24.10 (`opkg`) and 25.12 (`apk`). On Entware, the signed package path also needs `openssl-util` from a trusted Entware feed and compatible `iptables` and `iptables-restore`. Other Entware `386` and native OpenWrt releases stay on the standalone raw binary path.
+Signed packages are published for supported Entware architectures excluding `386`, and for native OpenWrt 24.10 (`opkg`) and 25.12 (`apk`). On Entware, the signed package path also needs `openssl-util` and `flock` from a trusted Entware feed and compatible `iptables` and `iptables-restore`. Other Entware `386` and native OpenWrt releases stay on the standalone raw binary path.
 
 ## Leave room for the software and its data
 

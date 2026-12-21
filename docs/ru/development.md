@@ -2,11 +2,11 @@
 
 ## Локальная сборка
 
-Потребуются Python 3.12+ и Node 22.12+, чтобы собрать статический сайт документации и автономное демо в `site/`:
+Потребуются Python 3.12+ и Node 22.12+, чтобы собрать статический сайт документации и автономное демо в `site/` командой `make docs` (или `make docs-preview` для локального просмотра на порту `8097`), либо выполнить шаги вручную:
 
 ```sh
 python3 -m venv .venv-docs
-.venv-docs/bin/pip install -r docs/mkdocs/requirements.txt
+.venv-docs/bin/pip install -r website/requirements.txt
 .venv-docs/bin/python website/build.py --output site --demo-url ../demo/ --check
 cd web
 npm ci

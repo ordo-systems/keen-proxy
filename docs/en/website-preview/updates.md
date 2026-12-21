@@ -12,11 +12,11 @@ An update restarts KeenProxy. Work from your local network and choose a time whe
 
 On managed Entware and native OpenWrt installations, go to **Settings → Updates**. Choose **Check for updates** if needed, review the stable version offered, then choose **Install update** and confirm. Keep your token handy: installation, rollback, and schedule changes require token authorization even on a trusted network.
 
-Wait for KeenProxy to reconnect and reload the panel if prompted. Check the new version and active interception in **Diagnostics**, then test DNS and a real request from a device covered by your rules. A working panel alone does not verify routing.
+Wait for KeenProxy to reconnect and reload the panel if prompted. After an update or migration, you can view the recent installer log directly in **Settings → Updates**. Check the new version and active interception in **Diagnostics**, then test DNS and a real request from a device covered by your rules. A working panel alone does not verify routing.
 
 Automatic installation is off by default; the panel still checks for releases. If you turn on **Install updates automatically**, set a time when interruption is acceptable and choose **Save schedule**. The schedule uses the router's local time and runs while the service is running.
 
-On an existing raw installation, an already-enabled schedule can migrate to a package without a panel visit. Clear the migration checkbox to keep updates raw, or recheck it to re-enable migration. Manual confirmation shows the saved choice. The `v1.1.1` panel cannot save it; see [the migration guide](https://ordo-systems.github.io/keen-proxy/getting-started/#migrate-to-packages).
+On an existing raw installation, an already-enabled schedule can migrate to a package without a panel visit. Clear the migration checkbox to keep updates raw, or recheck it to re-enable migration. Manual confirmation shows the saved choice. The `v1.1.1` panel cannot save it; see [the migration guide](https://ordo-systems.github.io/keen-proxy/getting-started/#migrate-to-packages). On Entware, migrating to a package also checks the required Entware prerequisites (`openssl-util`, `flock`, `wget-ssl`, `ca-bundle`, `curl`) and lets you install missing ones with **Install dependencies** before proceeding.
 
 ## Update from SSH
 

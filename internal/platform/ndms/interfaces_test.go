@@ -94,6 +94,78 @@ Interface, name = duplicate-id
 	require.Equal(t, want, ParseInterfaces([]byte(raw)))
 }
 
+func TestParseInterfacesProxyTypeIgnoresAddress(t *testing.T) {
+	const bridge = `Interface, name = Home
+               id: Bridge0
+             type: Bridge
+      system-name: br0
+      description: Home network
+          address: 192.168.1.1
+`
+	lanAddr := netip.MustParseAddr("192.168.1.1")
+	proxyUniqueAddr := netip.MustParseAddr("198.51.100.10")
+
+	for _, tt := range []struct {
+		name string
+		raw  string
+		want map[netip.Addr]Interface
+	}{
+		{
+			name: "proxy after bridge preserves bridge metadata",
+			raw: bridge + `Interface, name = Proxy0
+               id: Proxy0
+             type: Proxy
+          address: 192.168.1.1
+          address: 198.51.100.10
+`,
+			want: map[netip.Addr]Interface{
+				lanAddr: {Record: 1, ID: "Bridge0", SystemName: "br0", Label: "Home network"},
+			},
+		},
+		{
+			name: "proxy before bridge with address before type preserves bridge metadata",
+			raw: `Interface, name = Proxy0
+               id: Proxy0
+          address: 192.168.1.1
+             type: proxy
+        defaultgw: yes
+` + bridge,
+			want: map[netip.Addr]Interface{
+				lanAddr: {Record: 2, ID: "Bridge0", SystemName: "br0", Label: "Home network"},
+			},
+		},
+		{
+			name: "uppercase PROXY type ignores address",
+			raw: bridge + `Interface, name = Proxy0
+               id: Proxy0
+          address: 192.168.1.1
+             type: PROXY
+`,
+			want: map[netip.Addr]Interface{
+				lanAddr: {Record: 1, ID: "Bridge0", SystemName: "br0", Label: "Home network"},
+			},
+		},
+		{
+			name: "conflicting Proxy and Bridge types do not drop address",
+			raw: bridge + `Interface, name = Mixed0
+               id: Mixed0
+             type: Proxy
+             type: Bridge
+          address: 192.168.1.1
+          address: 198.51.100.10
+`,
+			want: map[netip.Addr]Interface{
+				lanAddr:         {Record: -1},
+				proxyUniqueAddr: {Record: 2, ID: "Mixed0"},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, ParseInterfaces([]byte(tt.raw)))
+		})
+	}
+}
+
 func TestParseInterfacesMalformedBoundaryAndErrors(t *testing.T) {
 	t.Run("second aligned id discards record", func(t *testing.T) {
 		raw := `Interface, name = broken

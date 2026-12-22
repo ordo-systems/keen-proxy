@@ -201,6 +201,96 @@ func TestUnavailableNDMSDataDoesNotReplacePositiveEvidence(t *testing.T) {
 	checkProtected(t, got)
 }
 
+func TestProxyInterfaceAddressDoesNotCollideWithLANBridge(t *testing.T) {
+	const bridge = `Interface, name = Home:
+             id: Bridge0
+           type: Bridge
+    system-name: br0
+    description: Home network
+        address: 192.168.1.1
+`
+	for _, tt := range []struct {
+		name          string
+		proxy         string
+		wantProtected []string
+	}{
+		{
+			name: "inactive proxy sharing LAN IP does not exclude br0",
+			proxy: `Interface, name = Proxy0:
+             id: Proxy0
+           type: Proxy
+          state: down
+           link: down
+        address: 192.168.1.1
+`,
+		},
+		{
+			name: "active global proxy sharing LAN IP does not exclude br0",
+			proxy: `Interface, name = Proxy0:
+             id: Proxy0
+           type: Proxy
+          state: up
+           link: up
+         global: yes
+        address: 192.168.1.1
+`,
+		},
+		{
+			name: "address before type Proxy still avoids br0 collision",
+			proxy: `Interface, name = Proxy0:
+             id: Proxy0
+        address: 192.168.1.1
+           type: PROXY
+         global: yes
+`,
+		},
+		{
+			name: "global proxy with own system-name protects only its own link",
+			proxy: `Interface, name = Proxy0:
+             id: Proxy0
+           type: proxy
+    system-name: proxy0
+         global: yes
+        address: 192.168.1.1
+`,
+			wantProtected: []string{"proxy0"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			links := testLinks("br0", "proxy0")
+			got := fixtureView(links, bridge+tt.proxy, "", fixtureAddresses(1, "192.168.1.1"))
+			checkProtected(t, got, tt.wantProtected...)
+			assert.Equal(t, map[string]string{"br0": "Home network"}, got.Labels)
+		})
+	}
+}
+
+func TestConflictingIDRecordWithProxyTypeRetainsAddressProtection(t *testing.T) {
+	const raw = `Interface, name = Pppoe0:
+             id: Pppoe0
+        address: 198.51.100.10
+         global: yes
+             id: Proxy0
+           type: Proxy
+`
+	got := fixtureView(testLinks("ppp0"), raw, "", fixtureAddresses(1, "198.51.100.10"))
+	checkProtected(t, got, "ppp0")
+}
+
+func TestDownedNonProxyWANInterfaceRemainsProtected(t *testing.T) {
+	const raw = `Interface, name = ISP:
+             id: Pppoe0
+           type: PPPoE
+          state: down
+           link: down
+      connected: no
+         global: yes
+        address: 198.51.100.20
+`
+	got := fixtureView(testLinks("ppp0"), raw, "", fixtureAddresses(1, "198.51.100.20"))
+	checkProtected(t, got, "ppp0")
+}
+
 func TestCLIBounds(t *testing.T) {
 	for _, mode := range []string{"success", "oversize", "timeout", "exit-error", "invalid-command"} {
 		t.Run(mode, func(t *testing.T) {

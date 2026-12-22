@@ -212,3 +212,105 @@ policy, name = Policy0:
 	got := parsePolicyEgress([]byte(trace))
 	require.Equal(t, []string{"first", "second"}, got)
 }
+
+func TestParseInterfacesProxyTypeIgnoresAddress(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		raw       string
+		wantAddrs []string
+	}{
+		{
+			name: "type Proxy before address",
+			raw: `Interface, name = Proxy0:
+             id: Proxy0
+           type: Proxy
+        address: 192.168.1.1
+    system-name: proxy0
+         global: yes
+`,
+		},
+		{
+			name: "address before type Proxy",
+			raw: `Interface, name = Proxy0:
+             id: Proxy0
+        address: 192.168.1.1
+           type: Proxy
+`,
+		},
+		{
+			name: "case-insensitive lowercase proxy",
+			raw: `Interface, name = Proxy0:
+             id: Proxy0
+           type: proxy
+        address: 192.168.1.1
+`,
+		},
+		{
+			name: "case-insensitive uppercase PROXY",
+			raw: `Interface, name = Proxy0:
+             id: Proxy0
+        address: 192.168.1.1
+           type: PROXY
+`,
+		},
+		{
+			name: "conflicting Proxy and Bridge types keep address",
+			raw: `Interface, name = Mixed0:
+             id: Mixed0
+           type: Proxy
+           type: Bridge
+        address: 192.168.1.1
+`,
+			wantAddrs: []string{"192.168.1.1"},
+		},
+		{
+			name: "conflicting Bridge and Proxy types keep address",
+			raw: `Interface, name = Mixed1:
+             id: Mixed1
+           type: Bridge
+           type: Proxy
+        address: 192.168.1.1
+`,
+			wantAddrs: []string{"192.168.1.1"},
+		},
+		{
+			name: "conflicting ID with Proxy type keeps address",
+			raw: `Interface, name = Pppoe0:
+             id: Pppoe0
+        address: 198.51.100.10
+         global: yes
+             id: Proxy0
+           type: Proxy
+`,
+			wantAddrs: []string{"198.51.100.10"},
+		},
+		{
+			name: "non-Proxy type keeps address",
+			raw: `Interface, name = Home:
+             id: Bridge0
+           type: Bridge
+        address: 192.168.1.1
+`,
+			wantAddrs: []string{"192.168.1.1"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			records := parseInterfaces([]byte(tt.raw))
+			require.Len(t, records, 1)
+			gotAddrs := make([]string, 0, len(records[0].addrs))
+			for _, ip := range records[0].addrs {
+				gotAddrs = append(gotAddrs, ip.String())
+			}
+			if len(tt.wantAddrs) == 0 {
+				assert.Empty(t, gotAddrs)
+			} else {
+				assert.Equal(t, tt.wantAddrs, gotAddrs)
+			}
+			if tt.name == "type Proxy before address" {
+				assert.Equal(t, "Proxy0", records[0].id)
+				assert.Equal(t, []string{"proxy0"}, records[0].systems)
+				assert.Equal(t, "Keenetic WAN role", records[0].reason)
+			}
+		})
+	}
+}

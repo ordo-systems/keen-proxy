@@ -32,13 +32,23 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 	const noRecord = -2
 	column, memberColumn := noRecord, -1
 	inBridge, pendingMember := false, false
+	sawProxyType, sawOtherType := false, false
+	flush := func() {
+		if current.id != "" {
+			// KeeneticOS type: Proxy records report the upstream proxy server IP
+			// in address:, not a local Linux interface address.
+			if sawProxyType && !sawOtherType && !current.conflicting {
+				current.addrs = nil
+			}
+			records = append(records, current)
+		}
+		sawProxyType, sawOtherType = false, false
+	}
 	scan := bufio.NewScanner(bytes.NewReader(raw))
 	for scan.Scan() {
 		line := scan.Text()
 		if header, ok := strings.CutPrefix(line, "Interface, name = "); ok {
-			if current.id != "" {
-				records = append(records, current)
-			}
+			flush()
 			current = interfaceRecord{refs: appendReference(nil, strings.TrimSuffix(strings.TrimSpace(header), ":"))}
 			column, memberColumn = -1, -1
 			inBridge, pendingMember = false, false
@@ -89,6 +99,12 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 			if ip := parseIPv4(value); ip.IsValid() {
 				current.addrs = append(current.addrs, ip)
 			}
+		case "type":
+			if strings.EqualFold(value, "Proxy") {
+				sawProxyType = true
+			} else {
+				sawOtherType = true
+			}
 		case "description":
 			if len(value) <= 253 && strings.IndexFunc(value, unicode.IsControl) < 0 {
 				current.labelConflict = current.labelConflict || current.label != "" && current.label != value
@@ -107,9 +123,7 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 	if scan.Err() != nil {
 		return nil
 	}
-	if current.id != "" {
-		records = append(records, current)
-	}
+	flush()
 	return records
 }
 

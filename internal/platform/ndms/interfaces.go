@@ -76,13 +76,15 @@ const (
 // interfaceParser keeps the current record separate from address matches
 // already emitted. The colon position of the first id field sets alignment.
 type interfaceParser struct {
-	records     map[netip.Addr]Interface
-	idUses      map[string]int
-	info        Interface
-	addresses   []netip.Addr
-	column      int
-	single      bool
-	inWireGuard bool
+	records      map[netip.Addr]Interface
+	idUses       map[string]int
+	info         Interface
+	addresses    []netip.Addr
+	column       int
+	single       bool
+	inWireGuard  bool
+	sawProxyType bool
+	sawOtherType bool
 }
 
 func parseInterfaces(raw []byte, single bool) map[netip.Addr]Interface {
@@ -173,6 +175,11 @@ func (p *interfaceParser) readField(key, value string) bool {
 		p.info.Label = sanitizeLabel(value)
 	case "type":
 		p.info.WireGuard = strings.EqualFold(value, "Wireguard")
+		if strings.EqualFold(value, "Proxy") {
+			p.sawProxyType = true
+		} else {
+			p.sawOtherType = true
+		}
 	case "defaultgw":
 		p.info.DefaultGW = value == "yes"
 	}
@@ -185,6 +192,8 @@ func (p *interfaceParser) discardRecord() bool {
 		return false
 	}
 	p.addresses = p.addresses[:0]
+	p.sawProxyType = false
+	p.sawOtherType = false
 	p.column = outsideRecord
 	return true
 }
@@ -215,22 +224,28 @@ func sanitizeLabel(value string) string {
 }
 
 func (p *interfaceParser) flush() {
-	if !p.single && p.info.WireGuard && len(p.addresses) > 1 {
-		p.info.AssignedAddrs = slices.Clone(p.addresses)
-	}
-	for _, address := range p.addresses {
-		if previous, duplicate := p.records[address]; duplicate {
-			// A shared address cannot identify a link, but it can still
-			// provide conservative evidence of an uplink or VPN.
-			p.records[address] = Interface{
-				Record:    -1,
-				WireGuard: previous.WireGuard || p.info.WireGuard,
-				DefaultGW: previous.DefaultGW || p.info.DefaultGW,
+	// KeeneticOS type: Proxy records report the upstream proxy server IP in
+	// address:, not a local Linux interface address.
+	if !(p.sawProxyType && !p.sawOtherType) {
+		if !p.single && p.info.WireGuard && len(p.addresses) > 1 {
+			p.info.AssignedAddrs = slices.Clone(p.addresses)
+		}
+		for _, address := range p.addresses {
+			if previous, duplicate := p.records[address]; duplicate {
+				// A shared address cannot identify a link, but it can still
+				// provide conservative evidence of an uplink or VPN.
+				p.records[address] = Interface{
+					Record:    -1,
+					WireGuard: previous.WireGuard || p.info.WireGuard,
+					DefaultGW: previous.DefaultGW || p.info.DefaultGW,
+				}
+			} else {
+				p.records[address] = p.info
 			}
-		} else {
-			p.records[address] = p.info
 		}
 	}
 	p.addresses = p.addresses[:0]
+	p.sawProxyType = false
+	p.sawOtherType = false
 	p.info = Interface{Record: p.info.Record + 1}
 }

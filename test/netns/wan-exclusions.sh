@@ -297,6 +297,16 @@ Interface, name = ISP:
         address: 192.168.78.1
          global: yes
       defaultgw: yes
+Interface, name = Proxy0:
+             id: Proxy0
+           type: Proxy
+    description: Local proxy
+        address: 192.168.77.1
+          state: down
+           link: down
+      connected: no
+         global: yes
+      defaultgw: no
 NDM
 	;;
 '-c show ip policy')

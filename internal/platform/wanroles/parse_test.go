@@ -215,9 +215,12 @@ policy, name = Policy0:
 
 func TestParseInterfacesProxyTypeIgnoresAddress(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		raw       string
-		wantAddrs []string
+		name        string
+		raw         string
+		wantAddrs   []string
+		wantID      string
+		wantSystems []string
+		wantReason  string
 	}{
 		{
 			name: "type Proxy before address",
@@ -228,6 +231,9 @@ func TestParseInterfacesProxyTypeIgnoresAddress(t *testing.T) {
     system-name: proxy0
          global: yes
 `,
+			wantID:      "Proxy0",
+			wantSystems: []string{"proxy0"},
+			wantReason:  "Keenetic WAN role",
 		},
 		{
 			name: "address before type Proxy",
@@ -306,10 +312,14 @@ func TestParseInterfacesProxyTypeIgnoresAddress(t *testing.T) {
 			} else {
 				assert.Equal(t, tt.wantAddrs, gotAddrs)
 			}
-			if tt.name == "type Proxy before address" {
-				assert.Equal(t, "Proxy0", records[0].id)
-				assert.Equal(t, []string{"proxy0"}, records[0].systems)
-				assert.Equal(t, "Keenetic WAN role", records[0].reason)
+			if tt.wantID != "" {
+				assert.Equal(t, tt.wantID, records[0].id)
+			}
+			if len(tt.wantSystems) > 0 {
+				assert.Equal(t, tt.wantSystems, records[0].systems)
+			}
+			if tt.wantReason != "" {
+				assert.Equal(t, tt.wantReason, records[0].reason)
 			}
 		})
 	}

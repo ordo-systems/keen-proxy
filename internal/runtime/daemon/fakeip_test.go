@@ -78,6 +78,7 @@ func TestFakeIPWaitsForFirewallRepairVerification(t *testing.T) {
 	d.plan.FakeIP = true
 	d.plan.DNSPort = 53
 	d.plan.Interfaces = []string{"lan0"}
+	d.route.Interfaces = d.plan.Interfaces
 	d.plan.Sources = []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
 	probe := &fakeIPVerificationRunner{watchdogRunner: runner, duringCheck: func() {
 		assert.Nil(t, d.clientFakeIP(peer).Address, "DNS could issue synthetic addresses before the repair was verified")

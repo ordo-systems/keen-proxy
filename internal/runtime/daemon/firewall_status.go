@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
 // FirewallStatus exposes firewall evidence independently of process liveness.
@@ -140,9 +139,10 @@ func recordFirewallStatusHooks(dst, hooks map[string]bool) bool {
 }
 
 // firewallStatusStateLocked requires route evidence only when the TPROXY
-// rules are otherwise ready. Missing rules already establish incompleteness.
+// rules are otherwise ready and have ingress. Missing rules already establish
+// incompleteness.
 func (d *Daemon) firewallStatusStateLocked(st FirewallStatus, ready bool) string {
-	if ready && st.TProxyMark != nil {
+	if ready && st.TProxyMark != nil && len(d.plan.Interfaces) != 0 {
 		if st.TProxyRoute == nil {
 			return "unknown"
 		}
@@ -172,9 +172,17 @@ func (d *Daemon) firewallPlanReadyLocked() bool {
 		(!isNativeNFT(d.plan) || len(d.plan.Interfaces) != 0)
 }
 
+// tproxyRouteStatusLocked returns nil if the route state is unknown or if the
+// current plan has no eligible ingress and therefore needs no policy route.
 func (d *Daemon) tproxyRouteStatusLocked(cfg *model.Config) *bool {
-	route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
-	ready, err := d.checkTProxyRoute(route)
+	ingress := d.plan.Interfaces
+	if d.plan.Mode == "" {
+		ingress = cfg.LAN.IngressInterfaces() // No plan has resolved eligibility yet.
+	}
+	if len(ingress) == 0 {
+		return nil
+	}
+	ready, err := d.checkTProxyRoute(tproxyRouteFor(cfg, ingress))
 	if err != nil {
 		return nil
 	}
@@ -184,6 +192,9 @@ func (d *Daemon) tproxyRouteStatusLocked(cfg *model.Config) *bool {
 func (d *Daemon) nativeRouteHealthyLocked() bool {
 	if !isNativeNFT(d.plan) || d.plan.Mode != model.InterceptTProxy {
 		return true
+	}
+	if len(d.plan.Interfaces) == 0 {
+		return d.routeRelease == nil
 	}
 	if d.cfg == nil {
 		return false

@@ -174,7 +174,7 @@ func (d *Daemon) statusSnapshot(routerTime routertime.Settings) (Status, statusF
 	}
 	if isNativeNFT(d.plan) && d.plan.Mode == model.InterceptTProxy {
 		probe.checkNativeRoute = true
-		probe.nativeRoute = netfilter.TProxyRoute{Mark: d.cfg.Intercept.FWMark, Table: d.cfg.Intercept.RouteTable}
+		probe.nativeRoute = tproxyRouteFor(d.cfg, d.plan.Interfaces)
 		probe.checkRoute = d.checkTProxyRoute
 	}
 	return st, probe, true

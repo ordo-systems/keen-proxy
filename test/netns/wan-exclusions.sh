@@ -459,10 +459,25 @@ ip link set lan78 up
 start_main
 wait_ingress br0 present || { tail -30 /tmp/keenproxy.log; fail "#264 original daemon did not recover"; }
 
+tproxy_route() { # ingress, client IPv4
+	ip -4 route get 198.51.100.2 from "$2" iif "$1" mark 0x2000
+}
+
 # Independent safety counterexample: Linux really sends traffic through this
 # policy-only WAN, even though its interface is a plausible numbered LAN.
 wan_apply 'remove explicit WAN exclusions' br0 veth-w '' lan78 br2
 probe_lan client78 192.168.78.10 0.0.0.0 198.51.100.1 22630
+tproxy_route lan78 192.168.78.10 | grep -q '^local ' || fail "eligible lan78 has no TPROXY policy route"
+ip -4 monitor route rule >/tmp/policy-monitor.log 2>&1 &
+policy_monitor=$!
+# Wait until the monitor has subscribed, or it could miss the events checked below.
+for i in $(seq 1 50); do
+	ip rule add pref 10442 to 192.0.2.61/32 lookup 4242
+	ip rule del pref 10442
+	grep -q '10442:' /tmp/policy-monitor.log && break
+	sleep 0.1
+done
+grep -q '10442:' /tmp/policy-monitor.log || fail "ip monitor did not start reporting policy rules"
 ip rule add pref 10443 to 192.0.2.62/32 lookup 4243
 ip route add default via 192.168.78.10 dev lan78 table 4243
 ip route get 192.0.2.62 from 192.168.77.10 iif br0 | grep -Fq 'dev lan78 table 4243' ||
@@ -471,14 +486,50 @@ ip netns exec client ping -n -c1 -W2 192.0.2.62 >/dev/null || fail "traffic cann
 wait_ingress lan78 absent || { iptables-save; fail "policy-only WAN did not retire its ingress rules"; }
 probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22640
 probe_lan client79 192.168.79.10 0.0.0.0      198.51.100.1 22650
+policy_only_route=$(tproxy_route lan78 192.168.78.10) || fail "cannot look up marked traffic from the policy-only WAN"
+case "$policy_only_route" in
+local\ *) fail "policy-only WAN kept its TPROXY policy route: $policy_only_route" ;;
+esac
+if ip -4 rule show priority 10100 | grep -q ' iif lan78 '; then fail "policy-only WAN kept its TPROXY policy rule"; fi
+tproxy_route br2 192.168.79.10 | grep -q '^local ' || fail "br2 lost its TPROXY policy route"
+kill "$policy_monitor"
+wait "$policy_monitor" || :
+grep -q '^Deleted 10100:.* iif lan78 ' /tmp/policy-monitor.log ||
+	{ cat /tmp/policy-monitor.log; fail "monitor did not observe removal of the lan78 policy rule"; }
+if grep -Eq '^Deleted (10100:.* iif (br0|br2) |local default .*table 120)' /tmp/policy-monitor.log; then
+	cat /tmp/policy-monitor.log
+	fail "excluding lan78 interrupted TPROXY policy routing of other interfaces"
+fi
 ok "a real policy-only WAN stays direct while br2 keeps TCP, UDP and DNS interception"
 
 wan_apply 'policy-only WAN as sole ingress' lan78 veth-w ''
 probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22660
+sole_rules=$(ip -4 rule show priority 10100)
+[ -z "$sole_rules" ] || fail "TPROXY policy rules without eligible ingress: $sole_rules"
 ok "a real policy-only WAN stays direct even when it is the sole configured ingress"
 
+# Startup without eligible ingress must still remove an older release's rule.
+kill -TERM "$KPID"
+wait "$KPID"
+ip -4 rule add priority 10100 fwmark 0x2000/0x2000 table 120
+start_main
+for i in $(seq 1 50); do
+	[ -z "$(ip -4 rule show priority 10100)" ] && break
+	sleep 0.2
+done
+[ -z "$(ip -4 rule show priority 10100)" ] ||
+	{ tail -30 /tmp/keenproxy.log; fail "startup without eligible ingress kept the legacy policy rule"; }
+probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22670
+ok "startup without eligible ingress retires a legacy unscoped policy rule"
+
+ip -4 rule add priority 10100 fwmark 0x2000/0x2000 table 120
 ip rule del pref 10443
 ip route del default via 192.168.78.10 dev lan78 table 4243
+wait_ingress lan78 present || { tail -30 /tmp/keenproxy.log; fail "legacy policy rule blocked recovery of lan78"; }
+sole_rules=$(ip -4 rule show priority 10100)
+[ "$(printf '%s\n' "$sole_rules" | grep -c .)" = 1 ] && printf '%s\n' "$sole_rules" | grep -q ' iif lan78 ' ||
+	fail "recovered ingress did not replace the legacy policy rule: $sole_rules"
+ok "ingress recovery replaces a legacy unscoped policy rule"
 ip -n client78 addr del 192.0.2.62/32 dev lo
 ip -n wan addr del 192.0.2.62/32 dev lo
 if [ -n "$standby_altname" ]; then

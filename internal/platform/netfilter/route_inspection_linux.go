@@ -16,9 +16,10 @@ func (a routeOpsAdapter) DumpIPv4Rules(visit func([]byte) bool) error {
 
 // routeInspection adapts netfilter's unexported routeOps to topology.RouteInspection.
 type routeInspection struct {
-	ops         routeOps
-	retireRule  *netlink.Rule
-	retireRoute *netlink.Route
+	ops                 routeOps
+	retireRules         []*netlink.Rule
+	retireRoute         *netlink.Route
+	allowLegacyUnscoped bool
 }
 
 func (v *routeInspection) view() topology.RouteInspection {
@@ -27,17 +28,21 @@ func (v *routeInspection) view() topology.RouteInspection {
 		ops = routeOpsAdapter{v.ops}
 	}
 	return topology.RouteInspection{
-		Ops:         ops,
-		RetireRule:  v.retireRule,
-		RetireRoute: v.retireRoute,
+		Ops:                 ops,
+		RetireRules:         v.retireRules,
+		RetireRoute:         v.retireRoute,
+		AllowLegacyUnscoped: v.allowLegacyUnscoped,
 	}
 }
 
 func (v *routeInspection) existingPolicyRule(want *netlink.Rule) (bool, error) {
 	tv := v.view()
-	found, err := tv.ExistingPolicyRule(want)
-	v.retireRule = tv.RetireRule
-	return found, err
+	return tv.ExistingPolicyRule(want)
+}
+
+func (v *routeInspection) removableUnscopedRules(legacy *netlink.Rule) (int, error) {
+	tv := v.view()
+	return tv.RemovableUnscopedRules(legacy)
 }
 
 func (v *routeInspection) localDefault(want *netlink.Route) (found, occupied bool, err error) {

@@ -42,7 +42,11 @@ type daemonHooks struct {
 	acquireTProxyRoute   func(netfilter.TProxyRoute) (func() error, error)
 	checkTProxyRoute     func(netfilter.TProxyRoute) (bool, error)
 	preflightTProxyRoute func(netfilter.TProxyRoute) error
-	readLabels           func(context.Context) map[string]string
+	reconcileTProxyRoute func(*netfilter.TProxyRouteLease, netfilter.TProxyRoute) error
+	// retireLegacyTProxyRoute removes an older release's unscoped rule when
+	// there is no ingress to acquire a route for.
+	retireLegacyTProxyRoute func(netfilter.TProxyRoute) error
+	readLabels              func(context.Context) map[string]string
 }
 
 // domainRuntime holds domain-observation caching, background resolution and

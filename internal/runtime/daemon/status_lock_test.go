@@ -386,6 +386,7 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 					opt: Options{Firewall: &netfilter.Firewall{Run: probe}},
 					cfg: &model.Config{
 						Revision: "nft-rev",
+						LAN:      model.LAN{Interface: "br-lan"},
 						Firewall: model.Firewall{Backend: model.FirewallBackendNFTables},
 						Intercept: model.Intercept{
 							Mode:       model.InterceptTProxy,
@@ -400,7 +401,7 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 					daemonHooks: daemonHooks{
 						checkTProxyRoute: func(route netfilter.TProxyRoute) (bool, error) {
 							routeChecks++
-							assert.Equal(t, netfilter.TProxyRoute{Mark: 0x100, Table: 100}, route)
+							assert.Equal(t, netfilter.TProxyRoute{Mark: 0x100, Table: 100, Interfaces: []string{"br-lan"}}, route)
 							return tc.routeReady, tc.routeErr
 						},
 					},

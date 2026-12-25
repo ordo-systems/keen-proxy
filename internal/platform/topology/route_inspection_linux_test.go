@@ -116,11 +116,13 @@ func TestRouteInspectionMatchesAndRejectsPolicyRules(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found, "ExistingPolicyRule(exact)")
 
-	view = RouteInspection{Ops: &stubRouteOps{rules: [][]byte{exact}}, RetireRule: want}
+	view = RouteInspection{Ops: &stubRouteOps{rules: [][]byte{exact}}, RetireRules: []*netlink.Rule{want}}
 	found, err = view.ExistingPolicyRule(want)
 	require.NoError(t, err)
 	require.False(t, found, "ExistingPolicyRule(retired)")
-	require.Nil(t, view.RetireRule, "ExistingPolicyRule(retired)")
+	found, err = view.ExistingPolicyRule(want)
+	require.NoError(t, err)
+	require.False(t, found, "a repeated inspection must project the same retirement")
 
 	view = RouteInspection{Ops: &stubRouteOps{rules: [][]byte{shadow, exact}}}
 	found, err = view.ExistingPolicyRule(want)
@@ -130,6 +132,118 @@ func TestRouteInspectionMatchesAndRejectsPolicyRules(t *testing.T) {
 	matched, err := view.MatchingPolicyRule(exact[:unix.SizeofRtMsg-1], want)
 	require.ErrorIs(t, err, ErrInvalidPolicyRule, "MatchingPolicyRule(short)")
 	assert.False(t, matched, "MatchingPolicyRule(short)")
+}
+
+func TestRouteInspectionScopesRulesByIngress(t *testing.T) {
+	const mark, table, priority = 0x400, 101, 10100
+	mask := uint32(mark)
+	scoped := func(name string) *netlink.Rule {
+		return &netlink.Rule{
+			Family: unix.AF_INET, Type: unix.FR_ACT_TO_TBL, Mark: mark, Mask: &mask,
+			Table: table, Priority: priority, IifName: name,
+		}
+	}
+	iif := func(name string) *nl.RtAttr { return nl.NewRtAttr(unix.FRA_IIFNAME, []byte(name)) }
+	lookup := func(extra ...*nl.RtAttr) []byte {
+		return testPolicyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mask, priority, extra...)
+	}
+	terminal := func(at uint32, extra ...*nl.RtAttr) []byte {
+		return testPolicyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mask, at, extra...)
+	}
+	flagged := func(data []byte, flags uint32) []byte {
+		nl.DeserializeRtMsg(data).Flags |= flags
+		return data
+	}
+	br0, br2 := lookup(iif("br0\x00")), lookup(iif("br2\x00"))
+	unscoped := lookup()
+	retire := []*netlink.Rule{scoped("br0"), scoped("br2")}
+	const conflict, shadow = "conflicting policy rule", "shadows TPROXY"
+
+	for _, tc := range []struct {
+		name        string
+		rules       [][]byte
+		retire      []*netlink.Rule
+		allowLegacy bool
+		found       bool
+		err         string
+	}{
+		{name: "same ingress matches", rules: [][]byte{br0}, found: true},
+		{name: "same ingress while its link is absent", rules: [][]byte{flagged(lookup(iif("br0\x00")), unix.FIB_RULE_IIF_DETACHED)}, found: true},
+		{name: "another ingress is disjoint", rules: [][]byte{br2}},
+		{name: "terminal rule for another ingress is disjoint", rules: [][]byte{terminal(priority, iif("br2\x00")), br0}, found: true},
+		{name: "terminal rule for the same ingress conflicts", rules: [][]byte{terminal(priority, iif("br0\x00"))}, err: conflict},
+		{name: "inverted rule for another ingress conflicts", rules: [][]byte{flagged(lookup(iif("br2\x00")), unix.FIB_RULE_INVERT)}, err: conflict},
+		{name: "unscoped rule conflicts by default", rules: [][]byte{unscoped, br0}, err: conflict},
+		{name: "legacy rule is tolerated on request", rules: [][]byte{unscoped}, allowLegacy: true},
+		{name: "legacy rule does not hide the scoped rule", rules: [][]byte{unscoped, br0}, allowLegacy: true, found: true},
+		{name: "foreign unscoped action conflicts", rules: [][]byte{terminal(priority)}, allowLegacy: true, err: conflict},
+		{name: "foreign unscoped table conflicts", rules: [][]byte{testPolicyRuleMessage(unix.FR_ACT_TO_TBL, table+1, mark, mask, priority)}, allowLegacy: true, err: conflict},
+		{name: "inverted legacy lookalike conflicts", rules: [][]byte{flagged(lookup(), unix.FIB_RULE_INVERT)}, allowLegacy: true, err: conflict},
+		{name: "earlier rule for another ingress does not shadow", rules: [][]byte{terminal(priority-1, iif("br2\x00")), br0}, found: true},
+		{name: "earlier rule for the same ingress shadows", rules: [][]byte{terminal(priority-1, iif("br0\x00")), br0}, err: shadow},
+		{name: "earlier unscoped rule shadows", rules: [][]byte{terminal(priority - 1), br0}, err: shadow},
+		{name: "earlier inverted rule for another ingress shadows", rules: [][]byte{flagged(terminal(priority-1, iif("br2\x00")), unix.FIB_RULE_INVERT), br0}, err: shadow},
+		{name: "earlier inverted rule for the same ingress does not shadow", rules: [][]byte{flagged(terminal(priority-1, iif("br0\x00")), unix.FIB_RULE_INVERT), br0}, found: true},
+		{name: "every owned rule is retired", rules: [][]byte{br2, br0}, retire: retire},
+		{name: "retirement keeps a duplicate", rules: [][]byte{br0, br2, br0}, retire: retire, found: true},
+		{name: "empty interface payload", rules: [][]byte{lookup(iif(""))}, err: ErrInvalidPolicyRule.Error()},
+		{name: "empty interface name", rules: [][]byte{lookup(iif("\x00"))}, err: ErrInvalidPolicyRule.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := RouteInspection{Ops: &stubRouteOps{rules: tc.rules}, RetireRules: tc.retire, AllowLegacyUnscoped: tc.allowLegacy}
+			found, err := view.ExistingPolicyRule(scoped("br0"))
+			assert.Equal(t, tc.found, found)
+			if tc.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.err)
+			}
+		})
+	}
+}
+
+func TestRemovableUnscopedRulesRefusesAmbiguousDeletion(t *testing.T) {
+	const mark, table, priority = 0x400, 101, 10100
+	mask := uint32(mark)
+	legacy := &netlink.Rule{
+		Family: unix.AF_INET, Type: unix.FR_ACT_TO_TBL, Mark: mark, Mask: &mask, Table: table, Priority: priority,
+	}
+	lookup := func(table, mark, priority uint32, extra ...*nl.RtAttr) []byte {
+		return testPolicyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority, extra...)
+	}
+	iif := nl.NewRtAttr(unix.FRA_IIFNAME, []byte("br0\x00"))
+	unscoped, scoped := lookup(table, mark, priority), lookup(table, mark, priority, iif)
+	unrelated := [][]byte{
+		lookup(table, mark, priority-1, iif), lookup(table+1, mark, priority, iif), lookup(table, mark<<1, priority, iif),
+		testPolicyRuleMessage(unix.FR_ACT_PROHIBIT, table, mark, mark, priority, iif),
+	}
+	retired := *legacy
+	retired.IifName = "br0"
+	for _, tc := range []struct {
+		name    string
+		rules   [][]byte
+		retire  []*netlink.Rule
+		want    int
+		refused bool
+	}{
+		{name: "absent", rules: [][]byte{scoped}},
+		{name: "alone", rules: [][]byte{unscoped}, want: 1},
+		{name: "with unrelated rules", rules: append(unrelated, unscoped), want: 1},
+		{name: "before a scoped rule", rules: [][]byte{unscoped, scoped}, refused: true},
+		{name: "after a scoped rule", rules: [][]byte{scoped, unscoped}, refused: true},
+		{name: "with a scoped rule released first", rules: [][]byte{scoped, unscoped}, retire: []*netlink.Rule{&retired}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := RouteInspection{Ops: &stubRouteOps{rules: tc.rules}, RetireRules: tc.retire}
+			count, err := view.RemovableUnscopedRules(legacy)
+			if tc.refused {
+				require.ErrorContains(t, err, "cannot safely remove the unscoped policy rule")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, count)
+		})
+	}
 }
 
 func TestFindLocalDefaultMatchesCompatibleSlot(t *testing.T) {

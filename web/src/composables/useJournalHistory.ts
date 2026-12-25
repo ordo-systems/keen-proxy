@@ -16,6 +16,7 @@ export function useJournalHistory(
   // Publish whole snapshots so the view can defer rendering without observing partial updates.
   const entries = shallowRef<JournalEntry[]>([])
   const facets = ref<Record<string, string[]>>({})
+  const clientNames = ref<Record<string, string[]>>({})
   const hasMore = ref(false)
   const needsRefresh = ref(false)
   const loading = ref(false)
@@ -64,6 +65,7 @@ export function useJournalHistory(
     needsRefresh.value = false
     entries.value = []
     facets.value = {}
+    clientNames.value = {}
     unread.value.clear()
     unreadOverflow.value = false
   }
@@ -126,6 +128,7 @@ export function useJournalHistory(
       }
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
+      clientNames.value = page.client_names ?? {}
       if (more && unread.value.size) {
         for (const { id } of entries.value) {
           unread.value.delete(id)
@@ -160,6 +163,7 @@ export function useJournalHistory(
             generation = pending.generation
             entries.value = liveRows.sort((a, b) => b.id - a.id)
             facets.value = {}
+            clientNames.value = {}
             liveCapacity = limit.value
             streamPage = 'live-only'
           }
@@ -189,6 +193,7 @@ export function useJournalHistory(
     generation = nextGeneration
     entries.value = []
     facets.value = {}
+    clientNames.value = {}
     unread.value.clear()
     unreadOverflow.value = false
     pausedGap = false
@@ -294,5 +299,5 @@ export function useJournalHistory(
     return visible
   }
 
-  return { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
+  return { entries, facets, clientNames, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
 }

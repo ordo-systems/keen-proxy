@@ -819,6 +819,9 @@ type Page struct {
 	HasMore    bool    `json:"has_more"`
 	// Facets contains column-filter values across the whole in-memory journal.
 	Facets map[string][]string `json:"facets"`
+	// ClientNames labels the client facet with the event-time names retained in
+	// memory. Like Entry.ClientName, only the authenticated panel may expose it.
+	ClientNames map[string][]string `json:"-"`
 }
 
 // Find returns matching entries from newest to oldest.
@@ -828,7 +831,7 @@ func (j *Journal) Find(q Query, fields []string) Page {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	p := Page{Generation: j.generation, Entries: []Entry{}, Facets: map[string][]string{}}
+	p := Page{Generation: j.generation, Entries: []Entry{}, Facets: map[string][]string{}, ClientNames: map[string][]string{}}
 	seen := map[string]map[string]bool{}
 	for _, f := range fields {
 		seen[f] = map[string]bool{}
@@ -839,6 +842,11 @@ func (j *Journal) Find(q Query, fields []string) Page {
 			if v := e.field(f); v != "" && !seen[f][v] {
 				seen[f][v] = true
 				p.Facets[f] = append(p.Facets[f], v)
+			}
+		}
+		if e.ClientName != "" && seen["client"] != nil {
+			if ip := e.field("client"); !slices.Contains(p.ClientNames[ip], e.ClientName) {
+				p.ClientNames[ip] = append(p.ClientNames[ip], e.ClientName)
 			}
 		}
 		if q.Before != 0 && e.ID >= q.Before {

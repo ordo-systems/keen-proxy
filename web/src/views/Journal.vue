@@ -32,7 +32,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../domain/journal'
+import { clientFilterLabel, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../domain/journal'
 import { firewallJournalEntry } from '../domain/firewallJournal'
 import { journalTime, routerTimestamp } from '../composables/useRouterTimestamp'
 import { store, targetLabel } from '../composables/store'
@@ -57,7 +57,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel: changeHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
+const { entries, facets, clientNames, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel: changeHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -418,7 +418,7 @@ const columns = computed<DataTableColumns<JournalEntry>>(() => {
           title: t('journal.device'),
           key: 'client',
           width: 140,
-          ...filterColumn('client', (v) => v),
+          ...filterColumn('client', (v) => clientFilterLabel(v, clientNames.value[v])),
           render: (e) => h('div', { title: e.client, style: { overflowWrap: 'anywhere' } }, [
             e.client_name && h('bdi', e.client_name),
             h('div', { class: 'mono' }, clientIP(e.client)),

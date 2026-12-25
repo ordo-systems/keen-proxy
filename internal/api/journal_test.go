@@ -48,6 +48,15 @@ func TestClientNameOnlyInLivePanel(t *testing.T) {
 		require.Equal(t, 2, strings.Count(w.Body.String(), `"client_name":"Desk phone"`), w.Body.String())
 		require.Contains(t, w.Body.String(), "192.0.2.10:123")
 	}
+	// The device filter is labelled from the whole journal, not from the returned rows.
+	j.Add(journal.Entry{Client: "192.0.2.10:789", ClientName: "Tablet"})
+	w := do(t, h, "GET", "/api/journal/routes?q=missing&client=192.0.2.99", "", "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var page struct {
+		Names map[string][]string `json:"client_names"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page))
+	require.Equal(t, map[string][]string{"192.0.2.10": {"Tablet", "Desk phone"}}, page.Names)
 	export := do(t, h, "GET", "/api/journal/routes/export", "", "secret", lan)
 	require.Equal(t, http.StatusOK, export.Code, export.Body.String())
 	require.NotContains(t, export.Body.String(), "Desk phone")
@@ -58,7 +67,7 @@ func TestClientNameOnlyInLivePanel(t *testing.T) {
 	require.Contains(t, string(raw), "example.org")
 	require.NotContains(t, string(raw), "Desk phone")
 	require.NotContains(t, string(raw), `"client_name"`)
-	w := do(t, h, "GET", "/api/devices", "", "secret", lan)
+	w = do(t, h, "GET", "/api/devices", "", "secret", lan)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 }

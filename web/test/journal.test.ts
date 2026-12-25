@@ -159,3 +159,7 @@ test('device filter labels an address with its names and keeps unnamed addresses
   assert.equal(clientFilterLabel('192.168.7.4'), '192.168.7.4')
   assert.equal(clientFilterLabel('192.168.7.4', ['Tablet', 'Desk phone']), '\u2068Tablet\u2069, \u2068Desk phone\u2069 · 192.168.7.4')
 })
+
+test('device filter label drops direction controls carried inside a name', () => {
+  assert.equal(clientFilterLabel('192.168.7.4', ['a\u2069\u202Eb']), '\u2068ab\u2069 · 192.168.7.4')
+})

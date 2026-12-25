@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, type Ref } from 'vue'
-import { appendJournalPage, isRemoteQUICCancel } from '../domain/journal.ts'
+import { appendJournalPage, clientIP, isRemoteQUICCancel } from '../domain/journal.ts'
 import type { JournalEntry, JournalKind, JournalPage } from '../types.ts'
 
 // An open panel keeps its JavaScript across navigation, but not a document reload.
@@ -38,6 +38,16 @@ export function useJournalHistory(
     lostLive: boolean
     lostUnread: boolean
   } | undefined
+
+  // Stream events can bring an address or name that the page snapshot predates.
+  function noteClient({ client, client_name }: JournalEntry) {
+    const ip = clientIP(client)
+    if (kind() !== 'routes' || !ip) return
+    const ips = facets.value.client ?? []
+    if (!ips.includes(ip)) facets.value.client = [...ips, ip].sort()
+    const names = clientNames.value[ip] ?? []
+    if (client_name && !names.includes(client_name)) clientNames.value[ip] = [client_name, ...names]
+  }
 
   function requireFirstPage() {
     historyCursor = undefined
@@ -129,6 +139,7 @@ export function useJournalHistory(
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
       clientNames.value = page.client_names ?? {}
+      for (const { entry } of accepted?.updates.values() ?? []) noteClient(entry)
       if (more && unread.value.size) {
         for (const { id } of entries.value) {
           unread.value.delete(id)
@@ -226,6 +237,7 @@ export function useJournalHistory(
       requirePanelReload()
       return false
     }
+    if (streamPage === 'ready' && generation === eventGeneration) noteClient(entry)
     if (matches && !matches(entry)) return false
     if (streamPage !== 'detached') {
       if (generation && generation !== eventGeneration) return false

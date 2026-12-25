@@ -757,3 +757,18 @@ test('a superseded untagged response cannot block a healthy journal', async () =
   assert.deepEqual(journal.ids(), [10, 9])
   assert.equal(journal.receive(entry(11), true), true)
 })
+
+test('the device filter learns addresses and names from the stream, including filtered-out rows', async () => {
+  const journal = setup('routes')
+  const initial = journal.load()
+  journal.receive({ ...entry(3), client: '192.0.2.11:1', client_name: 'Early' }, true)
+  journal.requests[0]!.respond({ ...page([2]), facets: { client: ['192.0.2.10'] } })
+  await initial
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10', '192.0.2.11'])
+
+  journal.receive({ ...entry(4), client: '192.0.2.10:1', client_name: 'Phone' }, true)
+  journal.receive({ ...entry(5), client: '192.0.2.10:2', client_name: 'Tablet' }, true, 'generation-a', () => false)
+  journal.receive({ ...entry(6), client: '192.0.2.12:1', client_name: 'Stale' }, true, 'generation-b')
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10', '192.0.2.11'])
+  assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Tablet', 'Phone'], '192.0.2.11': ['Early'] })
+})

@@ -57,6 +57,10 @@ func TestClientNameOnlyInLivePanel(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page))
 	require.Equal(t, map[string][]string{"192.0.2.10": {"Tablet", "Desk phone"}}, page.Names)
+	// Choosing a labelled entry filters by address, so unnamed rows stay included.
+	w = do(t, h, "GET", "/api/journal/routes?client=192.0.2.10", "", "secret", lan)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "192.0.2.10:456")
 	export := do(t, h, "GET", "/api/journal/routes/export", "", "secret", lan)
 	require.Equal(t, http.StatusOK, export.Code, export.Body.String())
 	require.NotContains(t, export.Body.String(), "Desk phone")

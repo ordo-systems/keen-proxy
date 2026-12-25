@@ -72,7 +72,12 @@ func (s *Server) ResolveFakeIP(ctx context.Context, req *dns.Msg, peer netip.Add
 		ctx = context.WithValue(ctx, clientKey{}, peer.String())
 	}
 	upstream, when := s.resolve(ctx, req, legacyFallback)
-	if when.IsZero() || upstream.Rcode != dns.RcodeSuccess || upstream.Truncated {
+	// A local answer has no receipt time. allow still guards its destination.
+	local := false
+	if s.cfg.LocalRecord != nil {
+		_, local = s.cfg.LocalRecord(req.Question[0].Name)
+	}
+	if when.IsZero() && !local || upstream.Rcode != dns.RcodeSuccess || upstream.Truncated {
 		return nil, errors.New("FakeIP real resolution failed")
 	}
 	addresses, ttl := realAnswerA(req.Question[0], upstream, allow)

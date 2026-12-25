@@ -31,7 +31,7 @@ const visible = {
   api: ['listen', 'no_token_from'],
   lan: ['interface', 'wan', 'additional_interfaces', 'additional_wans', 'confirmed_lans'],
   intercept: ['mode', 'tcp_port', 'udp_port', 'fwmark', 'route_table'],
-  dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources'],
+  dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources', 'records'],
   filters: ['exceptions'],
   firewall: ['backend'],
   openwrt_scope: ['ingress', 'group', 'dns_listen', 'tcp_port', 'reply_mark'],
@@ -85,6 +85,9 @@ function display(routes: Map<string, string>, field: string, value: unknown, tra
     // Review the interfaces, not the opaque device evidence.
     const names = Object.keys(value)
     return names.length > 4 ? translate('review.items', { n: names.length }) : names.map(label).join(', ') || '—'
+  }
+  if (field === 'records' && Array.isArray(value)) {
+    return display(routes, '', value.map(record => `${record?.name || '—'} (${record?.ip || '—'})`), translate)
   }
   if (typeof value === 'boolean') return translate(value ? 'review.on' : 'review.off')
   if (typeof value === 'number') return String(value)

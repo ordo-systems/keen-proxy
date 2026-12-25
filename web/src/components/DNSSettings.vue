@@ -5,7 +5,8 @@ import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NM
 import { api } from '../api'
 import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../composables/store'
 import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsUDPProfileEndpoint, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../domain/dnsSettings'
-import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, RouterInterface } from '../types'
+import type { DNSRecordError } from '../domain/dnsRecords'
+import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, DNSRecord, RouterInterface } from '../types'
 const props = defineProps<{ active: boolean }>()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
@@ -88,6 +89,16 @@ const bypassSources = computed({
     else delete dns.value.bypass_sources
   },
 })
+const records = computed({
+  get: () => dns.value.records ?? [],
+  set: (list: DNSRecord[]) => {
+    if (list.length) dns.value.records = list
+    else delete dns.value.records
+  },
+})
+function recordError(index: number, field: DNSRecordError['field']) {
+  return store.invalidDNSRecords.value.find(error => error.index === index && error.field === field)?.reason
+}
 const choices = computed(() => [customChoice(), ...resolverOptions.value.map(resolverChoice)])
 const selectedResolvers = computed(() => slots.map(({ index }) =>
   selectedResolversFor(dns.value.upstreams[index] ?? ''),
@@ -361,6 +372,43 @@ onMounted(async () => {
         </div>
       </template>
     </section>
+    <section class="dns-section">
+      <h2>{{ t('settings.dnsRecords') }}</h2>
+      <p class="hint">{{ t('settings.dnsRecordsHint') }}</p>
+      <p class="hint">{{ t('settings.dnsRecordsLimits') }}</p>
+      <NDynamicInput
+        v-model:value="records"
+        class="dns-records"
+        :min="0"
+        :aria-label="t('settings.dnsRecords')"
+        role="group"
+        :on-create="() => ({ name: '', ip: '' })"
+      >
+        <template #create-button-default>{{ t('settings.dnsRecordsAdd') }}</template>
+        <template #default="{ value, index }: { value: DNSRecord; index: number }">
+          <div class="dns-record">
+            <div v-for="field in (['name', 'ip'] as const)" :key="field">
+              <NInput
+                :value="value[field]"
+                :status="recordError(index, field) ? 'error' : undefined"
+                :placeholder="field === 'name' ? 'nas.home.arpa' : '192.168.1.10'"
+                :input-props="{
+                  'aria-label': t(field === 'name' ? 'settings.dnsRecordName' : 'settings.dnsRecordIP', { n: index + 1 }),
+                  'aria-invalid': recordError(index, field) ? 'true' : undefined,
+                  'aria-describedby': recordError(index, field) ? `dns-record-${index}-${field}` : undefined,
+                  autocomplete: 'off',
+                  spellcheck: false,
+                }"
+                @update:value="records[index]![field] = $event.trim()"
+              />
+              <p v-if="recordError(index, field)" :id="`dns-record-${index}-${field}`" class="dns-record-error">
+                {{ t(`settings.dnsRecordErrors.${recordError(index, field)}`) }}
+              </p>
+            </div>
+          </div>
+        </template>
+      </NDynamicInput>
+    </section>
     <details class="dns-section">
       <summary>{{ t('settings.dnsAdvanced') }}</summary>
       <div class="advanced-fields">
@@ -479,6 +527,9 @@ onMounted(async () => {
 .advanced-fields .n-checkbox { display: flex; margin: 12px 0; }
 summary { cursor: pointer; font-weight: 600; }
 .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dns-records { max-width: 760px; }
+.dns-record { display: grid; flex: 1; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px; min-width: 0; }
+.dns-record-error { margin: 4px 0 0; color: #e78484; font-size: 12px; }
 .dns-check { margin: 24px 0; }
 .dns-udp-fallback { display: grid; gap: 4px; }
 .dns-udp-privacy-line { margin: 8px 0 0; }
@@ -492,5 +543,6 @@ summary { cursor: pointer; font-weight: 600; }
 @media (max-width: 640px) {
   .resolver-pair { grid-template-columns: 1fr; gap: 0; }
   .dns-section { padding: 18px 0; }
+  .dns-record { grid-template-columns: 1fr; }
 }
 </style>

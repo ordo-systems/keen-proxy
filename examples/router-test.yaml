@@ -15,6 +15,10 @@ dns:
   firefox_canary: false
   # Optional: allow only this LAN resolver's UDP/TCP port 53 traffic to bypass interception.
   # bypass_sources: ["192.168.50.100"]
+  # Optional: answer LAN names locally. "*.suffix" covers all names below suffix, not suffix itself.
+  # records:
+  #   - {name: nas.home.arpa, ip: 192.168.50.20}
+  #   - {name: "*.apps.home.arpa", ip: 192.168.50.21}
 intercept:
   mode: redirect
   tcp_port: 7901

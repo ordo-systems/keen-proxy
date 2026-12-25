@@ -515,6 +515,9 @@ func dnsFrontendChanged(prev, next model.DNS) bool {
 	if len(prev.Upstreams) == 0 && len(next.Upstreams) == 0 {
 		prev.Upstreams, next.Upstreams = nil, nil
 	}
+	if len(prev.Records) == 0 && len(next.Records) == 0 {
+		prev.Records, next.Records = nil, nil
+	}
 	return !reflect.DeepEqual(prev, next)
 }
 

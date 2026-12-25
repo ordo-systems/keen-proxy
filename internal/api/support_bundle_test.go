@@ -165,6 +165,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	}
 	d.cfg.API.TokenFile = "/private/router/user/token"
 	d.cfg.DNS.BypassSources = []string{"192.168.37.53"}
+	d.cfg.DNS.Records = []model.DNSRecord{{Name: "private-nas.home.arpa", IP: "192.168.37.54"}}
 	d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.7.0/24", DirectSourceIPv6: source6}}
 	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name", DirectSourceIPv4: source4}}
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
@@ -217,13 +218,17 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 			assert.Equal(t, runtime.GOARCH, status.Build.Arch, "archive missing build identity: %s", files["status.json"])
 		}
 		for name, data := range files {
-			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
+			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "home.arpa", "192.168.37.54", "aa:bb:cc:dd:ee:ff",
 				"203.0.113.9", "vless://", "example.net", `"client_name"`, source4, source6, "192.0.2.10", "certificate error"} {
 				assert.NotContains(t, data, secret, "%s contains raw value %q", name, secret)
 			}
 		}
-		var config struct{ Groups []map[string]any }
+		var config struct {
+			Groups []map[string]any
+			DNS    map[string]any
+		}
 		require.NoError(t, json.Unmarshal([]byte(files["config.json"]), &config))
+		assert.EqualValues(t, 1, config.DNS["local_record_count"])
 		require.Len(t, config.Groups, 5, "invalid archived groups")
 		available, stale, whole, inactive := config.Groups[1], config.Groups[2], config.Groups[3], config.Groups[4]
 		assert.Equal(t, true, available["pinned"], "incorrect preset pin state in config.json: %v", config.Groups)

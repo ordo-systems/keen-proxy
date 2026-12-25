@@ -39,10 +39,14 @@ export function useJournalHistory(
     lostUnread: boolean
   } | undefined
 
+  // A page snapshot can predate what the stream delivered while it was in flight.
+  const notedSinceRequest = new Map<string, JournalEntry>()
+
   // Stream events can bring an address or name that the page snapshot predates.
   function noteClient({ client, client_name }: JournalEntry) {
     const ip = clientIP(client)
     if (kind() !== 'routes' || !ip) return
+    notedSinceRequest.set(`${ip}\0${client_name ?? ''}`, { client, client_name } as JournalEntry)
     const ips = facets.value.client ?? []
     if (!ips.includes(ip)) facets.value.client = [...ips, ip].sort()
     const names = clientNames.value[ip] ?? []
@@ -89,6 +93,7 @@ export function useJournalHistory(
       needsRefresh.value = false
     }
     const seq = ++loadSequence
+    notedSinceRequest.clear()
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
     const pending: typeof refresh = more ? undefined : { generation: '', updates: new Map(), lostLive: false, lostUnread: false }
@@ -139,7 +144,7 @@ export function useJournalHistory(
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
       clientNames.value = page.client_names ?? {}
-      for (const { entry } of accepted?.updates.values() ?? []) noteClient(entry)
+      for (const row of [...notedSinceRequest.values(), ...[...accepted?.updates.values() ?? []].map(update => update.entry)]) noteClient(row)
       if (more && unread.value.size) {
         for (const { id } of entries.value) {
           unread.value.delete(id)

@@ -772,3 +772,17 @@ test('the device filter learns addresses and names from the stream, including fi
   assert.deepEqual(journal.facets.value.client, ['192.0.2.10', '192.0.2.11'])
   assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Tablet', 'Phone'], '192.0.2.11': ['Early'] })
 })
+
+test('an older page does not drop filter names the stream delivered while it loaded', async () => {
+  const journal = setup('routes')
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+
+  const older = journal.load(true)
+  journal.receive({ ...entry(11), client: '192.0.2.10:1', client_name: 'Phone' }, true)
+  journal.requests[1]!.respond(page([8, 7]))
+  await older
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10'])
+  assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Phone'] })
+})

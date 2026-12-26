@@ -66,6 +66,11 @@ func (f *routingFixture) RouteAdd(*netlink.Route) error {
 	return f.addRouteErr
 }
 
+func (f *routingFixture) RouteReplace(*netlink.Route) error {
+	f.calls = append(f.calls, "replace route")
+	return nil
+}
+
 func (f *routingFixture) RuleDel(*netlink.Rule) error {
 	f.calls = append(f.calls, "delete rule")
 	return f.delRuleErr
@@ -74,6 +79,11 @@ func (f *routingFixture) RuleDel(*netlink.Rule) error {
 func (f *routingFixture) RouteDel(*netlink.Route) error {
 	f.calls = append(f.calls, "delete route")
 	return f.delRouteErr
+}
+
+// ingressAttr scopes a synthetic rule message to one interface.
+func ingressAttr(name string) *nl.RtAttr {
+	return nl.NewRtAttr(unix.FRA_IIFNAME, []byte(name+"\x00"))
 }
 
 func policyRuleMessage(action uint8, table, mark, mask, priority uint32, extra ...*nl.RtAttr) []byte {
@@ -95,16 +105,16 @@ func policyRuleMessage(action uint8, table, mark, mask, priority uint32, extra .
 }
 
 func TestTProxyRouteAcquisitionOnlyReleasesOwnedObjects(t *testing.T) {
-	p := TProxyRoute{Mark: 0x400, Table: 101}
+	p := TProxyRoute{Mark: 0x400, Table: 101, Interfaces: []string{"br0"}}
 	ruleMessage := func(action uint8, mark, priority uint32) []byte {
-		return policyRuleMessage(action, uint32(p.Table), mark, p.Mark, priority,
+		return policyRuleMessage(action, uint32(p.Table), mark, p.Mark, priority, ingressAttr("br0"),
 			nl.NewRtAttr(unix.FRA_SUPPRESS_PREFIXLEN, nl.Uint32Attr(^uint32(0))))
 	}
 	rule := ruleMessage(unix.FR_ACT_TO_TBL, p.Mark, RulePriority)
 	terminal := ruleMessage(unix.FR_ACT_UNREACHABLE, p.Mark, RulePriority)
 	disjoint := ruleMessage(unix.FR_ACT_UNREACHABLE, 0, RulePriority)
 	shadow := ruleMessage(unix.FR_ACT_UNREACHABLE, p.Mark, 10000)
-	scoped := append(slices.Clone(rule), nl.NewRtAttr(unix.FRA_IIFNAME, []byte("br-lan\x00")).Serialize()...)
+	ambiguous := append(slices.Clone(rule), nl.NewRtAttr(unix.FRA_OIFNAME, []byte("wan0\x00")).Serialize()...)
 	_, def, _ := net.ParseCIDR("0.0.0.0/0")
 	route := netlink.Route{Dst: def, Table: p.Table, LinkIndex: 1, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}
 	listed := route
@@ -150,7 +160,7 @@ func TestTProxyRouteAcquisitionOnlyReleasesOwnedObjects(t *testing.T) {
 		{"borrow the rule only", routingFixture{rules: [][]byte{rule}}, false, []string{"add route", "delete route"}},
 		{"borrow the route only", routingFixture{routes: []netlink.Route{listed}, addRouteErr: unix.EEXIST}, false, []string{"add route", "add rule", "delete rule"}},
 		{"different default route", routingFixture{routes: []netlink.Route{conflicting}, addRouteErr: unix.EEXIST}, true, []string{"add route"}},
-		{"ambiguous rule deletion", routingFixture{rules: [][]byte{scoped}}, true, nil},
+		{"ambiguous rule deletion", routingFixture{rules: [][]byte{ambiguous}}, true, nil},
 		{"terminal rule is not a lookup", routingFixture{rules: [][]byte{terminal}}, true, nil},
 		{"earlier terminal shadows lookup", routingFixture{rules: [][]byte{shadow, rule}}, true, nil},
 		{"terminal rule after an equal lookup still conflicts", routingFixture{rules: [][]byte{rule, terminal}}, true, nil},
@@ -176,8 +186,8 @@ func TestTProxyRouteLeaseReleaseRetainsFailedObjects(t *testing.T) {
 	ruleErr := errors.New("synthetic rule release failure")
 	routeErr := errors.New("synthetic route release failure")
 	f := &routingFixture{delRuleErr: ruleErr, delRouteErr: routeErr}
-	lease := &TProxyRouteLease{ops: f, rule: &netlink.Rule{Mark: 0x400}, route: &netlink.Route{Table: 101}}
-	const ruleMessage = "remove ip rule fwmark 0x400: synthetic rule release failure"
+	lease := &TProxyRouteLease{ops: f, rules: []*netlink.Rule{{Mark: 0x400, IifName: "br0"}}, route: &netlink.Route{Table: 101}}
+	const ruleMessage = "remove ip rule fwmark 0x400 iif br0: synthetic rule release failure"
 	check := func(step, wantDiagnostic string, wantCalls []string, causes ...error) {
 		t.Helper()
 		f.calls = nil
@@ -198,13 +208,13 @@ func TestTProxyRouteLeaseReleaseRetainsFailedObjects(t *testing.T) {
 		both, ruleErr, routeErr)
 	f.delRouteErr = unix.ESRCH
 	check("route already absent", ruleMessage, both, ruleErr)
-	f.delRuleErr = unix.ESRCH
+	f.delRuleErr = unix.ENOENT // Linux reports a missing rule differently from a missing route.
 	check("rule already absent", "", []string{"delete rule"})
 	check("ownership cleared", "", nil)
 }
 
 func TestTProxyRouteAcquireFailureResults(t *testing.T) {
-	p := TProxyRoute{Mark: 0x400, Table: 101}
+	p := TProxyRoute{Mark: 0x400, Table: 101, Interfaces: []string{"br0"}}
 	_, def, _ := net.ParseCIDR("0.0.0.0/0")
 	route := netlink.Route{Dst: def, Table: p.Table, LinkIndex: 1, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}
 	addErr := errors.New("synthetic route add failure")
@@ -216,6 +226,7 @@ func TestTProxyRouteAcquireFailureResults(t *testing.T) {
 		fixture          routingFixture
 		causes           []error
 		calls            []string
+		residual         bool
 	}{
 		{
 			name: "route_add_failed", diagnostic: "local default route in table 101: synthetic route add failure",
@@ -229,15 +240,16 @@ func TestTProxyRouteAcquireFailureResults(t *testing.T) {
 		},
 		{
 			name: "rule_add_and_cleanup_failed",
-			diagnostic: "ip rule fwmark 0x400: synthetic rule add failure\n" +
+			diagnostic: "ip rule fwmark 0x400 iif br0: synthetic rule add failure\n" +
 				"remove local default route in table 101: synthetic route cleanup failure",
 			fixture: routingFixture{addRuleErr: ruleErr, delRouteErr: cleanupErr},
 			causes:  []error{ruleErr, cleanupErr}, calls: []string{"add route", "add rule", "delete route"},
+			residual: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lease, err := p.acquire(&tt.fixture, &route)
-			require.Nil(t, lease)
+			require.Equal(t, tt.residual, lease != nil, "a lease is returned only for objects left behind")
 			require.EqualError(t, err, tt.diagnostic)
 			for _, cause := range tt.causes {
 				assert.ErrorIs(t, err, cause)
@@ -248,8 +260,8 @@ func TestTProxyRouteAcquireFailureResults(t *testing.T) {
 }
 
 func TestTProxyRouteEarlierLookup(t *testing.T) {
-	p := TProxyRoute{Mark: 0x400, Table: 101}
-	ours := policyRuleMessage(unix.FR_ACT_TO_TBL, 101, 0x400, 0x400, 10100)
+	p := TProxyRoute{Mark: 0x400, Table: 101, Interfaces: []string{"br0"}}
+	ours := policyRuleMessage(unix.FR_ACT_TO_TBL, 101, 0x400, 0x400, 10100, ingressAttr("br0"))
 	_, def, _ := net.ParseCIDR("0.0.0.0/0")
 	_, loopback, _ := net.ParseCIDR("127.0.0.0/8")
 	_, scoped, _ := net.ParseCIDR("192.0.2.0/24")
@@ -335,13 +347,13 @@ func TestTProxyRouteEarlierLookup(t *testing.T) {
 }
 
 func TestTProxyRouteCandidatePreflight(t *testing.T) {
-	p := TProxyRoute{Mark: 0x8000, Table: 121}
+	p := TProxyRoute{Mark: 0x8000, Table: 121, Interfaces: []string{"br0"}}
 	_, def, _ := net.ParseCIDR("0.0.0.0/0")
 	local := netlink.Route{Dst: def, Table: 121, LinkIndex: 1, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}
 	foreign := netlink.Route{Table: 121, Type: unix.RTN_BLACKHOLE}
 	higherMetric := foreign
 	higherMetric.Priority = 10
-	compatibleRule := policyRuleMessage(unix.FR_ACT_TO_TBL, 121, 0x8000, 0x8000, 10100)
+	compatibleRule := policyRuleMessage(unix.FR_ACT_TO_TBL, 121, 0x8000, 0x8000, 10100, ingressAttr("br0"))
 	for _, tc := range []struct {
 		name  string
 		rules [][]byte
@@ -369,11 +381,11 @@ func TestTProxyRouteCandidatePreflight(t *testing.T) {
 }
 
 func TestTProxyRouteCandidatePreflightProjectsOnlyOwnedObjects(t *testing.T) {
-	old := TProxyRoute{Mark: 0x4000, Table: 121}
-	next := TProxyRoute{Mark: 0x8000, Table: 121}
+	old := TProxyRoute{Mark: 0x4000, Table: 121, Interfaces: []string{"br0"}}
+	next := TProxyRoute{Mark: 0x8000, Table: 121, Interfaces: []string{"br0"}}
 	_, def, _ := net.ParseCIDR("0.0.0.0/0")
 	local := netlink.Route{Dst: def, Table: 121, LinkIndex: 1, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}
-	oldRule := policyRuleMessage(unix.FR_ACT_TO_TBL, 121, 0x4000, 0x4000, 10100)
+	oldRule := policyRuleMessage(unix.FR_ACT_TO_TBL, 121, 0x4000, 0x4000, 10100, ingressAttr("br0"))
 	for _, tc := range []struct {
 		name        string
 		borrowRoute bool
@@ -501,7 +513,7 @@ func TestDefaultShadowsTProxyRegression(t *testing.T) {
 	}
 
 	t.Run("missing selected link keeps its rule and table context", func(t *testing.T) {
-		want := (TProxyRoute{Mark: 0x400, Table: 101}).rule()
+		want := (TProxyRoute{Mark: 0x400, Table: 101}).legacyUnscopedRule()
 		view := (&routeInspection{ops: &routingFixture{routes: []netlink.Route{unicast}}}).view()
 		data := policyRuleMessage(unix.FR_ACT_TO_TBL, table, 0x400, 0x400, 10099,
 			nl.NewRtAttr(unix.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(3)))
@@ -588,8 +600,7 @@ func TestLocalDefaultMatchFieldEquality(t *testing.T) {
 
 func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 	const mark, table, priority = 0x400, 1001, 10100
-	want := (TProxyRoute{Mark: mark, Table: table}).rule()
-	want.Type = unix.FR_ACT_TO_TBL
+	want := (TProxyRoute{Mark: mark, Table: table}).legacyUnscopedRule()
 
 	lookup := func(extra ...*nl.RtAttr) []byte {
 		return policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority, extra...)
@@ -652,8 +663,7 @@ func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 
 func TestMatchingPolicyRuleRegressionLegacyEncoding(t *testing.T) {
 	const mark, table = 0x400, 101
-	want := (TProxyRoute{Mark: mark, Table: table}).rule()
-	want.Type = unix.FR_ACT_TO_TBL
+	want := (TProxyRoute{Mark: mark, Table: table}).legacyUnscopedRule()
 	hdr := nl.RtMsg{RtMsg: unix.RtMsg{Family: unix.AF_INET, Table: table, Type: unix.FR_ACT_TO_TBL}}
 	// Older dumps may omit both the extended table attribute and the mark mask.
 	data := append(hdr.Serialize(), nl.NewRtAttr(unix.FRA_PRIORITY, nl.Uint32Attr(10100)).Serialize()...)
@@ -670,8 +680,7 @@ func TestMatchingPolicyRuleRegressionLegacyEncoding(t *testing.T) {
 
 func TestMatchingPolicyRuleRegressionDumpOrder(t *testing.T) {
 	const mark, table, priority = 0x400, 101, 10100
-	want := (TProxyRoute{Mark: mark, Table: table}).rule()
-	want.Type = unix.FR_ACT_TO_TBL
+	want := (TProxyRoute{Mark: mark, Table: table}).legacyUnscopedRule()
 	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority)
 	terminal := policyRuleMessage(unix.FR_ACT_BLACKHOLE, 0, mark, mark, priority)
 	earlier := policyRuleMessage(unix.FR_ACT_UNREACHABLE, 0, mark, mark, priority-2)
@@ -693,7 +702,7 @@ func TestMatchingPolicyRuleRegressionDumpOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			view := routeInspection{ops: &routingFixture{rules: tc.rules}}
 			if tc.retired {
-				view.retireRule = want
+				view.retireRules = []*netlink.Rule{want}
 			}
 			matched, err := view.existingPolicyRule(want)
 			checkPolicyRuleRegressionOutcome(t, matched, err, tc.matches, tc.err)
@@ -703,8 +712,7 @@ func TestMatchingPolicyRuleRegressionDumpOrder(t *testing.T) {
 
 func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
 	const mark, table, priority = 0x400, 101, 10100
-	want := (TProxyRoute{Mark: mark, Table: table}).rule()
-	want.Type = unix.FR_ACT_TO_TBL
+	want := (TProxyRoute{Mark: mark, Table: table}).legacyUnscopedRule()
 	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority)
 	later := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority+1)
 	attr := nl.NewRtAttr(unix.FRA_PRIORITY, nl.Uint32Attr(priority)).Serialize()
@@ -742,7 +750,7 @@ func checkPolicyRuleRegressionOutcome(t *testing.T, matched bool, err error, wan
 func TestTProxyRoutePreflightReportsListFailure(t *testing.T) {
 	listErr := errors.New("synthetic route list failure")
 	f := &routingFixture{routeListErr: listErr}
-	p := TProxyRoute{Mark: 0x400, Table: 101}
+	p := TProxyRoute{Mark: 0x400, Table: 101, Interfaces: []string{"br0"}}
 	rt := netlink.Route{Table: p.Table, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST, LinkIndex: 2}
 	const want = "inspect local default route in table 101: synthetic route list failure"
 	err := p.preflight(f, &rt, nil)
@@ -778,8 +786,7 @@ func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
 
 func TestExistingPolicyRuleDiscardsInterruptedMatch(t *testing.T) {
 	const mark, table = 0x400, 101
-	want := (TProxyRoute{Mark: mark, Table: table}).rule()
-	want.Type = unix.FR_ACT_TO_TBL
+	want := (TProxyRoute{Mark: mark, Table: table}).legacyUnscopedRule()
 	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, RulePriority)
 	dumpErr := errors.New("synthetic interrupted rule dump")
 	f := &routingFixture{rules: [][]byte{exact}, ruleDumpErr: dumpErr}

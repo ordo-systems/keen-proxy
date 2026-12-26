@@ -286,6 +286,13 @@ wait_active startup
 /work/keenproxy -config "$work/config.yaml" -rule-sets "$work/rules" -verify-nft
 route_mark 0x14000 | grep -q '^local ' || fail "configured policy mark did not route locally"
 route_mark 0x10000 | grep -q 'dev dnat-wan' || fail "unrelated mark unexpectedly routes locally"
+# This firmware mark contains 0x4000; only the ingress scope keeps it out of table 121.
+# It also contains 0x20000, so lift the unrelated local lookup during the probe.
+ip -4 rule del priority 10200 fwmark 0x20000/0x20000 table 122
+firmware_route=$(ip -4 route get 198.51.100.2 mark 0x0ffffaaa)
+ip -4 rule add priority 10200 fwmark 0x20000/0x20000 table 122
+printf '%s\n' "$firmware_route" | grep -q '^198\.51\.100\.2 .*dev dnat-wan' ||
+	fail "router-originated firmware mark did not route through WAN: $firmware_route"
 assert_interception
 assert_shared_source_tcp
 for transport in +notcp +tcp; do
@@ -437,10 +444,31 @@ PY
 	assert_hairpin
 done
 assert_clean_stop
+# An unclean stop of v1.2.2 leaves its unscoped rule and local default route
+# behind. Preflight only inspects them; startup replaces the rule and borrows the route.
+policy_state() {
+	ip -4 rule show
+	ip -4 route show table 121
+}
+ip -4 route add local default dev lo table 121
+ip -4 rule add priority 10100 fwmark 0x4000/0x4000 table 121
+policy_state >"$work/policy.before"
+/work/keenproxy -config "$work/config.yaml" -rule-sets "$work/rules" -check-nft ||
+	fail "preflight rejected the policy routing of an older release"
+policy_state >"$work/policy.after"
+cmp "$work/policy.before" "$work/policy.after" || fail "preflight changed the policy routing of an older release"
 start_native
 wait_active restart
+rules=$(ip -4 rule show priority 10100)
+[ "$(printf '%s\n' "$rules" | grep -c .)" = 1 ] && printf '%s\n' "$rules" | grep -q ' iif br-dnat ' ||
+	fail "startup did not replace the unscoped policy rule: $rules"
+ip -4 route show table 121 | grep -q '^local default dev lo ' || fail "startup lost the existing local route"
 assert_interception
 assert_clean_stop
+[ -z "$(ip -4 rule show priority 10100)" ] || fail "stop left a policy rule"
+ip -4 route show table 121 | grep -q '^local default dev lo ' || fail "stop removed the borrowed local route"
+ip -4 route del local default dev lo table 121
+echo 'ok   native nftables: policy routing left by v1.2.2 is migrated to scoped rules'
 
 # The name alone is not ownership.
 nft -f - <<'NFT'

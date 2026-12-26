@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
@@ -271,6 +271,14 @@ func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Conf
 			return topology.Topology{}, err
 		}
 	}
+	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
+		reject(err.Error())
+		return topology.Topology{}, err
+	}
+	confirmedTopology, err := d.preflightApplyRouteLocked(ctx, cfg, confirmedTopology, reject)
+	if err != nil {
+		return topology.Topology{}, err
+	}
 	if err := d.preflightApplyRuntimeLocked(ctx, cfg, reject); err != nil {
 		return topology.Topology{}, err
 	}
@@ -294,7 +302,7 @@ func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Conf
 // preflightApplyRuntimeLocked checks activation prerequisites in order, before
 // consuming the final topology snapshot.
 func (d *Daemon) preflightApplyRuntimeLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
-	if err := d.prepareApplyFirewallLocked(ctx, cfg, reject); err != nil {
+	if err := d.prepareApplyFirewallLocked(ctx, cfg); err != nil {
 		return err
 	}
 	if err := d.checkNativeSRS(cfg); err != nil {
@@ -312,22 +320,35 @@ func (d *Daemon) preflightApplyRuntimeLocked(ctx context.Context, cfg *model.Con
 	return nil
 }
 
-// prepareApplyFirewallLocked checks backend transitions before cleaning up
-// blocked startup state. Reverse migrations defer cleanup to the commit path.
-func (d *Daemon) prepareApplyFirewallLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
-	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
-		reject(err.Error())
-		return err
+// preflightApplyRouteLocked checks policy routing for the eligible ingress, or
+// legacy rule retirement without any, before any cleanup. If it has to read the topology, it returns the snapshot
+// so that Apply commits the same ingress that was checked.
+func (d *Daemon) preflightApplyRouteLocked(ctx context.Context, cfg *model.Config, confirmed *topology.Topology, reject func(string)) (*topology.Topology, error) {
+	if cfg.Intercept.Mode != model.InterceptTProxy ||
+		(cfg.Firewall.EffectiveBackend() != model.FirewallBackendNFTables && !d.switchingToIPTablesLocked(cfg)) {
+		return confirmed, nil
 	}
-	if cfg.Intercept.Mode == model.InterceptTProxy &&
-		(cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables || d.switchingToIPTablesLocked(cfg)) {
-		route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
-		if err := d.preflightTProxyRoute(route); err != nil {
-			const stage = "preflight TPROXY policy routing"
-			reject(stage)
-			return atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
+	// prepareTopologyLocked consumes a pending startup snapshot later.
+	snapshot := cmp.Or(confirmed, d.apply.pendingStartupTopologyLocked())
+	if snapshot == nil {
+		topo, err := d.readApplyTopology(ctx, cfg)
+		if err != nil {
+			reject(configFailureReason(err))
+			return nil, err
 		}
+		confirmed, snapshot = &topo, &topo
 	}
+	if err := d.preflightTProxyRoute(tproxyRouteFor(cfg, snapshot.Ingress.Interfaces)); err != nil {
+		const stage = "preflight TPROXY policy routing"
+		reject(stage)
+		return nil, atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
+	}
+	return confirmed, nil
+}
+
+// prepareApplyFirewallLocked cleans up blocked startup state. Reverse
+// migrations defer cleanup to the commit path.
+func (d *Daemon) prepareApplyFirewallLocked(ctx context.Context, cfg *model.Config) error {
 	if !d.apply.isStartupBlockedLocked() {
 		return nil
 	}

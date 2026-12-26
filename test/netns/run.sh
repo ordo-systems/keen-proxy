@@ -1133,6 +1133,33 @@ probe_lan client78 192.168.78.11 198.51.100.2 198.51.100.1 22320
 probe_lan client79 192.168.79.10 198.51.100.2 192.168.79.10 22330
 ok "both selected ingress interfaces intercept DNS, TCP, and UDP TPROXY; DNS bypass and unselected ingress stay direct"
 
+# Firmware marks its own cloud sockets with 0x0ffffaaa, which contains the TPROXY
+# bit 0x2000. Without a vendor policy rule for that mark, only the ingress scope
+# keeps router-originated connections out of the local TPROXY table (#315).
+tproxy_rules=$(ip -4 rule show priority 10100)
+for iface in br0 lan78; do
+	printf '%s\n' "$tproxy_rules" | grep -Eq " iif $iface( |\$)" || fail "no TPROXY policy rule for $iface: $tproxy_rules"
+done
+if printf '%s\n' "$tproxy_rules" | grep -vq ' iif '; then
+	fail "unscoped TPROXY policy rule: $tproxy_rules"
+fi
+marked_route=$(ip -4 route get 198.51.100.3 mark 0x0ffffaaa)
+printf '%s\n' "$marked_route" | grep -q '^198\.51\.100\.3 .*dev veth-w' ||
+	fail "router-originated marked traffic does not use WAN: $marked_route"
+python3 - <<'PY' || fail "router-originated TCP connection with the firmware mark"
+import socket
+
+with socket.socket() as s:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x0ffffaaa)
+    s.settimeout(3)
+    s.connect(("198.51.100.3", 80))
+    s.sendall(b"GET /?firmware-mark HTTP/1.0\r\n\r\n")
+    reply = s.recv(64)
+    assert b" 200 " in reply, reply
+PY
+grep -q '"GET /?firmware-mark ' /tmp/http.log || fail "firmware-marked connection did not reach WAN"
+ok "TPROXY policy rules are scoped to LAN ingress; firmware-marked router traffic reaches WAN"
+
 wait_ingress() { # interface, "present" or "absent"
 	for i in $(seq 1 30); do
 		if iptables-save | grep -q " -i $1 "; then

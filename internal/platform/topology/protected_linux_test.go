@@ -280,7 +280,7 @@ func TestTopologyIssue264(t *testing.T) {
 	}
 	readWith := func(t *testing.T, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope, more ...netlink.Route) Topology {
 		t.Helper()
-		got, err := FromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, "")
+		got, err := FromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, false, "")
 		require.NoError(t, err)
 		return got
 	}
@@ -483,7 +483,7 @@ func TestLANConfirmationRetainsIndependentVetoes(t *testing.T) {
 	addresses := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
 	topology := func(t *testing.T, links []netlink.Link, routes []netlink.Route, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope) Topology {
 		t.Helper()
-		got, err := FromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, "")
+		got, err := FromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, false, "")
 		require.NoError(t, err)
 		return got
 	}
@@ -566,7 +566,7 @@ func TestLANConfirmationBindsBridgeIdentity(t *testing.T) {
 	lan := model.LAN{Interface: "br0", StrictIngress: true}
 	read := func(t *testing.T, f fixture) Topology {
 		t.Helper()
-		got, err := FromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		got, err := FromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 		require.NoError(t, err)
 		return got
 	}
@@ -637,7 +637,7 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 		Protected: map[string]string{"role-wan": "firmware provider role"},
 		Labels:    map[string]string{"br-home": "backup-alt"},
 	}
-	got, err := FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
+	got, err := FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, false, "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "manual altname collision and detected provider protection: %+v", got)
 	for name, want := range map[string]string{
@@ -650,7 +650,7 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 	// Keeping the same display labels cannot keep a previous authorization or
 	// exclusion after the next structured role snapshot changes.
 	roles.Protected = map[string]string{"br-home": "firmware provider role"}
-	got, err = FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
+	got, err = FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, false, "")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"role-wan", "role-master"}, got.Ingress.Interfaces, "fresh role snapshot did not replace previous evidence: %+v", got)
 	assert.NotEmpty(t, got.ProtectedInterfaces["br-home"], "fresh role snapshot did not replace previous evidence: %+v", got)
@@ -677,13 +677,13 @@ func TestTopologyFirmwareProtectionKeepsConnectedDestinations(t *testing.T) {
 		{}, {Protected: map[string]string{"br0": "conflicting Keenetic interface identity"}},
 		{Protected: map[string]string{"br0-port": "Keenetic policy egress"}},
 	} {
-		top, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		top, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, false, "")
 		require.NoError(t, err)
 		require.Equal(t, []string{"br2"}, top.Ingress.Interfaces, "firmware ingress evidence changed connected destination protection: %+v", top)
 		require.Equal(t, want, top.ProtectedPrefixes, "firmware ingress evidence changed connected destination protection: %+v", top)
 	}
 	lan.AdditionalWANs = []string{"home-bridge"}
-	top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+	top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, false, "")
 	require.NoError(t, err)
 	assert.Empty(t, top.ProtectedPrefixes, "explicit WAN must still remove its connected prefix exception: %+v", top)
 	assert.Equal(t, []string{"br2"}, top.Ingress.Interfaces, "explicit WAN must still remove its connected prefix exception: %+v", top)
@@ -694,7 +694,7 @@ func TestTopologySinglePrimaryDisappearanceAndReturn(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		check := func(links []netlink.Link, addrs map[int][]netlink.Addr, wantIndex int, reason string) {
 			t.Helper()
-			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, "")
+			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, false, "")
 			require.NoError(t, err, "legacy=%v, want primary=%d reason=%q", legacy, wantIndex, reason)
 			require.Equal(t, wantIndex, got.PrimaryIfIndex, "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
 			require.NotNil(t, got.Ingress.Interfaces, "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
@@ -775,7 +775,7 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, false, "")
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got.Ingress.Interfaces, "want IPv4 destination protection and ingress %v, got %+v", tt.want, got)
 			require.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, got.ProtectedPrefixes, "want IPv4 destination protection and ingress %v, got %+v", tt.want, got)
@@ -860,13 +860,13 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 		2: {testIPv4("192.168.6.1/24")},
 		3: {testIPv4("192.168.7.1/24"), dnsAddress},
 	}
-	start, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	start, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "")
 	require.NoError(t, err)
 	require.Equal(t, 3, start.ScopeIfIndex, "scope address on its ingress should be ready: %+v", start)
 	require.Empty(t, start.ScopeUnavailable, "scope address on its ingress should be ready: %+v", start)
 	addrs[3] = addrs[3][:1]
 	addrs[2] = append(addrs[2], dnsAddress) // The address on a different link cannot satisfy scope.
-	got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "")
 	require.NoError(t, err)
 	require.Equal(t, 0, got.ScopeIfIndex, "lost scoped IPv4 should block scoped sockets: %+v", got)
 	require.Contains(t, got.ScopeUnavailable, "192.168.7.5", "lost scoped IPv4 should block scoped sockets: %+v", got)
@@ -874,12 +874,12 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 	require.Empty(t, got.Ingress.Reason("br-work"), "losing only the DNS address removed ordinary ingress: %+v", got.Ingress)
 	addrs[3] = append(addrs[3], dnsAddress)
 	uplink := []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 3, Table: 4242}}
-	got, err = FromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err = FromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "")
 	require.NoError(t, err)
 	require.Equal(t, 0, got.ScopeIfIndex, "valid scoped address authorized a secondary default route: %+v", got)
 	require.Contains(t, got.ProtectedInterfaces["br-work"], "4242", "valid scoped address authorized a secondary default route: %+v", got)
 	require.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "valid scoped address authorized a secondary default route: %+v", got)
-	got, err = FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err = FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "")
 	require.NoError(t, err)
 	assert.Equal(t, 3, got.ScopeIfIndex, "scope did not recover when the conflicting route left: %+v", got)
 	assert.Equal(t, []string{"br-home", "br-work"}, got.Ingress.Interfaces, "scope did not recover when the conflicting route left: %+v", got)
@@ -919,7 +919,7 @@ func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
 			snapshot := func() Topology {
 				t.Helper()
 				top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, cfg.LAN,
-					cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
+					cfg.OpenWrtScope, false, false, false, scopedDirectCarrier(cfg))
 				require.NoError(t, err)
 				require.Equal(t, []string{"br-work"}, top.Ingress.Interfaces, "scope carrier changed ordinary ingress: %+v", top)
 				return top
@@ -971,7 +971,7 @@ func TestTopologyBridgeIdentityRejectsNestedMembership(t *testing.T) {
 				a := link.Attrs()
 				a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
 			}
-			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 			require.NoError(t, err)
 			if tt.wantAllowed {
 				assert.NotEmpty(t, got.LANConfirmationCandidates["br-home"], "known flat membership should allow a candidate: %+v", got)
@@ -1048,7 +1048,7 @@ func TestTopologyIngressProtectionReasonPrecedence(t *testing.T) {
 	}
 	check := func(t *testing.T, links []netlink.Link, routes []netlink.Route, wantReasons map[string]string, wantIngress []string) {
 		t.Helper()
-		got, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		got, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, false, "")
 		require.NoError(t, err)
 		require.Equal(t, wantReasons, got.ProtectedInterfaces, "got %+v", got)
 		if len(wantIngress) == 0 {
@@ -1180,6 +1180,26 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 	})
 }
 
+func TestFromSnapshotExcludesLoopbackOnlyForTProxy(t *testing.T) {
+	loop := testLink("device", 1, "lo", 0)
+	loop.Attrs().Flags = net.FlagLoopback
+	addrs := map[int][]netlink.Addr{1: {testIPv4("127.0.0.1/8")}}
+	read := func(tproxy bool) IngressSelection {
+		t.Helper()
+		got, err := FromSnapshot([]netlink.Link{loop}, nil, addrs, nil, wanroles.View{}, model.LAN{Interface: "lo"}, nil, false, true, tproxy, "")
+		require.NoError(t, err)
+		return got.Ingress
+	}
+	redirect := read(false)
+	require.Equal(t, []string{"lo"}, redirect.Interfaces, "legacy single-ingress redirect")
+	require.Empty(t, redirect.Skipped)
+	tproxy := read(true)
+	// A nil list would make the daemon fall back to every configured interface.
+	require.NotNil(t, tproxy.Interfaces)
+	require.Empty(t, tproxy.Interfaces)
+	require.Equal(t, []IngressSkip{{Interface: "lo", Reason: "loopback interface"}}, tproxy.Skipped)
+}
+
 func TestLANConfirmationCountsTableAndLinkDefaultsSeparately(t *testing.T) {
 	bridge := testLink("bridge", 2, "br-home", 0)
 	bridge.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
@@ -1212,7 +1232,7 @@ func TestLANConfirmationCountsTableAndLinkDefaultsSeparately(t *testing.T) {
 				{Family: netlink.FAMILY_V4, Table: 700, Type: unix.RTN_UNICAST, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
 				tt.other,
 			}
-			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, false, "")
 			require.NoError(t, err)
 			require.Empty(t, got.Ingress.Interfaces, "the bridge must retain its route veto before confirmation: %+v", got)
 			require.Contains(t, got.Ingress.Reason("br-home"), "700", "the bridge must retain its route veto before confirmation: %+v", got)
@@ -1282,7 +1302,7 @@ func TestTopologySnapshotReturnsPrefixError(t *testing.T) {
 		{Dst: dst, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 4, Priority: 10},
 	}
 
-	got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
+	got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, false, "")
 	require.ErrorContains(t, err, "192.0.2.0/24", "want the conflicting prefix error")
 	require.ErrorContains(t, err, "equal-metric", "want the conflicting prefix error")
 	assert.Equal(t, Topology{}, got, "prefix failure published partial topology")
@@ -1300,7 +1320,7 @@ func TestTopologyLegacyRequiresKnownBridgeIdentity(t *testing.T) {
 	}
 	read := func() Topology {
 		t.Helper()
-		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 		require.NoError(t, err)
 		return got
 	}

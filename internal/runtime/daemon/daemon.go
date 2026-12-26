@@ -150,6 +150,8 @@ func New(opt Options) *Daemon {
 	d.acquireTProxyRoute = d.acquireRouteLease
 	d.checkTProxyRoute = netfilter.TProxyRoute.Ready
 	d.preflightTProxyRoute = d.inspectCandidateRoute
+	d.reconcileTProxyRoute = (*netfilter.TProxyRouteLease).Reconcile
+	d.retireLegacyTProxyRoute = netfilter.TProxyRoute.RetireLegacyUnscoped
 	d.tproxyProbe = func(ctx context.Context) kmods.TProxyReadiness {
 		return kmods.ProbeTProxyReadiness(ctx, firewallIPTables(d.opt.Firewall))
 	}

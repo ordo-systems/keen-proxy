@@ -1008,14 +1008,18 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 	failure := errors.New("fixture preflight detail")
 	for _, tt := range []struct {
 		name, from, to, stop, steps, rejection, stage string
-		blocked, scope, redirect, fakeIP              bool
+		blocked, scope, redirect, fakeIP, noIngress   bool
 		wantErr, otherCause                           error
 	}{
-		{name: "native route veto precedes cleanup", from: ipt, to: nft, blocked: true, stop: "route", steps: "route", wantErr: failure, rejection: routeStage, stage: routeStage},
-		{name: "native route then cleanup without legacy readiness", from: ipt, to: nft, blocked: true, steps: "route cleanup topology"},
+		{name: "native route veto precedes cleanup", from: ipt, to: nft, blocked: true, stop: "route", steps: "topology route", wantErr: failure, rejection: routeStage, stage: routeStage},
+		{name: "native route then cleanup without legacy readiness", from: ipt, to: nft, blocked: true, steps: "topology route cleanup"},
+		{name: "native without eligible ingress checks legacy retirement", from: ipt, to: nft, blocked: true, noIngress: true, steps: "topology route cleanup"},
+		{name: "native legacy retirement veto precedes cleanup", from: ipt, to: nft, blocked: true, noIngress: true, stop: "route", steps: "topology route", wantErr: failure, rejection: routeStage, stage: routeStage},
+		{name: "reverse legacy retirement veto precedes readiness", from: nft, to: ipt, blocked: true, noIngress: true, stop: "route", steps: "topology route", wantErr: failure, rejection: routeStage, stage: routeStage},
+		{name: "native topology failure precedes cleanup", from: ipt, to: nft, blocked: true, stop: "topology", steps: "topology", wantErr: errProtectionPreflight, otherCause: failure, rejection: topologyStage, stage: topologyStage},
 		{name: "native redirect does not inspect policy route", from: ipt, to: nft, redirect: true, steps: "topology"},
-		{name: "reverse route veto precedes readiness", from: nft, to: ipt, blocked: true, stop: "route", steps: "route", wantErr: failure, rejection: routeStage, stage: routeStage},
-		{name: "reverse defers cleanup", from: nft, to: ipt, blocked: true, steps: "route readiness topology"},
+		{name: "reverse route veto precedes readiness", from: nft, to: ipt, blocked: true, stop: "route", steps: "topology route", wantErr: failure, rejection: routeStage, stage: routeStage},
+		{name: "reverse defers cleanup", from: nft, to: ipt, blocked: true, steps: "topology route readiness"},
 		{name: "reverse redirect defers cleanup without a route check", from: nft, to: ipt, blocked: true, redirect: true, steps: "topology"},
 		{name: "unblocked legacy leaves cleanup alone", from: ipt, to: ipt, steps: "readiness topology"},
 		{name: "blocked legacy cleans before scope and readiness", from: ipt, to: ipt, blocked: true, scope: true, steps: "cleanup scope readiness topology"},
@@ -1063,7 +1067,11 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 			}
 			cfg.Intercept.FWMark, cfg.Intercept.RouteTable = 0x4000, 121
 			d.preflightTProxyRoute = func(route netfilter.TProxyRoute) error {
-				assert.Equal(t, netfilter.TProxyRoute{Mark: 0x4000, Table: 121}, route, "candidate route")
+				want := netfilter.TProxyRoute{Mark: 0x4000, Table: 121, Interfaces: []string{"br-fixture"}}
+				if tt.noIngress {
+					want.Interfaces = []string{}
+				}
+				assert.Equal(t, want, route, "candidate route")
 				return step("route")
 			}
 			d.routeReleasePending = true
@@ -1089,6 +1097,9 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 				return kmods.TProxyReadiness{State: kmods.TProxyReady}
 			}
 			snapshot := topology.Topology{PrimaryIfIndex: 19, Ingress: topology.IngressSelection{Interfaces: []string{"br-fixture"}}}
+			if tt.noIngress {
+				snapshot.Ingress.Interfaces = []string{}
+			}
 			if tt.stop == "primary" {
 				snapshot.PrimaryIfIndex = 0
 			}

@@ -31,13 +31,12 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	udp.Close()
 	path := writeSavedConfig(t, cfg)
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
-	route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
+	route := tproxyRouteFor(cfg, cfg.LAN.IngressInterfaces())
 	ip := func(args ...string) string {
 		t.Helper()
-		data, err := exec.Command("ip", args...).CombinedOutput()
-		require.NoError(t, err, "ip %v: %s", args, data)
-		return string(data)
+		return runIP(t, args...)
 	}
+	t.Run("empty ingress preflight", func(t *testing.T) { checkEmptyIngressPreflight(t, route) })
 	conflictTable := strconv.Itoa(route.Table + 1)
 	policyRule := func(mark, mask uint32) []string {
 		return []string{"priority", strconv.Itoa(netfilter.RulePriority), "fwmark", fmt.Sprintf("%#x/%#x", mark, mask), "lookup", conflictTable}
@@ -127,4 +126,54 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	stop()
 	require.Equal(t, 1, loads, "live Apply attempted firmware module autoload")
 	checkRouting("shutdown from TPROXY")
+}
+
+// runIP must receive the calling test's own t: FailNow is only valid on the
+// goroutine running that test.
+func runIP(t *testing.T, args ...string) string {
+	t.Helper()
+	data, err := exec.Command("ip", args...).CombinedOutput()
+	require.NoError(t, err, "ip %v: %s", args, data)
+	return string(data)
+}
+
+// checkEmptyIngressPreflight covers a legacy rule beside the rules of the lease
+// that activation would release first, and beside a rule owned by someone else.
+func checkEmptyIngressPreflight(t *testing.T, scoped netfilter.TProxyRoute) {
+	ip := func(args ...string) string {
+		t.Helper()
+		return runIP(t, args...)
+	}
+	d := &Daemon{}
+	empty := scoped
+	empty.Interfaces = nil
+	require.NoError(t, d.inspectCandidateRoute(empty), "no policy rules")
+
+	release, err := d.acquireRouteLease(scoped)
+	require.NoError(t, err)
+	d.route, d.routeRelease = scoped, release
+	t.Cleanup(func() { assert.NoError(t, release(), "release test lease") })
+	ruleFor := func(action string, extra ...string) {
+		t.Helper()
+		ip(append([]string{"-4", "rule", action, "priority", strconv.Itoa(netfilter.RulePriority),
+			"fwmark", fmt.Sprintf("%#x/%#x", scoped.Mark, scoped.Mark), "lookup", strconv.Itoa(scoped.Table)}, extra...)...)
+	}
+	ruleFor("add")
+	before := ip("-4", "rule", "show")
+	require.NoError(t, d.inspectCandidateRoute(empty), "legacy rule beside the current lease")
+	// A failed reconciliation clears the recorded ingress but keeps the lease.
+	d.route.Interfaces = nil
+	require.NoError(t, d.inspectCandidateRoute(empty), "legacy rule after a failed reconciliation")
+	d.routeRelease = nil
+	require.ErrorContains(t, d.inspectCandidateRoute(empty), "cannot safely remove the unscoped policy rule", "stale lease was projected")
+	d.routeRelease = release
+	require.Equal(t, before, ip("-4", "rule", "show"), "preflight changed policy rules")
+
+	ruleFor("add", "iif", "foreign-lan")
+	before = ip("-4", "rule", "show")
+	require.ErrorContains(t, d.inspectCandidateRoute(empty), "cannot safely remove the unscoped policy rule")
+	require.Equal(t, before, ip("-4", "rule", "show"), "rejected preflight changed policy rules")
+	ruleFor("del", "iif", "foreign-lan")
+	require.NoError(t, release())
+	ruleFor("del")
 }

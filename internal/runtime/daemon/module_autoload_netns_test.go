@@ -34,11 +34,9 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	route := tproxyRouteFor(cfg, cfg.LAN.IngressInterfaces())
 	ip := func(args ...string) string {
 		t.Helper()
-		data, err := exec.Command("ip", args...).CombinedOutput()
-		require.NoError(t, err, "ip %v: %s", args, data)
-		return string(data)
+		return runIP(t, args...)
 	}
-	t.Run("empty ingress preflight", func(t *testing.T) { checkEmptyIngressPreflight(t, route, ip) })
+	t.Run("empty ingress preflight", func(t *testing.T) { checkEmptyIngressPreflight(t, route) })
 	conflictTable := strconv.Itoa(route.Table + 1)
 	policyRule := func(mark, mask uint32) []string {
 		return []string{"priority", strconv.Itoa(netfilter.RulePriority), "fwmark", fmt.Sprintf("%#x/%#x", mark, mask), "lookup", conflictTable}
@@ -130,9 +128,22 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	checkRouting("shutdown from TPROXY")
 }
 
+// runIP must receive the calling test's own t: FailNow is only valid on the
+// goroutine running that test.
+func runIP(t *testing.T, args ...string) string {
+	t.Helper()
+	data, err := exec.Command("ip", args...).CombinedOutput()
+	require.NoError(t, err, "ip %v: %s", args, data)
+	return string(data)
+}
+
 // checkEmptyIngressPreflight covers a legacy rule beside the rules of the lease
 // that activation would release first, and beside a rule owned by someone else.
-func checkEmptyIngressPreflight(t *testing.T, scoped netfilter.TProxyRoute, ip func(...string) string) {
+func checkEmptyIngressPreflight(t *testing.T, scoped netfilter.TProxyRoute) {
+	ip := func(args ...string) string {
+		t.Helper()
+		return runIP(t, args...)
+	}
 	d := &Daemon{}
 	empty := scoped
 	empty.Interfaces = nil

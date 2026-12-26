@@ -387,7 +387,7 @@ func TestTopologyDirectCustomDefaultTableAndTOS(t *testing.T) {
 				Family: netlink.FAMILY_V4, Type: unix.RTN_UNICAST, Scope: netlink.SCOPE_LINK,
 				LinkIndex: 2, Table: tt.table, Tos: tt.tos,
 			}
-			got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 			require.NoError(t, err)
 			if tt.wantAllowed {
 				assert.NotEmpty(t, got.LANConfirmationCandidates["br-home"], "direct custom default should allow the bridge-only legacy exception: %+v", got)
@@ -434,7 +434,7 @@ func TestTopologyLegacyCountsUnrelatedMultipathByTableAndFamily(t *testing.T) {
 				Family: tt.family, Table: tt.table, Type: unix.RTN_UNICAST,
 				MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {LinkIndex: 4}},
 			}
-			got, err := FromSnapshot(links, []netlink.Route{direct, other}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, []netlink.Route{direct, other}, addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 			require.NoError(t, err)
 			hasCandidate := got.LANConfirmationCandidates["br-home"] != ""
 			assert.Equal(t, tt.wantCandidate, hasCandidate, "expert candidate present; got %v", got.LANConfirmationCandidates)

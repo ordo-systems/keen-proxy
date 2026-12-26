@@ -20,6 +20,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -611,6 +612,32 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 				assert.Nil(t, d.routeRelease, "cleanup of %q: lease retained", tt.wantOwner)
 				assert.False(t, d.routeReleasePending, "cleanup of %q: pending", tt.wantOwner)
 			}
+		})
+	}
+}
+
+func TestApplyRejectsLoopbackTProxyBeforeActivation(t *testing.T) {
+	holdMemoryLimit(t)
+	for _, savedMode := range []model.InterceptMode{model.InterceptRedirect, model.InterceptTProxy} {
+		t.Run("saved "+string(savedMode), func(t *testing.T) {
+			saved := quietConfig(t)
+			saved.LAN.Interface, saved.Intercept.Mode = "lo", savedMode
+			runner := &recoveryFirewall{}
+			d := newMemoryDaemon(t, writeSavedConfig(t, saved), runner)
+			t.Cleanup(d.shutdown)
+			saved.Revision = d.nextRevisionLocked()
+			d.cfg = saved
+			d.live.Store(saved)
+			d.readTopology = func(*model.Config) (topology.Topology, error) {
+				assert.Fail(t, "rejected draft reached topology discovery")
+				return topology.Topology{}, nil
+			}
+			draft := d.Config()
+			draft.Intercept.Mode = model.InterceptTProxy
+			require.ErrorContains(t, d.Apply(t.Context(), draft), "lan.interface: loopback cannot be used with intercept.mode tproxy")
+			require.Zero(t, runner.attempts)
+			require.Equal(t, savedMode, d.Config().Intercept.Mode)
+			require.Equal(t, saved.Revision, d.Config().Revision)
 		})
 	}
 }

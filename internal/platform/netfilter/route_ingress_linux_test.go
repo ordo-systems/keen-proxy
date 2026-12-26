@@ -322,9 +322,6 @@ func TestPreflightLegacyRetirementWithoutIngress(t *testing.T) {
 	}
 }
 
-// errAmbiguousLegacy selects the message check for an error without a sentinel.
-var errAmbiguousLegacy = errors.New("ambiguous legacy rule")
-
 func TestTProxyRouteLeaseReconcile(t *testing.T) {
 	base, rt := multiLANRoute()
 	scoped := func(names ...string) TProxyRoute {
@@ -332,14 +329,15 @@ func TestTProxyRouteLeaseReconcile(t *testing.T) {
 	}
 	failure := errors.New("synthetic rule deletion failure")
 	for _, tc := range []struct {
-		name      string
-		existing  []string // rules present before acquisition
-		from, to  []string
-		drift     func(*kernelRules)
-		wantErr   error
-		wantCalls []string
-		wantRules []string // after reconciliation
-		wantLeft  []string // after the lease is released
+		name        string
+		existing    []string // rules present before acquisition
+		from, to    []string
+		drift       func(*kernelRules)
+		wantErr     error
+		wantErrText string // for an error without a sentinel
+		wantCalls   []string
+		wantRules   []string // after reconciliation
+		wantLeft    []string // after the lease is released
 	}{
 		{name: "removes only the excluded ingress", from: []string{"br0", "lan78", "br2"}, to: []string{"br0", "br2"},
 			wantCalls: []string{"delete rule lan78"}, wantRules: []string{"br0", "br2"}},
@@ -361,8 +359,8 @@ func TestTProxyRouteLeaseReconcile(t *testing.T) {
 			drift:     func(k *kernelRules) { k.names, k.routes = []string{"br2"}, nil },
 			wantCalls: []string{"add route", "add rule br0"}, wantRules: []string{"br0", "br2"}},
 		{name: "refuses an ambiguous legacy rule", from: []string{"br0"}, to: []string{"br0", "br2"},
-			drift:   func(k *kernelRules) { k.names = append(k.names, "") },
-			wantErr: errAmbiguousLegacy, wantRules: []string{"br0", ""}, wantLeft: []string{""}},
+			drift:       func(k *kernelRules) { k.names = append(k.names, "") },
+			wantErrText: "cannot safely remove the unscoped policy rule", wantRules: []string{"br0", ""}, wantLeft: []string{""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := &kernelRules{names: slices.Clone(tc.existing)}
@@ -373,13 +371,13 @@ func TestTProxyRouteLeaseReconcile(t *testing.T) {
 			}
 			k.calls = nil
 			err = lease.reconcile(scoped(tc.to...), rt)
-			switch tc.wantErr {
-			case nil:
-				require.NoError(t, err)
-			case errAmbiguousLegacy:
-				require.ErrorContains(t, err, "cannot safely remove the unscoped policy rule")
-			default:
+			switch {
+			case tc.wantErrText != "":
+				require.ErrorContains(t, err, tc.wantErrText)
+			case tc.wantErr != nil:
 				require.ErrorIs(t, err, tc.wantErr)
+			default:
+				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantCalls, k.calls)
 			require.ElementsMatch(t, tc.wantRules, k.names)

@@ -34,7 +34,7 @@ func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 	if cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables {
 		return readNativeTopology(cfg.LAN)
 	}
-	return ReadTopology(cfg.LAN)
+	return readLegacyTopology(cfg.LAN, cfg.Intercept.Mode == model.InterceptTProxy)
 }
 
 // scopedDirectCarrier selects the bound device of the scope's own direct

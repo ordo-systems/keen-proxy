@@ -800,6 +800,11 @@ func (c *Config) ValidateDraftAgainst(current func() *Config) error {
 	}
 	var errs []string
 	add := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
+	// Releases through v1.2.2 could save this combination. Validate also runs on
+	// load, so rejecting it there would keep an upgraded daemon from starting.
+	if c.LAN.Interface == "lo" && c.Intercept.Mode == InterceptTProxy {
+		add("lan.interface: loopback cannot be used with intercept.mode tproxy")
+	}
 	for i, raw := range c.DNS.Upstreams {
 		if u, err := ParseUpstream(raw); err == nil && u.Port == 0 {
 			add("dns.upstreams[%d]: port must be a number from 1 to 65535", i)

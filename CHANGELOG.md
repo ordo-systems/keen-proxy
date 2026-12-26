@@ -6,6 +6,14 @@
 
 * **dns:** add [local DNS records](docs/en/routing.md#dns-records) (`dns.records`) that answer exact names and `*.suffix` wildcards with an IPv4 address before blocklists and upstream servers ([#316](https://github.com/ordo-systems/keen-proxy/issues/316)). Earlier versions reject a configuration with this field; remove the records and apply before rolling back.
 
+## [1.3.0](https://github.com/ordo-systems/keen-proxy/compare/v1.2.2...v1.3.0) (2026-12-26)
+
+
+### Features
+
+* **dns:** add local DNS records with wildcard support ([#320](https://github.com/ordo-systems/keen-proxy/issues/320)) ([822bb3a](https://github.com/ordo-systems/keen-proxy/commit/822bb3acb1476077fd506b622d607054557718af))
+* **journal:** show device names in the device filter ([#319](https://github.com/ordo-systems/keen-proxy/issues/319)) ([dc58c90](https://github.com/ordo-systems/keen-proxy/commit/dc58c908c99dd832a850a202ec0c9f77d808e7cb))
+
 ## [1.2.2](https://github.com/ordo-systems/keen-proxy/compare/v1.2.1...v1.2.2) (2026-12-21)
 
 

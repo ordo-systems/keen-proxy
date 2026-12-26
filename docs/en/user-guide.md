@@ -364,7 +364,7 @@ Click a column heading or use the sort menu to order devices within each network
 
 While focus is inside a device row, the row stays in place as long as its original section is still present. Network counts reflect current membership, not where the focused row is shown.
 
-In the routes journal, connections and blocked DNS requests show the source IP and, when known, the name at the time of the event. You can search by either. Only applied names and discovered metadata for a unique, recently observed address owner are used. Ambiguous entries and history restored from disk show only the address. Names are not added to journal files, exports or support bundles.
+In the routes journal, connections and blocked DNS requests show the source IP and, when known, the name at the time of the event. You can search by either. The **Device** column filter lists each address with those names, if any. Choosing an entry shows every row for that address, including rows without a name; an address that changed owners lists all its names. Only applied names and discovered metadata for a unique, recently observed address owner are used. Ambiguous entries and history restored from disk show only the address. Names are not added to journal files, exports or support bundles.
 
 For a manually configured network, use an IPv4 CIDR such as `192.168.7.0/24` (`networks[].cidr` in YAML). A static device IP set in YAML (`clients[].ip`) must be a single IPv4 address, such as `192.168.7.10`, without a prefix. Omit it to use discovery. These source fields do not accept IPv6, including addresses with interface zones or IPv4-mapped IPv6 addresses. This does not change the formats accepted for destination rules or DNS upstreams.
 

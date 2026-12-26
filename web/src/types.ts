@@ -573,6 +573,8 @@ export interface JournalPage {
   entries: JournalEntry[]
   has_more: boolean
   facets: Record<string, string[]>
+  // Event-time device names for the client facet, newest first.
+  client_names?: Record<string, string[]>
 }
 
 // Resolved IP address with its expiration time.

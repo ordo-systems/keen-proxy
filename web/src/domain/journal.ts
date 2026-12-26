@@ -51,6 +51,12 @@ export function clientIP(value = ''): string {
     : value
 }
 
+// Label an address in the device filter. Isolates keep a right-to-left name from
+// reordering the address; a reused address lists every name seen on it.
+export function clientFilterLabel(ip: string, names?: string[]): string {
+  return names?.length ? `${names.map(name => `\u2068${name.replace(/\p{Bidi_Control}/gu, '')}\u2069`).join(', ')} · ${ip}` : ip
+}
+
 // A deduplicated journal row keeps its ID while the repeat count grows.
 export function appendJournalPage(current: JournalEntry[], page: JournalEntry[]): JournalEntry[] {
   const rows = new Map(current.map(entry => [entry.id, entry]))

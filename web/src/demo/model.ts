@@ -3,8 +3,9 @@ import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, disabledEntryKeys, entryIdentity, entryMatches, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../domain/activation.ts'
 import { connectionChain, connectionDetourError } from '../domain/connectionDraft.ts'
+import { dnsRecordErrors, isUnicastIPv4, localDNSMatcher } from '../domain/dnsRecords.ts'
 import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../domain/dnsSettings.ts'
-import { inspectFakeIPGroup } from '../domain/fakeIP.ts'
+import { fakeIPActive, inspectFakeIPGroup } from '../domain/fakeIP.ts'
 import { isGeoDownloadConnection, isGeoDownloadExit, isGeoDownloadSubscription } from '../domain/geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../domain/groups.ts'
 import { inNet, isLANClientIP, isLANNetworkCIDR } from '../domain/lanDiscovery.ts'
@@ -75,15 +76,6 @@ function demoCountry(ip: number, table = demoGeo): string {
 
 // JSON copies accept Vue proxies and isolate saved state from editable drafts.
 function copy<T>(value: T): T { return JSON.parse(JSON.stringify(value)) }
-
-// Match Go's IPv4 ParseAddr and global-or-link-local unicast checks.
-function isDNSBypassSource(value: unknown): boolean {
-  if (typeof value !== 'string') return false
-  const octets = value.split('.')
-  if (octets.length !== 4 || octets.some(octet => !/^(?:0|[1-9]\d{0,2})$/.test(octet) || Number(octet) > 255)) return false
-  const first = Number(octets[0])
-  return first !== 127 && (first < 224 || first >= 240) && value !== '0.0.0.0' && value !== '255.255.255.255'
-}
 
 function isResolverIP(value: unknown): boolean {
   return typeof value === 'string' && !/[\s/#]/.test(value) && canonicalEntry(value).type === 'ip_cidr'
@@ -357,7 +349,14 @@ function validate(config: Config) {
   const sources = config.dns.bypass_sources
   if (sources != null && !Array.isArray(sources)) throw new Error('dns.bypass_sources: expected a list of unicast IPv4 addresses')
   for (const [index, source] of sources?.entries() ?? []) {
-    if (!isDNSBypassSource(source)) throw new Error(`dns.bypass_sources[${index}]: expected a unicast IPv4 address`)
+    if (!isUnicastIPv4(source)) throw new Error(`dns.bypass_sources[${index}]: expected a unicast IPv4 address`)
+  }
+  const { records } = config.dns
+  if (records != null && !Array.isArray(records)) throw new Error('dns.records: expected a list of names and IPv4 addresses')
+  const [invalid] = dnsRecordErrors(records, fakeIPActive(config))
+  if (invalid) {
+    const reason = { ip: 'expected a unicast IPv4 address', pool: 'reserved FakeIP range overlaps a protected destination', name: 'expected a DNS name or *.suffix', duplicate: `duplicates dns.records[${invalid.first}]` }
+    throw new Error(`dns.records[${invalid.index}].${invalid.field}: ${reason[invalid.reason]}`)
   }
   return ingress
 }
@@ -457,6 +456,7 @@ export function createDemo(now: () => number = () => Date.now()) {
       if (!group.fake_ip) delete group.fake_ip
     }
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
+    if (!saved.dns.records?.length) delete saved.dns.records
     if (!saved.dns.client_ip_upstream) delete saved.dns.client_ip_upstream
     if (!saved.dns.udp_fallback) delete saved.dns.udp_fallback
     // Null is inherit. Persist omission, never zero.
@@ -647,6 +647,8 @@ function routingNames(saved: Config): string[] {
 // Reserved example IPs represent every synthetic DNS answer.
 function domains(saved: Config, names = routingNames(saved)): DomainStatus {
   const now = new Date().toISOString()
+  const local = localDNSMatcher(saved.dns.records)
+  names = names.filter(name => !local(name))
   return { demo: true, limited: false, conflicts: {}, written_at: now, application: 'synthetic', records: [...new Set(names)].map(name => ({ name, source: 'demo', checked_at: now, attempted_at: now, had_addresses: name.endsWith('.invalid') ? undefined : true, addresses: name.endsWith('.invalid') ? [] : [{ ip: '192.0.2.10', expires_at: new Date(Date.now() + 300000).toISOString() }], error: name.endsWith('.invalid') ? 'Synthetic NXDOMAIN' : undefined })) }
 }
 

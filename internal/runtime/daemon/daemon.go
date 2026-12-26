@@ -609,6 +609,9 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 		cfg.BindInterface = d.cfg.LAN.Interface
 		cfg.FakeIP = d.clientFakeIP
 	}
+	if len(d.cfg.DNS.Records) != 0 {
+		cfg.LocalRecord = d.cfg.DNS.LocalDNS().Lookup
+	}
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }
 	canary := d.cfg.DNS.FirefoxCanary
 	cfg.BlockReason = func(name string) string {

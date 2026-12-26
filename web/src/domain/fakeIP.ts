@@ -33,6 +33,11 @@ export function inspectFakeIPGroup(group: Group, { intercept, lan, dns, openwrt_
   return { names }
 }
 
+// FakeIP is active, and its address pool reserved, once any enabled group selects a name.
+export function fakeIPActive(config: Config): boolean {
+  return !!config.groups?.some(group => group.fake_ip && inspectFakeIPGroup(group, config).names.length > 0)
+}
+
 // The cache caveat concerns turning synthesis off altogether, not removing or renaming a group.
 export function fakeIPDraftReview(applied: Config | null, draft: Config | null) {
   const problems: { name: string; problem: FakeIPProblem }[] = []
@@ -44,8 +49,6 @@ export function fakeIPDraftReview(applied: Config | null, draft: Config | null) 
     if (problem) problems.push({ name: group.name, problem })
     if (names.length) hasNames = true
   }
-  const warnCache = !problems.length && !hasNames && !!applied?.groups?.some(
-    group => group.fake_ip && inspectFakeIPGroup(group, applied).names.length > 0,
-  )
+  const warnCache = !problems.length && !hasNames && !!applied && fakeIPActive(applied)
   return { problems, warnCache }
 }

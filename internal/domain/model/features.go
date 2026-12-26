@@ -111,6 +111,7 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 	}
 	d := c.DNS
 	d.validateBypassSources(add)
+	d.validateRecords(add)
 	d.validateClientIPUpstream(add)
 	d.validateRoute(add)
 	c.validateDNSUDPFallback(add)
@@ -125,8 +126,7 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 // validateBypassSources accepts only literal addresses the IPv4 bypass can match.
 func (d DNS) validateBypassSources(add func(string, ...any)) {
 	for i, source := range d.BypassSources {
-		ip, err := netip.ParseAddr(source)
-		if err != nil || !ip.Is4() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast()) {
+		if _, ok := unicastIPv4(source); !ok {
 			add("dns.bypass_sources[%d]: expected a unicast IPv4 address", i)
 		}
 	}

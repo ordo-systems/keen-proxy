@@ -163,6 +163,8 @@ type DNS struct {
 	UDPFallback string `yaml:"udp_fallback,omitempty" json:"udp_fallback,omitempty"`
 	// BypassSources exempts listed LAN source addresses from IPv4 port 53 interception.
 	BypassSources []string `yaml:"bypass_sources,omitempty" json:"bypass_sources,omitempty"`
+	// Records answers client names locally, before blocking and upstream DNS.
+	Records []DNSRecord `yaml:"records,omitempty" json:"records,omitempty"`
 	// ClientIPUpstream opts the exact, sole trusted DoH URL into receiving client identity.
 	ClientIPUpstream string `yaml:"client_ip_upstream,omitempty" json:"client_ip_upstream,omitempty"`
 	// Bootstrap pins upstream hostnames to IPs without an initial DNS lookup.
@@ -468,6 +470,7 @@ func (c *Config) validateInterception(add func(string, ...any)) {
 	c.boundMultiLANRules(matches, add)
 	if fakeIP {
 		c.validateFakeIPInterception(add)
+		c.DNS.validateRecordsOutsideFakeIP(add)
 	}
 	c.validateDNSListener(fakeIP, add)
 }

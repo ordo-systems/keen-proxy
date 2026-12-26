@@ -2,6 +2,8 @@ import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../apiError'
 import { dnsUDPOptInAvailable, dnsUpstreamsIncomplete, validDNSUDPEndpoint } from '../domain/dnsSettings'
+import { dnsRecordErrors } from '../domain/dnsRecords'
+import { fakeIPActive } from '../domain/fakeIP'
 import { draftReview, matchGroups } from '../domain/draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from '../domain/lanDiscovery'
 import { hasAdditionalInterfaceRoles, legacyPrimaryRisk, primaryIngress, sameInterfaceRoles, storedLANConfirmation, strictPrimaryRemovalRisk } from '../domain/interfaceRoles'
@@ -71,6 +73,9 @@ const dnsUDPError = computed(() => {
   if (!dns.udp_fallback) return 'settings.dnsUDPRequired'
   if (!validDNSUDPEndpoint(dns.udp_fallback)) return 'settings.dnsUDPInvalid'
 })
+const invalidDNSRecords = computed(() => dnsRecordErrors(
+  state.config?.dns.records, !!state.config && fakeIPActive(state.config),
+))
 const invalidOpenWrtScope = computed(() => state.config !== null && openWrtScopeIssues(state.config).length !== 0)
 const groupRenameLocked = computed(() => state.applying || state.tokenRequired)
 
@@ -191,6 +196,7 @@ export function normalize(c: Config): Config {
   c.clients ??= []
   c.dns.upstreams ??= []
   if (c.dns.udp_fallback == null || c.dns.udp_fallback === '') delete c.dns.udp_fallback
+  if (!c.dns.records?.length) delete c.dns.records
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
   if (c.lan.additional_wans?.length === 0) delete c.lan.additional_wans
   if (c.lan.confirmed_lans && !Object.keys(c.lan.confirmed_lans).length) delete c.lan.confirmed_lans
@@ -307,6 +313,7 @@ export const store = {
   },
   invalidDNSUpstreams,
   dnsUDPError,
+  invalidDNSRecords,
   invalidOpenWrtScope,
   groupRenameLocked,
   canUndoOpenWrtScopeRemoval: computed(() => !!removedOpenWrtScope.value && !state.config?.openwrt_scope),
@@ -501,6 +508,7 @@ export const store = {
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     if (dnsUDPError.value) return Promise.reject(new Error(t(dnsUDPError.value)))
+    if (invalidDNSRecords.value.length) return Promise.reject(new Error(t('settings.dnsRecordsInvalid')))
     if (invalidOpenWrtScope.value) return Promise.reject(new Error(t('openwrtScope.invalidDraft')))
     const invalidNetwork = state.config.networks?.findIndex(network => !isLANNetworkCIDR(network.cidr)) ?? -1
     if (invalidNetwork !== -1) return Promise.reject(new Error(`networks[${invalidNetwork}].cidr: ${t('clients.invalidNetworkCIDR')}`))

@@ -129,7 +129,8 @@ func (d *Daemon) flushDomains() bool {
 // write progress under domainMu. Promotion deadlines are acknowledged only
 // after the files reflect them; a failed write leaves them pending.
 func (d *Daemon) writeDNSLocked() bool {
-	view := d.domainView()
+	// Apply publishes before the live view advances, so follow d.cfg here.
+	view := d.domainViewWith(compile.NewDomainMatcher(d.cfg))
 	sets := compile.DNSRuleSets(d.cfg, recordsMap(view.records))
 	fingerprint, _ := json.Marshal(sets)
 	d.domainMu.Lock()

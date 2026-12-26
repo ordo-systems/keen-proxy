@@ -112,6 +112,29 @@ The KeenProxy DNS listener may return `SERVFAIL` while **Apply** switches the ru
 
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 
+### Local DNS records { #dns-records }
+
+Local records give LAN hosts names without changing the router's own DNS. KeenProxy answers matching queries itself and does not send them upstream. Add them in **Settings → DNS → Local DNS records** and choose **Apply**, or use `dns.records` in YAML:
+
+```yaml
+dns:
+  records:
+    - {name: nas.home.arpa, ip: 192.168.1.10}
+    - {name: "*.apps.home.arpa", ip: 192.168.1.20}
+```
+
+- `name` is an exact name or `*.suffix`. A wildcard covers names at any depth below the suffix, such as `a.apps.home.arpa` and `b.a.apps.home.arpa`, but not `apps.home.arpa` itself. `*` is allowed only as the first label. An exact record takes precedence over a wildcard, and the longest matching wildcard suffix wins. Case and a trailing dot do not matter; duplicate names are rejected.
+- `ip` is one unicast IPv4 address, private or public. Loopback addresses are not accepted. While [FakeIP](#fake-ip) is active, neither are addresses in its reserved `198.18.0.0/15` range.
+- `A` queries return the address with a TTL of 60 seconds. `AAAA`, `HTTPS`, and other types return an empty successful answer, so the name does not reach an upstream server. After you edit or remove a record, devices can keep the old answer for up to a minute.
+- A local record takes precedence over **Block** groups and filter lists in DNS. The Firefox canary response, if enabled, is not affected.
+- A record changes only the DNS answer. It does not add an address to a routing group or start background lookups for the name, even if a group contains it. Connections to private addresses still bypass tunnels. If a record points to a public address, the usual [routing and block rules](user-guide.md#group-priority) apply to the connection.
+
+You can use any suffix, but `home.arpa` is reserved for home networks. `.local` belongs to mDNS: some devices, notably Apple ones, may never ask a DNS server for such names. A record for a public domain replaces its public answer for these clients.
+
+On a network configured for sign-in without a token, adding, changing, or removing a record requires the panel token: **Apply** asks for it and keeps the draft. Other settings can still be applied without the token while the records stay unchanged.
+
+Only clients whose queries reach the KeenProxy DNS frontend see the records. Sources in `dns.bypass_sources`, applications using their own DoH or DoT, and KeenProxy's own lookups, such as connection probes, do not use them. Full YAML backups contain the records; support exports leave out the `dns.records` section. The same names and addresses can still appear elsewhere in a support export, for example in routing group entries or client addresses, so inspect the file before sharing it. Versions without this feature reject a configuration with `dns.records`, so remove the records and apply before rolling back.
+
 ### Unencrypted UDP fallback { #dns-udp-fallback }
 
 This last resort is available only with **Via connection** and **Allow encrypted direct fallback** (`dns.route: connection`, `dns.failure: direct`). In **Settings → DNS**, select **Allow unencrypted UDP DNS as a last resort**. No server is selected by default, and choosing a provider for the primary DNS servers does not set the UDP fallback. In **UDP fallback server**, choose a UDP provider from the catalog or select **Custom DNS server** and enter its IP address and port. Selecting a provider only sets its numeric IP address and port in the draft; it does not run **Check DNS** or **Apply**. Review the draft and choose **Apply**. The saved address and port work without the catalog. Your ISP or anyone else on the network path can read the queried names on this unencrypted leg.
@@ -149,7 +172,7 @@ If the primary LAN is missing or excluded, **Apply** can succeed while FakeIP is
 
 With an eligible LAN, **Apply** assigns addresses to newly selected names in a batch. All FakeIP groups share one pool and one mapping database (`config.yaml.fake-ip.db`, next to the configuration file). Mappings survive **Apply** and restarts, and KeenProxy never reassigns an address to a different name. A fresh installation keeps up to 4,096 mappings over its lifetime, including removed names. KeenProxy rejects an **Apply** that would exceed this limit rather than serving real answers for the extra names. KeenProxy does not provide a mapping reset.
 
-When a name is no longer selected by any enabled FakeIP group, KeenProxy stops synthesizing its DNS answers. The old mapping remains usable for clients with cached synthetic addresses as long as FakeIP is still active. Turning off or removing the last group that selects names turns FakeIP off. Clear the affected clients' DNS caches when doing so, or expect possible interruptions until those answers expire.
+When a name is no longer selected by any enabled FakeIP group, KeenProxy stops synthesizing its DNS answers. The old mapping remains usable for clients with cached synthetic addresses as long as FakeIP is still active. If a [local DNS record](#dns-records) now covers the name, the old mapping works only for a public target address; for a private or protected target, connections fail until the client DNS cache expires. Turning off or removing the last group that selects names turns FakeIP off. Clear the affected clients' DNS caches when doing so, or expect possible interruptions until those answers expire.
 
 ### AdGuard Home per-device filters
 

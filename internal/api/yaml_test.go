@@ -416,6 +416,32 @@ func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	require.NotContains(t, cleared.Body.String(), "bypass_sources")
 }
 
+func TestDNSRecordsApplyAndExport(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	records := []model.DNSRecord{{Name: "nas.home.arpa", IP: "192.168.37.10"}, {Name: "*.apps.home.arpa", IP: "192.168.37.11"}}
+	preview := do(t, h, "POST", "/api/config/import",
+		`{"yaml":"dns: {records: [{name: nas.home.arpa, ip: 192.168.37.10}, {name: '*.apps.home.arpa', ip: 192.168.37.11}]}"}`, "secret", lan)
+	require.Equal(t, http.StatusOK, preview.Code, "preview: %s", preview.Body)
+	require.Nil(t, d.applied)
+	applied := do(t, h, "PUT", "/api/config", preview.Body.String(), "secret", lan)
+	require.Equal(t, http.StatusOK, applied.Code, "apply: %s", applied.Body)
+	require.Equal(t, records, d.applied.DNS.Records)
+	bad := do(t, h, "PUT", "/api/config", `{"dns":{"records":[{"name":"private-*.home.arpa","ip":"192.168.37.10"}]}}`, "secret", lan)
+	require.Equal(t, http.StatusUnprocessableEntity, bad.Code, "invalid apply: %s", bad.Body)
+	require.Contains(t, bad.Body.String(), "dns.records[0].name")
+	require.NotContains(t, bad.Body.String(), "private-")
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	require.Equal(t, http.StatusOK, redacted.Code, "redacted export: %s", redacted.Body)
+	require.NotContains(t, redacted.Body.String(), "home.arpa")
+	require.NotContains(t, redacted.Body.String(), "192.168.37.")
+	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
+	require.Equal(t, records, previewYAMLBackup(t, h, full, s.Token).DNS.Records, "records in backup")
+	cleared := do(t, h, "PUT", "/api/config", `{"dns":{"records":[]}}`, "secret", lan)
+	require.Equal(t, http.StatusOK, cleared.Code, "clear: %s", cleared.Body)
+	require.NotContains(t, cleared.Body.String(), `"records"`)
+}
+
 func TestFakeIPGroupApplyAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

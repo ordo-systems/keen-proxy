@@ -90,6 +90,7 @@ func redactedYAMLConfig(backup *model.Config) *model.Config {
 	cp.DNS.ClientIPUpstream = ""
 	cp.DNS.UDPFallback = ""
 	cp.DNS.BypassSources = nil
+	cp.DNS.Records = nil
 	cp.OpenWrtScope = nil
 	cp.InterceptionBypass = nil
 	for i := range cp.GeoIP.Databases {

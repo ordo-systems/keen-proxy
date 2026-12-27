@@ -48,3 +48,26 @@ test('local DNS records are reviewed as names with their addresses', () => {
     { change: 'changed', name: '', details: ['review.fields.records: — → *.home.arpa (192.0.2.10), nas.home.arpa (—)'] },
   ])
 })
+
+test('Keenetic NDMS local DNS records toggle appears in DNS draft review', () => {
+  const saved = baseConfig()
+  const draft = baseConfig()
+  draft.dns.ndms_records = true
+  assert.deepEqual(draftReview(saved, draft, () => undefined, translate), [{
+    section: 'dns',
+    added: 0,
+    changed: 1,
+    removed: 0,
+    rows: [{ change: 'changed', name: '', details: ['review.fields.ndms_records: — → review.on'] }],
+  }])
+
+  saved.dns.ndms_records = true
+  delete draft.dns.ndms_records
+  assert.deepEqual(draftReview(saved, draft, () => undefined, translate), [{
+    section: 'dns',
+    added: 0,
+    changed: 1,
+    removed: 0,
+    rows: [{ change: 'changed', name: '', details: ['review.fields.ndms_records: review.on → —'] }],
+  }])
+})

@@ -23,8 +23,20 @@ type LocalDNS struct {
 
 // LocalDNS indexes the valid records by normalized name.
 func (d DNS) LocalDNS() LocalDNS {
+	return NewLocalDNS(nil, d.Records)
+}
+
+// NewLocalDNS indexes base records first and then overrides on top so manual
+// records always win over router-imported records on name collisions.
+func NewLocalDNS(base, overrides []DNSRecord) LocalDNS {
 	l := LocalDNS{exact: map[string]netip.Addr{}, wildcard: map[string]netip.Addr{}}
-	for _, r := range d.Records {
+	l.add(base)
+	l.add(overrides)
+	return l
+}
+
+func (l *LocalDNS) add(records []DNSRecord) {
+	for _, r := range records {
 		name, wildcard, ok := parseDNSRecordName(r.Name)
 		ip, ipOK := unicastIPv4(r.IP)
 		switch {
@@ -35,7 +47,31 @@ func (d DNS) LocalDNS() LocalDNS {
 			l.exact[name] = ip
 		}
 	}
-	return l
+}
+
+// FilterImportedDNSRecords normalizes and filters router-imported static DNS
+// records. It keeps only exact (non-wildcard) valid DNS names with unicast IPv4
+// addresses, excludes active FakeIP pool overlaps, and deduplicates by canonical
+// lowercase name with first-valid-wins semantics.
+func FilterImportedDNSRecords(raw []DNSRecord, fakeIPActive bool) []DNSRecord {
+	out := make([]DNSRecord, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, r := range raw {
+		name, wildcard, ok := parseDNSRecordName(r.Name)
+		if !ok || wildcard {
+			continue
+		}
+		ip, ipOK := unicastIPv4(r.IP)
+		if !ipOK || (fakeIPActive && fakeip.Prefix.Contains(ip)) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, DNSRecord{Name: name, IP: ip.String()})
+	}
+	return out
 }
 
 // Lookup prefers an exact record, then the wildcard with the longest suffix.

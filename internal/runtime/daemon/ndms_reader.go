@@ -49,6 +49,16 @@ func newNDMSReader() func(context.Context) (ndmsSnapshot, string) {
 	}
 }
 
+func newNDMSDNSReader() func(context.Context) ([]ndms.DNSHost, string) {
+	client := newNDMSClient()
+	return func(ctx context.Context) ([]ndms.DNSHost, string) {
+		if !ndmsPlatformReady() {
+			return nil, ndmsPlatform
+		}
+		return ndms.ReadDNSHosts(ctx, client, ndmsURL)
+	}
+}
+
 func readNDMSSnapshot(ctx context.Context, client *http.Client, base string) (ndmsSnapshot, string) {
 	snapshot, reason := ndms.ReadSnapshot(ctx, client, base)
 	if reason != "" {

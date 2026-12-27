@@ -86,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/config/validate", s.auth(s.validateConfig))
 	mux.Handle("GET /api/devices", s.auth(s.devices))
 	mux.Handle("GET /api/ndms-policy", s.auth(s.ndmsPolicy))
+	mux.Handle("GET /api/ndms-dns", s.auth(s.ndmsDNS))
 	mux.Handle("GET /api/interfaces", s.auth(s.interfaces))
 	mux.Handle("GET /api/direct-sources", s.auth(s.directSources))
 	mux.Handle("POST /api/links/parse", s.auth(s.parseLink))
@@ -146,6 +147,11 @@ func (s *Server) directSources(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) ndmsPolicy(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.D.NDMSPolicy())
+}
+
+func (s *Server) ndmsDNS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.D.NDMSLocalDNS(r.Context()))
 }
 
 // stats returns per-connection summaries, including history when series=1.

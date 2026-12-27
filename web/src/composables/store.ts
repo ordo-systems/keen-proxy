@@ -197,6 +197,7 @@ export function normalize(c: Config): Config {
   c.dns.upstreams ??= []
   if (c.dns.udp_fallback == null || c.dns.udp_fallback === '') delete c.dns.udp_fallback
   if (!c.dns.records?.length) delete c.dns.records
+  if (!c.dns.ndms_records) delete c.dns.ndms_records
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
   if (c.lan.additional_wans?.length === 0) delete c.lan.additional_wans
   if (c.lan.confirmed_lans && !Object.keys(c.lan.confirmed_lans).length) delete c.lan.confirmed_lans

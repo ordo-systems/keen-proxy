@@ -31,7 +31,7 @@ const visible = {
   api: ['listen', 'no_token_from'],
   lan: ['interface', 'wan', 'additional_interfaces', 'additional_wans', 'confirmed_lans'],
   intercept: ['mode', 'tcp_port', 'udp_port', 'fwmark', 'route_table'],
-  dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources', 'records'],
+  dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources', 'records', 'ndms_records'],
   filters: ['exceptions'],
   firewall: ['backend'],
   openwrt_scope: ['ingress', 'group', 'dns_listen', 'tcp_port', 'reply_mark'],

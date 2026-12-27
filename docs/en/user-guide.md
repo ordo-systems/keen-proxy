@@ -612,7 +612,9 @@ If you allow encrypted direct fallback, you can separately enable [unencrypted U
 
 If a LAN DNS forwarder's own queries are being redirected back to it, open **Advanced settings → Bypass DNS interception for source IPs**, add the forwarder's own IPv4 address (not its upstream's address), and choose **Apply**. To restore interception, remove the address and Apply again. See [DNS interception exceptions](routing.md#dns) for the YAML key and scope.
 
-To give a NAS, printer, or home server a name, add it under **Local DNS records** with its IPv4 address and choose **Apply**. Use `*.apps.home.arpa` to point every name below `apps.home.arpa` to one address. Avoid names under `.local`, which some devices resolve only through mDNS. See [local DNS records](routing.md#dns-records) for matching, precedence, and limits.
+To give a NAS, printer, or home server a name, add it under **Local DNS records** with its IPv4 address and choose **Apply**. Use `*.apps.home.arpa` to point every name below `apps.home.arpa` to one address. Avoid names under `.local`, which some devices resolve only through mDNS.
+
+On Keenetic, turn on import in **Local DNS records** and choose **Apply** to reuse the router's static `ip host` records. A manual entry takes priority over an imported entry with the same exact name. See [local DNS records](routing.md#dns-records) for matching, precedence, and limits.
 
 ### Restrict panel access { #panel-access-settings }
 

@@ -36,7 +36,7 @@ const visible = computed(() => scope.value !== undefined || props.capability ===
 const showConfigure = computed(() => props.capability === 'available' && !scope.value && !hasApplied.value)
 
 const modeNotTProxy = computed(() => props.config.intercept.mode !== 'tproxy')
-const hasNDMS = computed(() => Boolean(props.config.ndms_policy) || (props.config.ndms_profiles?.length ?? 0) > 0)
+const hasNDMS = computed(() => Boolean(props.config.ndms_policy) || (props.config.ndms_profiles?.length ?? 0) > 0 || Boolean(props.config.dns?.ndms_records))
 const issueDetails = computed(() => openWrtScopeIssueDetails(props.config))
 const formIssues = computed(() => issueDetails.value.filter((entry) => entry.field !== 'tproxy' && entry.field !== 'ndms'))
 const runtimeType = computed(() => props.runtime === 'active' ? 'success' : props.runtime === 'guarded' ? 'warning' : 'error')

@@ -13,7 +13,19 @@ import { validInterfaceName, validWANName } from '../domain/interfaceRoles.ts'
 import { directSourceIP, directSourceKeys } from '../domain/directSources.ts'
 import { validGeoSiteCatalogURL } from '../domain/nativeRuleSets.ts'
 import { normalizeSubscriptionUserAgent, parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes } from '../domain/subscriptionUserAgent.ts'
-import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DNSRecord, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+
+const demoNDMSRecords: readonly DNSRecord[] = [
+  { name: 'router.home.arpa', ip: '192.168.1.1' },
+  { name: 'printer.home.arpa', ip: '192.168.1.50' },
+]
+
+// Synthetic Keenetic static IPv4 DNS records, filtered against the active FakeIP pool.
+export function demoNDMSDNSRecords(fakeIP = false): DNSRecord[] {
+  return demoNDMSRecords
+    .filter(record => !(fakeIP && /^198\.1[89]\./.test(record.ip)))
+    .map(record => ({ ...record }))
+}
 
 export const demoDirectSources: readonly DirectSourceAddress[] = [
   { address: '192.168.7.1', interface: 'br0' },
@@ -351,7 +363,9 @@ function validate(config: Config) {
   for (const [index, source] of sources?.entries() ?? []) {
     if (!isUnicastIPv4(source)) throw new Error(`dns.bypass_sources[${index}]: expected a unicast IPv4 address`)
   }
-  const { records } = config.dns
+  const { records, ndms_records } = config.dns
+  if (ndms_records != null && typeof ndms_records !== 'boolean') throw new Error('dns.ndms_records: expected a boolean')
+  if (config.openwrt_scope && ndms_records) throw new Error('openwrt_scope cannot be combined with Keenetic NDMS')
   if (records != null && !Array.isArray(records)) throw new Error('dns.records: expected a list of names and IPv4 addresses')
   const [invalid] = dnsRecordErrors(records, fakeIPActive(config))
   if (invalid) {
@@ -457,6 +471,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     }
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
     if (!saved.dns.records?.length) delete saved.dns.records
+    if (!saved.dns.ndms_records) delete saved.dns.ndms_records
     if (!saved.dns.client_ip_upstream) delete saved.dns.client_ip_upstream
     if (!saved.dns.udp_fallback) delete saved.dns.udp_fallback
     // Null is inherit. Persist omission, never zero.
@@ -644,10 +659,18 @@ function routingNames(saved: Config): string[] {
   })
 }
 
+function effectiveLocalDNSRecords(saved: Config): DNSRecord[] {
+  const manual = saved.dns.records ?? []
+  if (!saved.dns.ndms_records) return manual
+  const imported = demoNDMSDNSRecords(fakeIPActive(saved))
+  const manualNames = new Set(manual.map(r => r.name.trim().toLowerCase().replace(/\.$/, '')))
+  return [...manual, ...imported.filter(r => !manualNames.has(r.name.trim().toLowerCase().replace(/\.$/, '')))]
+}
+
 // Reserved example IPs represent every synthetic DNS answer.
 function domains(saved: Config, names = routingNames(saved)): DomainStatus {
   const now = new Date().toISOString()
-  const local = localDNSMatcher(saved.dns.records)
+  const local = localDNSMatcher(effectiveLocalDNSRecords(saved))
   names = names.filter(name => !local(name))
   return { demo: true, limited: false, conflicts: {}, written_at: now, application: 'synthetic', records: [...new Set(names)].map(name => ({ name, source: 'demo', checked_at: now, attempted_at: now, had_addresses: name.endsWith('.invalid') ? undefined : true, addresses: name.endsWith('.invalid') ? [] : [{ ip: '192.0.2.10', expires_at: new Date(Date.now() + 300000).toISOString() }], error: name.endsWith('.invalid') ? 'Synthetic NXDOMAIN' : undefined })) }
 }

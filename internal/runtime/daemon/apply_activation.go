@@ -18,6 +18,10 @@ import (
 // applyProtectedLocked prepares dependencies before committing interception.
 // The caller holds d.mu, owns rollback, and decides when to resume DNS admission.
 func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, routing ndmsRouting, preflight bool) error {
+	return d.applyProtectedWithNDMSDNSLocked(ctx, cfg, topo, routing, preflight, ndmsDNSPoll{})
+}
+
+func (d *Daemon) applyProtectedWithNDMSDNSLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, routing ndmsRouting, preflight bool, dnsPoll ndmsDNSPoll) error {
 	prev := d.cfg
 	var timing startupTiming
 	if d.apply.startingInterceptionLocked() {
@@ -40,7 +44,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			d.apply.restoreActiveMemoryLimitLocked()
 		}
 	}()
-	restarted, err := d.applyProtectedCoreLocked(ctx, prev, cfg, out, rebindScope, timing, &restoreMemory)
+	restarted, err := d.applyProtectedCoreWithNDMSDNSLocked(ctx, prev, cfg, out, rebindScope, timing, &restoreMemory, dnsPoll)
 	if err != nil {
 		return err
 	}
@@ -96,13 +100,17 @@ func (d *Daemon) prepareProtectedIPTablesMigrationLocked(ctx context.Context, pl
 // applyProtectedCoreLocked publishes dependencies only after the restart gate.
 // restoreMemory is armed after staging so the caller can restore the process limit on failure.
 func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, restoreMemory *bool) (bool, error) {
+	return d.applyProtectedCoreWithNDMSDNSLocked(ctx, prev, cfg, out, rebindScope, timing, restoreMemory, ndmsDNSPoll{})
+}
+
+func (d *Daemon) applyProtectedCoreWithNDMSDNSLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, restoreMemory *bool, dnsPoll ndmsDNSPoll) (bool, error) {
 	var coreStarted time.Time
 	prepare := func() error {
 		if err := d.stageMemoryLimit(cfg); err != nil {
 			return err
 		}
 		*restoreMemory = true
-		err := d.publishProtectedDependenciesLocked(ctx, prev, cfg, out, rebindScope, timing)
+		err := d.publishProtectedDependenciesLocked(ctx, prev, cfg, out, rebindScope, timing, dnsPoll)
 		if err == nil {
 			// The engine reads the freshly published rule sets after prepare returns.
 			coreStarted = timing.begin(engineApplyStage)
@@ -151,7 +159,7 @@ func (d *Daemon) publishProtectedCorePolicyLocked(prev, cfg *model.Config, resta
 
 // publishProtectedDependenciesLocked runs inside the engine's prepare callback;
 // it must not call back into the engine while the engine mutex is held.
-func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming) error {
+func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, dnsPoll ndmsDNSPoll) error {
 	d.dnsAdmission.Suspend()
 	d.invalidateFakeIP()
 	d.dnsResumeAfterFirewall = false
@@ -171,7 +179,13 @@ func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, c
 	if prev != nil && (d.apply.isStartupBlockedLocked() || d.apply.rollbackPendingLocked() != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 		d.reloadGeoLocked(cfg)
 	}
+	if dnsPoll.polled && d.ndmsDNS.generation == dnsPoll.generation {
+		d.ndmsDNS.observe(dnsPoll.hosts, dnsPoll.reason)
+	} else if prev != nil && prev.DNS.NDMSRecords != cfg.DNS.NDMSRecords {
+		d.ndmsDNS.generation++
+	}
 	d.cfg = cfg
+	d.rebuildLocalDNSLocked()
 	d.apply.setCoreRestartedLocked(false)
 	phase := timing.begin("publish rule sets")
 	err := d.publishCompiledLocked(out)

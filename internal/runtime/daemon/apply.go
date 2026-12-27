@@ -59,6 +59,26 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	by, from := applyActor(ctx)
 	cfg.Defaults()
 	catalog.AutoUpdate(cfg)
+	var dnsPoll ndmsDNSPoll
+	if cfg.DNS.NDMSRecords {
+		d.mu.Lock()
+		if d.opt.InitialConfig != nil {
+			d.mu.Unlock()
+			return ErrConfigStarting
+		}
+		if err := d.checkPanelAccessLocked(ctx, d.cfg, cfg, ndmsDNSPoll{}); err != nil {
+			d.audit(by, "Configuration rejected", "config", "error", ErrPanelAccess.Error()+from)
+			d.mu.Unlock()
+			return err
+		}
+		needPoll := !d.ndmsDNS.loaded || d.cfg == nil || !d.cfg.DNS.NDMSRecords
+		dnsGen := d.ndmsDNS.generation
+		d.mu.Unlock()
+		if needPoll {
+			hosts, reason := d.pollNDMSDNS(ctx)
+			dnsPoll = ndmsDNSPoll{polled: true, generation: dnsGen, hosts: hosts, reason: reason}
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.opt.InitialConfig != nil {
@@ -71,7 +91,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		reject("stale configuration revision")
 		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
 	}
-	if err := d.preflightApplyDraftLocked(ctx, cfg, reject); err != nil {
+	if err := d.preflightApplyDraftLocked(ctx, cfg, dnsPoll, reject); err != nil {
 		return err
 	}
 	candidate := *cfg
@@ -80,7 +100,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		scope := *cfg.OpenWrtScope
 		candidate.OpenWrtScope = &scope
 	}
-	err := d.applyConfigLocked(ctx, &candidate, true)
+	err := d.applyConfigWithNDMSDNSLocked(ctx, &candidate, true, dnsPoll)
 	if configApplied(err) {
 		cfg.LAN.StrictIngress, cfg.Revision = candidate.LAN.StrictIngress, candidate.Revision
 	}
@@ -96,8 +116,8 @@ func configApplied(err error) bool {
 // and validating against the current configuration, then checks router sources,
 // retained GeoSite selections, and the compiled plan without changing runtime
 // state. The runtime preflight remains separate.
-func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
-	if err := CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
+func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Config, dnsPoll ndmsDNSPoll, reject func(string)) error {
+	if err := d.checkPanelAccessLocked(ctx, d.cfg, cfg, dnsPoll); err != nil {
 		reject(ErrPanelAccess.Error())
 		return err
 	}
@@ -170,10 +190,23 @@ type applyAttemptState struct {
 	neighbors devices.Neighbors
 	failover  failoverSelectionSnapshot
 	rollback  applyRollbackCheckpoint
+	ndmsDNS   ndmsDNSState
 }
 
 // applyConfigLocked is shared by draft Apply and saved recovery.
 func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save bool) error {
+	return d.applyConfigWithNDMSDNSLocked(ctx, cfg, save, ndmsDNSPoll{})
+}
+
+func (d *Daemon) restoreNDMSDNSAttemptLocked(saved ndmsDNSState) {
+	gen := d.ndmsDNS.generation
+	d.ndmsDNS = saved
+	if gen > d.ndmsDNS.generation {
+		d.ndmsDNS.generation = gen
+	}
+}
+
+func (d *Daemon) applyConfigWithNDMSDNSLocked(ctx context.Context, cfg *model.Config, save bool, dnsPoll ndmsDNSPoll) error {
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
@@ -198,6 +231,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	attempt := applyAttemptState{
 		neighbors: d.neighbors,
 		rollback:  d.captureApplyRollbackLocked(prev),
+		ndmsDNS:   d.ndmsDNS,
 	}
 	if err := d.refreshApplyNeighborsLocked(cfg, topology.Ingress.Interfaces, save); err != nil {
 		reject(err.Error())
@@ -206,12 +240,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
 	attempt.failover = d.failover.snapshotSelectionsLocked()
 	d.stageApplySubscriptionSelectionsLocked(prev, cfg)
-	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
+	if err := d.applyProtectedWithNDMSDNSLocked(ctx, cfg, topology, routing, true, dnsPoll); err != nil {
 		// Restore the attempt's staged runtime state before recovery.
 		d.failover.restoreSelectionsLocked(attempt.failover)
 		// Keep the previous bindings unless the rollback topology changes their
 		// eligible interfaces. Never compile with neighbors from the draft.
 		d.neighbors = attempt.neighbors
+		d.restoreNDMSDNSAttemptLocked(attempt.ndmsDNS)
 		entry, err := d.recoverProtectedApplyFailureLocked(err, attempt.rollback, activation != nil)
 		if entry != nil {
 			entry.Actor = by
@@ -226,6 +261,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if activation != nil {
 		if err := d.finishRecoveryApplyLocked(ctx, cfg, save); err != nil {
 			d.neighbors = attempt.neighbors
+			d.restoreNDMSDNSAttemptLocked(attempt.ndmsDNS)
 			d.restoreInactiveLocked(prev)
 			reason := configFailureReason(err)
 			var savedFailure *savedRecoveryActivationError

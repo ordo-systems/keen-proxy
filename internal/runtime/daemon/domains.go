@@ -64,10 +64,11 @@ func (d *Daemon) domainView() domainView {
 func (d *Daemon) domainViewWith(matcher *compile.DomainMatcher) domainView {
 	projection := d.domains.Projection(nil)
 	records := projection.Records
+	local := d.activeLocalDNS()
 	out := records[:0]
 	view := domainView{revision: projection.Revision, promotions: projection.Promotions, promotionDeadline: projection.PromotionDeadline}
 	for _, r := range records {
-		if !matcher.Match(r.Name) {
+		if _, ok := local.Lookup(r.Name); ok || !matcher.Match(r.Name) {
 			continue
 		}
 		out = append(out, r)
@@ -304,7 +305,11 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 			OpeningUntil:      view.openingUntil,
 		}
 	} else {
-		deadlines = s.d.domains.DeadlineMetadata(matcher.Match)
+		local := s.d.activeLocalDNS()
+		deadlines = s.d.domains.DeadlineMetadata(func(name string) bool {
+			_, isLocal := local.Lookup(name)
+			return !isLocal && matcher.Match(name)
+		})
 	}
 	s.publication.flushIfDue(s.d, deadlines, now)
 	wait := s.publication.wait()
@@ -323,7 +328,7 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 
 func (s *domainScheduler) scheduleRefreshes(ctx context.Context, cfg *model.Config, matcher *compile.DomainMatcher, records []domaincache.Record, free int, wait time.Duration) time.Duration {
 	now := time.Now()
-	names := refreshDomainNames(cfg, records, now)
+	names := refreshDomainNamesWithLocal(cfg, s.d.activeLocalDNS(), records, now)
 	existing := indexDomainRecords(records)
 	if s.shouldReclaim(names, existing, now) {
 		if !s.d.retainScheduled(s.generation, cfg) {
@@ -394,6 +399,16 @@ func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing
 		if !ok {
 			continue
 		}
+		if d.domainGeneration.Load() != gen {
+			<-d.domainSlots
+			d.domains.Release(res)
+			break
+		}
+		if _, isLocal := d.lookupLocalDNS(name); isLocal {
+			<-d.domainSlots
+			d.domains.Release(res)
+			continue
+		}
 		if res.TakesSlot() {
 			s.lastAdmit = now
 		}
@@ -414,6 +429,14 @@ func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing
 				case <-ctx.Done():
 				}
 			}()
+			if d.domainGeneration.Load() != gen {
+				d.domains.Release(res)
+				return
+			}
+			if _, isLocal := d.lookupLocalDNS(name); isLocal {
+				d.domains.Release(res)
+				return
+			}
 			msg, errText, receivedAt := queryDomain(qctx, resolver, name)
 			d.commitScheduledDomain(gen, res, msg, errText, receivedAt)
 		}()
@@ -579,10 +602,13 @@ func promotionUrgentAt(nextFlush, lastFlush, deadline, now time.Time) time.Time 
 // routes. It re-checks the generation and tests client eligibility from the
 // current records under the cache lock, not from the scheduler snapshot.
 func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool {
+	local := d.activeLocalDNS()
 	configured := compile.DomainNames(cfg)
 	keep := make(map[string]bool, len(configured))
 	for _, name := range configured {
-		keep[domaincache.Normalize(name)] = true
+		if _, ok := local.Lookup(name); !ok {
+			keep[domaincache.Normalize(name)] = true
+		}
 	}
 	matcher := compile.NewDomainMatcher(cfg)
 	d.mu.Lock()
@@ -594,6 +620,9 @@ func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool 
 	d.domains.Retain(func(name string, observedAt time.Time, liveClient bool) bool {
 		if keep[name] {
 			return true
+		}
+		if _, ok := local.Lookup(name); ok {
+			return false
 		}
 		return (liveClient || domainRecentlyObserved(observedAt, now)) && matcher.Match(name)
 	})
@@ -737,13 +766,25 @@ func domainRecentlyObserved(observedAt, now time.Time) bool {
 // refreshDomainNames keeps configured roots and recently observed subdomains warm;
 // service refreshes do not count as device use.
 func refreshDomainNames(cfg *model.Config, records []domaincache.Record, now time.Time) []string {
-	names := compile.DomainNames(cfg)
+	return refreshDomainNamesWithLocal(cfg, cfg.DNS.LocalDNS(), records, now)
+}
+
+func refreshDomainNamesWithLocal(cfg *model.Config, local model.LocalDNS, records []domaincache.Record, now time.Time) []string {
+	rawNames := compile.DomainNames(cfg)
+	names := make([]string, 0, len(rawNames))
 	matcher := compile.NewDomainMatcher(cfg)
 	seen := map[string]bool{}
-	for _, n := range names {
+	for _, n := range rawNames {
+		if _, ok := local.Lookup(n); ok {
+			continue
+		}
+		names = append(names, n)
 		seen[n] = true
 	}
 	for _, r := range records {
+		if _, ok := local.Lookup(r.Name); ok {
+			continue
+		}
 		if matcher.Match(r.Name) && !seen[r.Name] && domainRecentlyObserved(r.ObservedAt, now) {
 			names = append(names, r.Name)
 			seen[r.Name] = true

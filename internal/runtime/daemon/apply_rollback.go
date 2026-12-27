@@ -103,6 +103,7 @@ func (d *Daemon) deferApplyRollbackLocked(rollback applyRollbackCheckpoint) (aud
 	d.plan = netfilter.Plan{Mode: d.plan.Mode, Backend: d.plan.Backend} // retain cleanup identity
 	d.planPending = false
 	d.cfg = rollback.previous
+	d.rebuildLocalDNSLocked()
 	d.live.Store(rollback.previous)
 	d.apply.setRollbackLocked(rollback.previous, rollback.ingress)
 	return auditSuffix

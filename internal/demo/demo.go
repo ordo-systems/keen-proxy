@@ -291,6 +291,35 @@ func (d *Demo) NDMSPolicy() daemon.NDMSPolicyStatus {
 	return status
 }
 
+func demoNDMSDNSRecords() []model.DNSRecord {
+	return []model.DNSRecord{
+		{Name: "router.home.arpa", IP: "192.168.1.1"},
+		{Name: "printer.home.arpa", IP: "192.168.1.50"},
+	}
+}
+
+func demoLocalDNS(cfg *model.Config) model.LocalDNS {
+	if cfg == nil {
+		return model.LocalDNS{}
+	}
+	if !cfg.DNS.NDMSRecords {
+		return cfg.DNS.LocalDNS()
+	}
+	imported := model.FilterImportedDNSRecords(demoNDMSDNSRecords(), cfg.FakeIPActive())
+	return model.NewLocalDNS(imported, cfg.DNS.Records)
+}
+
+// NDMSLocalDNS exposes synthetic router static DNS records without using the router.
+func (d *Demo) NDMSLocalDNS(context.Context) daemon.NDMSDNSStatus {
+	d.mu.Lock()
+	fakeIP := d.cfg != nil && d.cfg.FakeIPActive()
+	d.mu.Unlock()
+	return daemon.NDMSDNSStatus{
+		State:   "ready",
+		Records: model.FilterImportedDNSRecords(demoNDMSDNSRecords(), fakeIP),
+	}
+}
+
 // demoHosts supplies synthetic statistics with group domains routed to the
 // selected connection and a few unrelated hosts.
 func (d *Demo) demoHosts(tag string) []string {

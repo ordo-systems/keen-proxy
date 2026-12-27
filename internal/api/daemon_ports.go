@@ -36,6 +36,7 @@ type Daemon interface {
 	DirectSources() ([]daemon.DirectSourceAddress, error)
 	Devices() []daemon.Device
 	NDMSPolicy() daemon.NDMSPolicyStatus
+	NDMSLocalDNS(context.Context) daemon.NDMSDNSStatus
 	Stats(withSeries bool) stats.Snapshot
 	Hosts(tag, query string, limit int) ([]stats.Host, int)
 	Journal(kind journal.Kind) *journal.Journal

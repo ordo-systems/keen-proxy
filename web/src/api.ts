@@ -1,4 +1,4 @@
-import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
+import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NDMSDNSStatus, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdateInstallerLog, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { DirectSourceAddress, EntwarePackageDiagnostics, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
@@ -138,6 +138,8 @@ export const api = {
   directSources: () => request<DirectSourceAddress[]>('GET', '/api/direct-sources'),
   // Read-only NDMS policy catalog and synchronization capability.
   ndmsPolicy: () => request<NdmsPolicyStatus>('GET', '/api/ndms-policy'),
+  // Read-only Keenetic NDMS static DNS host table and poll status.
+  ndmsDNS: () => request<NDMSDNSStatus>('GET', '/api/ndms-dns'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),
   parseLink: (link: string) => request<LinkPreview>('POST', '/api/links/parse', { link }),
   subscriptionPreview: (url: string, send_hwid: boolean, user_agent?: string) =>

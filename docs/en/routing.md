@@ -114,7 +114,7 @@ Use your router's actual network test procedure to evaluate UDP/TCP interception
 
 ### Local DNS records { #dns-records }
 
-Local records give LAN hosts names without changing the router's own DNS. KeenProxy answers matching queries itself and does not send them upstream. Add them in **Settings → DNS → Local DNS records** and choose **Apply**, or use `dns.records` in YAML:
+Local records give LAN hosts names without changing the router's own DNS. KeenProxy answers matching queries itself and does not send them upstream. To add records manually, use **Settings → DNS → Local DNS records** and choose **Apply**, or use `dns.records` in YAML:
 
 ```yaml
 dns:
@@ -125,15 +125,30 @@ dns:
 
 - `name` is an exact name or `*.suffix`. A wildcard covers names at any depth below the suffix, such as `a.apps.home.arpa` and `b.a.apps.home.arpa`, but not `apps.home.arpa` itself. `*` is allowed only as the first label. An exact record takes precedence over a wildcard, and the longest matching wildcard suffix wins. Case and a trailing dot do not matter; duplicate names are rejected.
 - `ip` is one unicast IPv4 address, private or public. Loopback addresses are not accepted. While [FakeIP](#fake-ip) is active, neither are addresses in its reserved `198.18.0.0/15` range.
-- `A` queries return the address with a TTL of 60 seconds. `AAAA`, `HTTPS`, and other types return an empty successful answer, so the name does not reach an upstream server. After you edit or remove a record, devices can keep the old answer for up to a minute.
+
+On Keenetic, you can also turn on import from the router in the same section and choose **Apply**. The toggle is hidden on unsupported platforms unless the setting is already enabled. In YAML, `dns.ndms_records` is a boolean and defaults to `false`. It cannot be enabled together with `openwrt_scope`.
+
+Opening **Settings → DNS** on Keenetic with import disabled reads the records from RCI on demand for a read-only preview. It does not change active DNS answers.
+
+KeenProxy reads static `ip host` records from the router's local, read-only NDMS RCI endpoint (`/rci/show/rc/ip/host`) at startup if import is enabled, and on **Apply** if you are enabling it or no successful read has occurred yet. While import is enabled, KeenProxy polls about every 30 seconds without restarting the DNS listener. If a read fails after a successful one, the last loaded records stay active and the status is `stale` until the next successful read.
+
+KeenProxy rejects the entire poll if the JSON is invalid, any record has a missing or non-string `domain` or `address` field, or the response exceeds 4096 records or 1 MiB. Previously loaded records stay active as `stale`; no partial result replaces them.
+
+In a structurally valid response, KeenProxy skips ineligible records individually and keeps the remaining valid exact names with unicast IPv4 addresses. This excludes IPv6 and loopback addresses, wildcards, invalid names or addresses, and addresses in `198.18.0.0/15` while FakeIP is active. If the router has multiple entries for the same name, the first eligible entry wins. A manual `dns.records` entry with the same exact name overrides the imported entry.
+
+Manual and imported records follow the same DNS rules:
+
+- `A` queries return the address with a TTL of 60 seconds. `AAAA`, `HTTPS`, and other types return an empty `NOERROR` answer, so the name does not reach an upstream server. After a record changes or is removed, devices can keep the old answer for up to a minute.
 - A local record takes precedence over **Block** groups and filter lists in DNS. The Firefox canary response, if enabled, is not affected.
-- A record changes only the DNS answer. It does not add an address to a routing group or start background lookups for the name, even if a group contains it. Connections to private addresses still bypass tunnels. If a record points to a public address, the usual [routing and block rules](user-guide.md#group-priority) apply to the connection.
+- KeenProxy excludes names covered by local records from DNS-derived routing sets and background DNS refreshes, even if a routing group lists them. Connections to private addresses still bypass tunnels. If a record points to a public address, the usual [routing and block rules](user-guide.md#group-priority) apply to the connection.
 
 You can use any suffix, but `home.arpa` is reserved for home networks. `.local` belongs to mDNS: some devices, notably Apple ones, may never ask a DNS server for such names. A record for a public domain replaces its public answer for these clients.
 
-On a network configured for sign-in without a token, adding, changing, or removing a record requires the panel token: **Apply** asks for it and keeps the draft. Other settings can still be applied without the token while the records stay unchanged.
+On a network configured for sign-in without a token, changing manual records or turning Keenetic import on or off requires the panel token: **Apply** asks for it and keeps the draft. Even if those settings stay unchanged, turning FakeIP on or off requires the token if it would change the effective set of imported Keenetic records.
 
-Only clients whose queries reach the KeenProxy DNS frontend see the records. Sources in `dns.bypass_sources`, applications using their own DoH or DoT, and KeenProxy's own lookups, such as connection probes, do not use them. Full YAML backups contain the records; support exports leave out the `dns.records` section. The same names and addresses can still appear elsewhere in a support export, for example in routing group entries or client addresses, so inspect the file before sharing it. Versions without this feature reject a configuration with `dns.records`, so remove the records and apply before rolling back.
+Only clients whose queries reach the KeenProxy DNS frontend see the records. Sources in `dns.bypass_sources`, applications using their own DoH or DoT, and KeenProxy's own lookups, such as connection probes, do not use them. Full YAML backups include manual records and the import setting, not the records read from Keenetic. Support bundles omit `dns.records` and the imported records; the redacted YAML retains only the boolean import setting if enabled. The same names and addresses can still appear elsewhere in a support export, for example in routing group entries or client addresses, so inspect the file before sharing it.
+
+Older versions reject YAML fields they do not recognize. Before rolling back to a version without Keenetic import, turn it off and choose **Apply** to remove `dns.ndms_records` from the saved YAML. If the target version does not support `dns.records` either, remove the manual records and apply that change as well.
 
 ### Unencrypted UDP fallback { #dns-udp-fallback }
 

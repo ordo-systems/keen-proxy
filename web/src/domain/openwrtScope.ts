@@ -224,7 +224,7 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
   if (config.intercept.mode !== 'tproxy') {
     issues.push(issue('tproxy', 'openwrtScope.issues.tproxyRequired'))
   }
-  if (config.ndms_policy || (config.ndms_profiles?.length ?? 0) > 0) {
+  if (config.ndms_policy || (config.ndms_profiles?.length ?? 0) > 0 || config.dns?.ndms_records) {
     issues.push(issue('ndms', 'openwrtScope.issues.ndmsUnsupported'))
   }
 

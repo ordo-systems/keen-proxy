@@ -1020,6 +1020,41 @@ test('demo Apply rejects local DNS records inside the active FakeIP pool', async
   await api.saveConfig(draft)
 })
 
+test('demo exposes NDMS local DNS records, combines them with manual records when enabled, and rejects OpenWrt scope', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const preview = await api.ndmsDNS()
+  assert.equal(preview.state, 'ready')
+  assert.deepEqual(preview.records, [
+    { name: 'router.home.arpa', ip: '192.168.1.1' },
+    { name: 'printer.home.arpa', ip: '192.168.1.50' },
+  ])
+
+  const draft = await api.config()
+  draft.groups = [{ name: 'Work', target: 'direct', entries: ['router.home.arpa', 'printer.home.arpa', 'nas.home.arpa', 'remote.test'] }]
+  draft.dns.records = [{ name: 'nas.home.arpa', ip: '192.168.7.50' }]
+  await api.saveConfig(draft)
+  assert.deepEqual((await api.domains()).records.map(record => record.name), ['router.home.arpa', 'printer.home.arpa', 'remote.test'])
+
+  draft.dns.ndms_records = true
+  draft.openwrt_scope = {
+    ingress: draft.lan.interface, group: 'Work', dns_listen: '192.0.2.1:15354',
+    dns_upstream: 'udp://192.0.2.53', tcp_port: 18082, reply_mark: 12,
+  }
+  await assert.rejects(api.validateConfig(draft), /openwrt_scope cannot be combined with Keenetic NDMS/)
+  await assert.rejects(api.saveConfig(draft), /openwrt_scope cannot be combined with Keenetic NDMS/)
+  delete draft.openwrt_scope
+
+  const applied = await api.saveConfig(draft)
+  assert.equal(applied.dns.ndms_records, true)
+  assert.deepEqual((await api.domains()).records.map(record => record.name), ['remote.test'])
+  assert.equal((await readConfigExport(true)).dns.ndms_records, true)
+
+  draft.dns.ndms_records = false
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).dns, 'ndms_records'), false)
+  assert.deepEqual((await api.domains()).records.map(record => record.name), ['router.home.arpa', 'printer.home.arpa', 'remote.test'])
+})
+
 test('demo applies local presets without creating routes or exposing them in support exports', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

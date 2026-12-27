@@ -40,8 +40,9 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 		!reflect.DeepEqual(current.API, next.API) ||
 		len(newLANConfirmations(current.LAN.ConfirmedLANs, next.LAN.ConfirmedLANs)) != 0 ||
 		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) ||
-		// Records can redirect any name, so they need the same authority.
+		// Records and NDMSRecords can redirect any name, so they need the same authority.
 		!slices.Equal(current.DNS.Records, next.DNS.Records) ||
+		current.DNS.NDMSRecords != next.DNS.NDMSRecords ||
 		rawProfilesNeedToken(current, next) {
 		return ErrPanelAccess
 	}
@@ -51,6 +52,36 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 		}
 	}
 	if nativeRuleSetsNeedToken(current, next) {
+		return ErrPanelAccess
+	}
+	return nil
+}
+
+// checkPanelAccessLocked extends CheckPanelAccess with runtime-dependent checks
+// that inspect daemon state (such as whether toggling FakeIP alters the
+// effective imported NDMS DNS record set).
+func (d *Daemon) checkPanelAccessLocked(ctx context.Context, current, next *model.Config, poll ndmsDNSPoll) error {
+	if err := CheckPanelAccess(ctx, current, next); err != nil {
+		return err
+	}
+	if ctx.Value(restrictedKey{}) == nil || current == nil || !current.DNS.NDMSRecords || !next.DNS.NDMSRecords {
+		return nil
+	}
+	if current.FakeIPActive() == next.FakeIPActive() {
+		return nil
+	}
+	var raw []model.DNSRecord
+	switch {
+	case poll.polled && poll.reason == "" && d.ndmsDNS.generation == poll.generation:
+		raw = ndmsHostsToRecords(poll.hosts)
+	case d.ndmsDNS.loaded:
+		raw = ndmsHostsToRecords(d.ndmsDNS.raw)
+	default:
+		return nil
+	}
+	before := model.FilterImportedDNSRecords(raw, current.FakeIPActive())
+	after := model.FilterImportedDNSRecords(raw, next.FakeIPActive())
+	if !slices.Equal(before, after) {
 		return ErrPanelAccess
 	}
 	return nil

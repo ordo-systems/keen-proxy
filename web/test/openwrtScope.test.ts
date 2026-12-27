@@ -63,6 +63,10 @@ test('a group with native rule sets cannot be reserved for scoped ingress', () =
   assert.deepEqual(openWrtScopeIssues(config), ['openwrtScope.issues.groupNativeRuleSets'])
 })
 
+test('OpenWrt scope rejects Keenetic NDMS local DNS records', () => {
+  assert.deepEqual(issuesWith(config => { config.dns.ndms_records = true }), ['openwrtScope.issues.ndmsUnsupported'])
+})
+
 test('group eligibility follows the daemon group and target requirements', () => {
   const config = base()
   assert.equal(scopeGroupEligible(config, config.groups![0]!), true)

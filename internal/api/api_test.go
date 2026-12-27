@@ -42,6 +42,7 @@ type fakeDaemon struct {
 	feedDaemon       *daemon.Daemon
 	directSources    []daemon.DirectSourceAddress
 	directSourcesErr error
+	ndmsDNS          *daemon.NDMSDNSStatus
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -112,6 +113,13 @@ func (f *fakeDaemon) Devices() []daemon.Device {
 
 func (f *fakeDaemon) NDMSPolicy() daemon.NDMSPolicyStatus {
 	return daemon.NDMSPolicyStatus{State: "ready", Policies: []daemon.NDMSPolicy{}}
+}
+
+func (f *fakeDaemon) NDMSLocalDNS(context.Context) daemon.NDMSDNSStatus {
+	if f.ndmsDNS != nil {
+		return *f.ndmsDNS
+	}
+	return daemon.NDMSDNSStatus{State: "ready", Records: []model.DNSRecord{}}
 }
 
 func (f *fakeDaemon) Stats(bool) stats.Snapshot { return stats.Snapshot{} }

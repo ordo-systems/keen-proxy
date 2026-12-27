@@ -83,6 +83,9 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 		{name: "add a local DNS record", applyOnlyToken: true, edit: func(c *model.Config) {
 			c.DNS.Records = []model.DNSRecord{{Name: "nas.home.arpa", IP: "192.168.1.10"}}
 		}},
+		{name: "enable NDMS local DNS records", applyOnlyToken: true, edit: func(c *model.Config) {
+			c.DNS.NDMSRecords = true
+		}},
 		{name: "disable client IP for an approved private resolver", setup: forwardPrivate, edit: func(c *model.Config) {
 			c.DNS.ClientIPUpstream = ""
 		}},

@@ -1,11 +1,12 @@
-import { catalog, createDemo, demoDirectSources, demoDNSVPNDevices } from './model.ts'
+import { catalog, createDemo, demoDirectSources, demoDNSVPNDevices, demoNDMSDNSRecords } from './model.ts'
 import { directSourceKeys } from '../domain/directSources.ts'
+import { fakeIPActive } from '../domain/fakeIP.ts'
 import { requestedLANs, requestedWANs } from '../domain/interfaceRoles.ts'
 import { normalizeMAC } from '../utils/mac.ts'
 import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../domain/ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
-import type { Config, Connection, Device, JournalKind, JournalStream, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
+import type { Config, Connection, Device, JournalKind, JournalStream, LinkPreview, NDMSDNSStatus, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { EntwarePackageDiagnostics, FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { NativeRuleSetStatus } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../domain/resourceExchange'
@@ -188,6 +189,10 @@ export const api = {
       ? { state: 'ready', policies: ndmsPolicies }
       : { state: 'stale', policies: ndmsPolicies, reason: 'policy_missing' }
   },
+  ndmsDNS: async (): Promise<NDMSDNSStatus> => ({
+    state: 'ready',
+    records: demoNDMSDNSRecords(fakeIPActive(demo.config())),
+  }),
   devices: async (): Promise<Device[]> => {
     const config = demo.config()
     const profiles = ndmsRoutingProfiles(config)

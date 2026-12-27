@@ -23,6 +23,7 @@ func TestDNSRecordEditsReopenOnlyTheListener(t *testing.T) {
 		t.Helper()
 		cfg := &model.Config{DNS: model.DNS{Listen: "127.0.0.1:0", Records: records}}
 		d.cfg = cfg
+		d.rebuildLocalDNSLocked()
 		require.NoError(t, d.reconcileProtectedDNSLocked(cfg, 0, netfilter.Plan{}, false, false, startupTiming{}))
 		return cfg
 	}

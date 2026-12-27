@@ -6,7 +6,7 @@ import { api } from '../api'
 import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../composables/store'
 import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsUDPProfileEndpoint, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../domain/dnsSettings'
 import type { DNSRecordError } from '../domain/dnsRecords'
-import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, DNSRecord, RouterInterface } from '../types'
+import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, DNSRecord, NDMSDNSStatus, RouterInterface } from '../types'
 const props = defineProps<{ active: boolean }>()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
@@ -36,9 +36,32 @@ async function loadInterfaces() {
     inventoryFailed.value = true
   }
 }
+const ndmsDNS = ref<NDMSDNSStatus>()
+const ndmsDNSLoading = ref(false)
+let ndmsDNSRequest = 0
+async function loadNDMSDNS() {
+  const request = ++ndmsDNSRequest
+  ndmsDNSLoading.value = true
+  try {
+    const next = await api.ndmsDNS()
+    if (request !== ndmsDNSRequest) return
+    ndmsDNS.value = next
+  } catch {
+    if (request !== ndmsDNSRequest) return
+    ndmsDNS.value = { state: 'unavailable', records: [] }
+  } finally {
+    if (request === ndmsDNSRequest) ndmsDNSLoading.value = false
+  }
+}
 watch([() => props.active, store.applied], ([active]) => {
-  if (active) void loadInterfaces()
-  else inventoryRequest++
+  if (active) {
+    void loadInterfaces()
+    void loadNDMSDNS()
+  } else {
+    inventoryRequest++
+    ndmsDNSRequest++
+    ndmsDNSLoading.value = false
+  }
 }, { immediate: true, flush: 'sync' })
 const clientIPResolver = computed(() => eligibleDoHResolver(dns.value))
 const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPResolver.value?.url)
@@ -96,6 +119,25 @@ const records = computed({
     else delete dns.value.records
   },
 })
+const showNDMSDNS = computed(() =>
+  (ndmsDNS.value !== undefined && ndmsDNS.value.state !== 'unsupported') || Boolean(dns.value.ndms_records),
+)
+const ndmsDNSRecords = computed(() => ndmsDNS.value?.records ?? [])
+const ndmsDNSStatusText = computed(() => {
+  const current = ndmsDNS.value
+  if (!current) return ''
+  const count = current.records.length
+  if (current.state === 'unsupported') return t('settings.dnsNDMSStatus.unsupported')
+  if (current.state === 'unavailable') return t('settings.dnsNDMSStatus.unavailable')
+  if (current.state === 'stale') return t('settings.dnsNDMSStatus.stale', { n: count })
+  return count > 0
+    ? t('settings.dnsNDMSStatus.ready', { n: count })
+    : t('settings.dnsNDMSStatus.empty')
+})
+function changeNDMSRecords(checked: boolean) {
+  if (checked) dns.value.ndms_records = true
+  else delete dns.value.ndms_records
+}
 function recordError(index: number, field: DNSRecordError['field']) {
   return store.invalidDNSRecords.value.find(error => error.index === index && error.field === field)?.reason
 }
@@ -376,6 +418,32 @@ onMounted(async () => {
       <h2>{{ t('settings.dnsRecords') }}</h2>
       <p class="hint">{{ t('settings.dnsRecordsHint') }}</p>
       <p class="hint">{{ t('settings.dnsRecordsLimits') }}</p>
+      <div v-if="showNDMSDNS" class="dns-ndms">
+        <NCheckbox
+          :checked="!!dns.ndms_records"
+          :disabled="ndmsDNS?.state === 'unsupported' && !dns.ndms_records"
+          @update:checked="changeNDMSRecords"
+        >{{ t('settings.dnsNDMSRecords') }}</NCheckbox>
+        <p class="hint">{{ t('settings.dnsNDMSRecordsHint') }}</p>
+        <div v-if="ndmsDNSStatusText" class="dns-ndms-status">
+          <p class="hint">{{ ndmsDNSStatusText }}</p>
+          <NButton
+            size="tiny"
+            secondary
+            :loading="ndmsDNSLoading"
+            :disabled="ndmsDNSLoading"
+            @click="loadNDMSDNS"
+          >{{ t('settings.dnsNDMSRefresh') }}</NButton>
+        </div>
+        <details v-if="ndmsDNSRecords.length" class="dns-ndms-list">
+          <summary>{{ t('settings.dnsNDMSPreview', { n: ndmsDNSRecords.length }) }}</summary>
+          <ul class="dns-ndms-records">
+            <li v-for="record in ndmsDNSRecords" :key="record.name" class="mono">
+              {{ record.name }} → {{ record.ip }}
+            </li>
+          </ul>
+        </details>
+      </div>
       <NDynamicInput
         v-model:value="records"
         class="dns-records"
@@ -528,6 +596,12 @@ onMounted(async () => {
 summary { cursor: pointer; font-weight: 600; }
 .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .dns-records { max-width: 760px; }
+.dns-ndms { margin: 12px 0 16px; max-width: 760px; }
+.dns-ndms-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dns-ndms-status .hint { margin: 4px 0; }
+.dns-ndms-list { margin-top: 8px; }
+.dns-ndms-records { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
+.dns-ndms-records li { margin: 2px 0; overflow-wrap: anywhere; }
 .dns-record { display: grid; flex: 1; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px; min-width: 0; }
 .dns-record-error { margin: 4px 0 0; color: #e78484; font-size: 12px; }
 .dns-check { margin: 24px 0; }

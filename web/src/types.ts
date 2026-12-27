@@ -586,8 +586,14 @@ export interface DomainStatus { records: DomainRecord[]; conflicts: Record<strin
 
 // Client-facing name (exact or "*.suffix") answered locally with one IPv4 address.
 export interface DNSRecord { name: string; ip: string }
+// Keenetic NDMS static DNS host table status reported by GET /api/ndms-dns.
+export interface NDMSDNSStatus {
+  state: 'unsupported' | 'unavailable' | 'stale' | 'ready'
+  records: DNSRecord[]
+  reason?: string
+}
 // Resolver endpoints, routing and interception policy, bootstrap addresses, and blocking options.
-export interface DNSConfig {listen:string;upstreams:string[];records?:DNSRecord[];fallback:string;route?:''|'direct'|'connection';connection?:string;failure?:''|'strict'|'direct';udp_fallback?:string;bootstrap?:Record<string,string>;client_ip_upstream?:string;block_encrypted?:boolean;firefox_canary?:boolean;bypass_sources?:string[]}
+export interface DNSConfig {listen:string;upstreams:string[];records?:DNSRecord[];ndms_records?:boolean;fallback:string;route?:''|'direct'|'connection';connection?:string;failure?:''|'strict'|'direct';udp_fallback?:string;bootstrap?:Record<string,string>;client_ip_upstream?:string;block_encrypted?:boolean;firefox_canary?:boolean;bypass_sources?:string[]}
 // Versioned catalog entry used to preview and maintain a routing group.
 export interface Preset {id:string;name:string;category:string;domains:string[];prefixes:string[] | null;description:string}
 // Catalog resolver endpoints and bootstrap IP for a selectable DNS provider.

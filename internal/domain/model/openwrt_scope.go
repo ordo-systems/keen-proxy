@@ -56,8 +56,8 @@ func (c *Config) validateOpenWrtInlet(s *OpenWrtScope, ingress []string, add fun
 	if c.Intercept.usesTCPRedirectPort(53) {
 		add("intercept.tcp_port: choose a TCP redirect range that excludes port 53 while openwrt_scope is enabled")
 	}
-	if c.NDMSPolicy != "" || len(c.NDMSProfiles) != 0 {
-		add("openwrt_scope: cannot be combined with Keenetic NDMS policies or profiles")
+	if c.NDMSPolicy != "" || len(c.NDMSProfiles) != 0 || c.DNS.NDMSRecords {
+		add("openwrt_scope: cannot be combined with Keenetic NDMS policies, profiles, or DNS records")
 	}
 	if !slices.Contains(ingress, s.Ingress) || !c.LAN.validOpenWrtInterface(s.Ingress) {
 		add("openwrt_scope.ingress: expected a configured client interface other than loopback or WAN")

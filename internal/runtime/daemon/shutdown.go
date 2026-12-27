@@ -76,6 +76,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
+	d.rebuildLocalDNSLocked()
 	d.failover.setChainsLocked(nil)
 	d.subscriptions.setChainsLocked(nil)
 	d.apply.setServerHostsLocked(nil)

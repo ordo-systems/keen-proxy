@@ -252,3 +252,181 @@ func TestDecodeObjectAndString(t *testing.T) {
 		assert.False(t, ok, "DecodeString(%s) accepted non-string", raw)
 	}
 }
+
+func TestReadDNSHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+		want   []DNSHost
+		reason string
+	}{
+		{
+			name: "empty object",
+			body: `{}`,
+			want: []DNSHost{},
+		},
+		{
+			name: "empty array",
+			body: `[]`,
+			want: []DNSHost{},
+		},
+		{
+			name: "array of hosts including IPv6 raw",
+			body: `[{"domain":"nas.home.arpa","address":"192.168.1.10"},{"domain":"v6.home.arpa","address":"2001:db8::1"}]`,
+			want: []DNSHost{
+				{Domain: "nas.home.arpa", Address: "192.168.1.10"},
+				{Domain: "v6.home.arpa", Address: "2001:db8::1"},
+			},
+		},
+		{
+			name: "single object",
+			body: `{"domain":"router.home.arpa","address":"192.168.1.1"}`,
+			want: []DNSHost{{Domain: "router.home.arpa", Address: "192.168.1.1"}},
+		},
+		{
+			name: "wrapped host array",
+			body: `{"host":[{"domain":"printer.home.arpa","address":"192.168.1.50"}]}`,
+			want: []DNSHost{{Domain: "printer.home.arpa", Address: "192.168.1.50"}},
+		},
+		{
+			name: "wrapped empty host array",
+			body: `{"host":[]}`,
+			want: []DNSHost{},
+		},
+		{
+			name:   "status error envelope",
+			body:   `{"status":[{"status":"error","message":"private"}]}`,
+			reason: ReasonAPI,
+		},
+		{
+			name:   "malformed status envelope",
+			body:   `{"status":[{"status":true}]}`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "missing address in array",
+			body:   `[{"domain":"nas.home.arpa"}]`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "non-string domain",
+			body:   `[{"domain":123,"address":"192.168.1.10"}]`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "non-string address",
+			body:   `[{"domain":"nas.home.arpa","address":null}]`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "non-object in array",
+			body:   `["nas.home.arpa"]`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "non-array host wrapper",
+			body:   `{"host":{"domain":"nas.home.arpa","address":"192.168.1.10"}}`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "unknown object shape",
+			body:   `{"other":"value"}`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "trailing token after array",
+			body:   `[]{}`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "null payload",
+			body:   `null`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "invalid UTF-8",
+			body:   "{\"domain\":\"\xff\",\"address\":\"192.168.1.1\"}",
+			reason: ReasonFormat,
+		},
+		{
+			name:   "oversized body",
+			body:   strings.Repeat(" ", BodyLimit+1) + `[]`,
+			reason: ReasonFormat,
+		},
+		{
+			name:   "unauthorized",
+			status: http.StatusUnauthorized,
+			body:   `{}`,
+			reason: ReasonAccess,
+		},
+		{
+			name:   "forbidden",
+			status: http.StatusForbidden,
+			body:   `{}`,
+			reason: ReasonAccess,
+		},
+		{
+			name:   "not implemented",
+			status: http.StatusNotImplemented,
+			body:   `{}`,
+			reason: ReasonAPI,
+		},
+		{
+			name:   "server error",
+			status: http.StatusBadGateway,
+			body:   `{}`,
+			reason: ReasonRead,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, DNSHostsPath, r.URL.Path)
+				assert.Empty(t, r.URL.RawQuery)
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			got, reason := ReadDNSHosts(context.Background(), NewHTTPClient(), server.URL)
+			require.Equal(t, tc.reason, reason)
+			if tc.reason == "" {
+				require.NotNil(t, got)
+				require.Equal(t, tc.want, got)
+			} else {
+				require.Nil(t, got)
+			}
+		})
+	}
+}
+
+func TestReadDNSHostsRowBudget(t *testing.T) {
+	buildArray := func(n int) string {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"domain":"h.lan","address":"10.0.0.1"}`)
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+
+	got, reason := parseDNSHosts([]byte(buildArray(MaxDNSHosts)))
+	require.Empty(t, reason)
+	require.Len(t, got, MaxDNSHosts)
+
+	got, reason = parseDNSHosts([]byte(buildArray(MaxDNSHosts + 1)))
+	require.Equal(t, ReasonFormat, reason)
+	require.Nil(t, got)
+
+	wrapped := `{"host":` + buildArray(MaxDNSHosts+1) + `}`
+	got, reason = parseDNSHosts([]byte(wrapped))
+	require.Equal(t, ReasonFormat, reason)
+	require.Nil(t, got)
+}

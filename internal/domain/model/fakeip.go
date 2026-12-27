@@ -12,6 +12,11 @@ func (c *Config) FakeIPNames() []string {
 	return c.fakeIPNames(nil)
 }
 
+// FakeIPActive reports whether any enabled group reserves the synthetic FakeIP pool.
+func (c *Config) FakeIPActive() bool {
+	return c != nil && len(c.FakeIPNames()) != 0
+}
+
 func (c *Config) fakeIPNames(add func(string, ...any)) []string {
 	names := make(map[string]struct{})
 	for i, g := range c.Groups {

@@ -13,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/routertime"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
@@ -31,6 +32,7 @@ type daemonHooks struct {
 
 	readTopology      func(*model.Config) (topology.Topology, error)
 	readNDMS          func(context.Context) (ndmsSnapshot, string)
+	readNDMSDNS       func(context.Context) ([]ndms.DNSHost, string)
 	readDirectSources func() ([]DirectSourceAddress, error)
 	// routerTime resolves the configured router timezone for status without
 	// holding d.mu, so a timezone change applies without restarting. Nil on
@@ -72,6 +74,7 @@ type domainRuntime struct {
 	domainFingerprint []byte
 	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
 	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
+	localDNS          atomic.Pointer[model.LocalDNS]
 	fakeIP            atomic.Pointer[fakeIPState]
 }
 
@@ -199,6 +202,8 @@ type deviceRuntime struct {
 	observedOwners        map[netip.Addr]string
 	observedUntil         time.Time
 	ndms                  ndmsState
+	ndmsDNS               ndmsDNSState
+	ndmsDNSPreview        *ndmsDNSPreviewCall
 	// Quarantine survives firewall reloads and core swaps until a fresh plan commits.
 	boundClientFencePending bool
 	boundClientNDMS         ndmsSnapshot // last usable NDMS observation during quarantine

@@ -101,3 +101,62 @@ func TestDNSRecordsStayOutsideActiveFakeIPPool(t *testing.T) {
 		require.NoError(t, config(ip, true).Validate(), ip)
 	}
 }
+
+func TestNewLocalDNSOverridesBase(t *testing.T) {
+	base := []DNSRecord{
+		{Name: "nas.home.arpa", IP: "192.168.1.10"},
+		{Name: "printer.home.arpa", IP: "192.168.1.20"},
+		{Name: "*.home.arpa", IP: "192.168.1.30"},
+	}
+	overrides := []DNSRecord{
+		{Name: "NAS.home.arpa.", IP: "192.168.1.99"},
+		{Name: "*.home.arpa", IP: "192.168.1.88"},
+	}
+	l := NewLocalDNS(base, overrides)
+
+	ip, ok := l.Lookup("nas.home.arpa")
+	require.True(t, ok)
+	require.Equal(t, "192.168.1.99", ip.String(), "manual exact record must override base")
+
+	ip, ok = l.Lookup("printer.home.arpa")
+	require.True(t, ok)
+	require.Equal(t, "192.168.1.20", ip.String(), "non-colliding base record must be kept")
+
+	ip, ok = l.Lookup("other.home.arpa")
+	require.True(t, ok)
+	require.Equal(t, "192.168.1.88", ip.String(), "manual wildcard must override base wildcard")
+}
+
+func TestFilterImportedDNSRecords(t *testing.T) {
+	raw := []DNSRecord{
+		{Name: "Router.Home.Arpa.", IP: "192.168.1.1"},
+		{Name: "router.home.arpa", IP: "192.168.1.2"}, // duplicate: first valid wins
+		{Name: "v6only.home.arpa", IP: "2001:db8::1"},
+		{Name: "loopback.home.arpa", IP: "127.0.0.1"},
+		{Name: "*.home.arpa", IP: "192.168.1.10"},     // wildcard rejected
+		{Name: "bad_name.home.arpa", IP: "192.168.1.11"},
+		{Name: "pool.home.arpa", IP: "198.18.0.5"},    // inside FakeIP pool
+		{Name: "dual.home.arpa", IP: "fd00::1"},       // invalid IPv4 skipped
+		{Name: "dual.home.arpa", IP: "192.168.1.50"},  // first valid IPv4 wins
+		{Name: "\u0434\u043e\u043c.home.arpa", IP: "169.254.1.2"},
+	}
+
+	gotNoFakeIP := FilterImportedDNSRecords(raw, false)
+	require.Equal(t, []DNSRecord{
+		{Name: "router.home.arpa", IP: "192.168.1.1"},
+		{Name: "pool.home.arpa", IP: "198.18.0.5"},
+		{Name: "dual.home.arpa", IP: "192.168.1.50"},
+		{Name: "xn--d1aqf.home.arpa", IP: "169.254.1.2"},
+	}, gotNoFakeIP)
+
+	gotWithFakeIP := FilterImportedDNSRecords(raw, true)
+	require.Equal(t, []DNSRecord{
+		{Name: "router.home.arpa", IP: "192.168.1.1"},
+		{Name: "dual.home.arpa", IP: "192.168.1.50"},
+		{Name: "xn--d1aqf.home.arpa", IP: "169.254.1.2"},
+	}, gotWithFakeIP)
+
+	empty := FilterImportedDNSRecords(nil, false)
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+}

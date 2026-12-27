@@ -151,7 +151,7 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	}
 	ctx, cancel := domainQueryContext(ctx, g, core)
 	defer cancel()
-	clean, err := prepareDomainRefreshNames(cfg, names, preview)
+	clean, err := prepareDomainRefreshNamesWithLocal(cfg, d.activeLocalDNS(), names, preview)
 	if err != nil {
 		return DomainStatus{}, err
 	}
@@ -177,6 +177,20 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 			wg.Wait()
 			return DomainStatus{}, ctx.Err()
 		}
+		if d.domainGeneration.Load() != g {
+			<-d.domainSlots
+			d.wakeDomains()
+			wg.Wait()
+			if ctx.Err() != nil {
+				return DomainStatus{}, ctx.Err()
+			}
+			return DomainStatus{}, fmt.Errorf("configuration changed")
+		}
+		if _, isLocal := d.lookupLocalDNS(name); isLocal {
+			<-d.domainSlots
+			d.wakeDomains()
+			continue
+		}
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
@@ -184,6 +198,12 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 				<-d.domainSlots
 				d.wakeDomains()
 			}()
+			if d.domainGeneration.Load() != g {
+				return
+			}
+			if _, isLocal := d.lookupLocalDNS(name); isLocal {
+				return
+			}
 			msg, errText, receivedAt := queryDomain(ctx, resolver, name)
 			d.commitDomain(commitGen, cache, name, msg, errText, receivedAt)
 		}(name)
@@ -204,8 +224,11 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 // and keeps the first occurrence of each canonical name. Names answered by an
 // applied local record are skipped, so they are never sent upstream.
 func prepareDomainRefreshNames(cfg *model.Config, names []string, preview bool) ([]string, error) {
+	return prepareDomainRefreshNamesWithLocal(cfg, cfg.DNS.LocalDNS(), names, preview)
+}
+
+func prepareDomainRefreshNamesWithLocal(cfg *model.Config, local model.LocalDNS, names []string, preview bool) ([]string, error) {
 	matcher := compile.NewDomainMatcher(cfg)
-	local := cfg.DNS.LocalDNS()
 	clean := make([]string, 0, len(names))
 	seen := map[string]bool{}
 	for _, name := range names {

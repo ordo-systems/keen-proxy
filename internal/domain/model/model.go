@@ -165,6 +165,9 @@ type DNS struct {
 	BypassSources []string `yaml:"bypass_sources,omitempty" json:"bypass_sources,omitempty"`
 	// Records answers client names locally, before blocking and upstream DNS.
 	Records []DNSRecord `yaml:"records,omitempty" json:"records,omitempty"`
+	// NDMSRecords imports static "ip host" IPv4 records from Keenetic NDMS RCI
+	// alongside manual Records. Manual Records take precedence on name collisions.
+	NDMSRecords bool `yaml:"ndms_records,omitempty" json:"ndms_records,omitempty"`
 	// ClientIPUpstream opts the exact, sole trusted DoH URL into receiving client identity.
 	ClientIPUpstream string `yaml:"client_ip_upstream,omitempty" json:"client_ip_upstream,omitempty"`
 	// Bootstrap pins upstream hostnames to IPs without an initial DNS lookup.

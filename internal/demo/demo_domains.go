@@ -35,8 +35,12 @@ func demoResolve(c *domaincache.Cache, names []string) {
 func (d *Demo) Domains() daemon.DomainStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	local := demoLocalDNS(d.cfg)
 	records := []domaincache.Record{}
 	for _, r := range d.domainCache.Snapshot(nil) {
+		if _, ok := local.Lookup(r.Name); ok {
+			continue
+		}
 		if compile.MatchesDomain(d.cfg, r.Name) {
 			records = append(records, r)
 		}
@@ -47,7 +51,7 @@ func (d *Demo) Domains() daemon.DomainStatus {
 // RefreshDomains resolves synthetic names; preview mode uses a separate cache.
 func (d *Demo) RefreshDomains(ctx context.Context, names []string, preview bool) (daemon.DomainStatus, error) {
 	cfg := d.Config()
-	local := cfg.DNS.LocalDNS()
+	local := demoLocalDNS(cfg)
 	clean := []string{}
 	for _, name := range names {
 		e, err := model.ParseEntry(name)

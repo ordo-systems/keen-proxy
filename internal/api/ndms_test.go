@@ -227,6 +227,44 @@ func TestNDMSDemoMappedProfiles(t *testing.T) {
 	require.Empty(t, got.Reason, "cleared mappings = %+v", got)
 }
 
+func TestNDMSDNSAPIAndDemo(t *testing.T) {
+	s, fake := newServer()
+	fake.ndmsDNS = &daemon.NDMSDNSStatus{
+		State:   "ready",
+		Records: []model.DNSRecord{{Name: "router.home.arpa", IP: "192.168.1.1"}},
+	}
+	h := s.Handler()
+	require.Equal(t, http.StatusUnauthorized, do(t, h, "GET", "/api/ndms-dns", "", "", lan).Code)
+	rec := do(t, h, "GET", "/api/ndms-dns", "", s.Token, lan)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	var got daemon.NDMSDNSStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Equal(t, *fake.ndmsDNS, got)
+
+	cfg := &model.Config{
+		DNS:    model.DNS{NDMSRecords: true},
+		Groups: []model.Group{{Name: "lan", Target: model.TargetDirect, Entries: []string{"router.home.arpa", "other.home.arpa"}}},
+	}
+	cfg.Defaults()
+	d := demo.New(cfg)
+	demoStatus := d.NDMSLocalDNS(t.Context())
+	require.Equal(t, "ready", demoStatus.State)
+	require.Equal(t, []model.DNSRecord{
+		{Name: "router.home.arpa", IP: "192.168.1.1"},
+		{Name: "printer.home.arpa", IP: "192.168.1.50"},
+	}, demoStatus.Records)
+
+	refreshed, err := d.RefreshDomains(t.Context(), []string{"router.home.arpa", "other.home.arpa"}, false)
+	require.NoError(t, err)
+	var names []string
+	for _, r := range refreshed.Records {
+		names = append(names, r.Name)
+	}
+	require.NotContains(t, names, "router.home.arpa", "demo NDMS local record must be excluded from domain refresh")
+	require.Contains(t, names, "other.home.arpa")
+}
+
 func TestParseNDMInterfacesInventoryPrecedence(t *testing.T) {
 	const raw = `id: unheaded
 address: 192.0.2.1

@@ -50,6 +50,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"additional WAN inlet", func(c *Config) { c.LAN.AdditionalWANs = []string{c.OpenWrtScope.Ingress} }, "openwrt_scope.ingress"},
 		{"legacy NDMS", func(c *Config) { c.NDMSPolicy = "Policy0" }, "cannot be combined with Keenetic NDMS"},
 		{"NDMS profiles", func(c *Config) { c.NDMSProfiles = []NDMSProfile{{ID: "Policy0"}} }, "cannot be combined with Keenetic NDMS"},
+		{"NDMS DNS records", func(c *Config) { c.DNS.NDMSRecords = true }, "cannot be combined with Keenetic NDMS"},
 		{"public resolver", func(c *Config) { c.OpenWrtScope.DNSUpstream = "udp://203.0.113.53" }, "openwrt_scope.dns_upstream"},
 		{"zero resolver port", func(c *Config) { c.OpenWrtScope.DNSUpstream = "udp://10.77.0.53:0" }, "openwrt_scope.dns_upstream"},
 		{"resolver user information", func(c *Config) { c.OpenWrtScope.DNSUpstream = "udp://user:pass@10.77.0.53" }, "openwrt_scope.dns_upstream"},

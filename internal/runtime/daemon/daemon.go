@@ -161,6 +161,7 @@ func New(opt Options) *Daemon {
 	}
 	d.readTopology = topology.ReadConfigTopology
 	d.readNDMS = newNDMSReader()
+	d.readNDMSDNS = newNDMSDNSReader()
 	labelClient := newNDMSClient()
 	d.readLabels = func(ctx context.Context) map[string]string {
 		if !ndmsPlatformReady() {
@@ -307,6 +308,10 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	cfg, nativeNFT, err := d.loadStartupConfigLocked(timing, started)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.DNS.NDMSRecords && !d.ndmsDNS.loaded {
+		hosts, dnsReason := d.pollNDMSDNS(ctx)
+		d.ndmsDNS.observe(hosts, dnsReason)
 	}
 	d.started = time.Now()
 	phase := timing.begin("interception preflight")
@@ -514,6 +519,7 @@ func (d *Daemon) startManagementOnlyLocked(ctx context.Context, cfg *model.Confi
 	}
 	activated := d.apply.markStartupBlockedLocked()
 	d.cfg = cfg
+	d.rebuildLocalDNSLocked()
 	d.live.Store(cfg)
 	reason := configFailureReason(blocked)
 	if d.scopeMayExist || d.routeReleasePending {
@@ -600,7 +606,11 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	}
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomainReply
-	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
+	stripMatcher := compile.NewDomainMatcher(d.cfg)
+	cfg.StripECH = func(name string) bool {
+		_, isLocal := d.lookupLocalDNS(name)
+		return !isLocal && stripMatcher.Match(name)
+	}
 	cfg.DropAAAA = true
 	if len(d.cfg.FakeIPNames()) != 0 {
 		// The DNS peer's address alone cannot identify its ingress. Bind both
@@ -609,9 +619,7 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 		cfg.BindInterface = d.cfg.LAN.Interface
 		cfg.FakeIP = d.clientFakeIP
 	}
-	if len(d.cfg.DNS.Records) != 0 {
-		cfg.LocalRecord = d.cfg.DNS.LocalDNS().Lookup
-	}
+	cfg.LocalRecord = d.lookupLocalDNS
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }
 	canary := d.cfg.DNS.FirefoxCanary
 	cfg.BlockReason = func(name string) string {

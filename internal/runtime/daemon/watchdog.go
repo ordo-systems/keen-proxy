@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
@@ -17,12 +18,33 @@ import (
 func (d *Daemon) watch(ctx context.Context) {
 	snapshot, reason := d.pollNDMS(ctx)
 	d.mu.Lock()
+	pollDNS := d.cfg != nil && d.cfg.DNS.NDMSRecords
+	dnsGen := d.ndmsDNS.generation
+	d.mu.Unlock()
+	var (
+		dnsHosts  []ndms.DNSHost
+		dnsReason string
+	)
+	if pollDNS {
+		dnsHosts, dnsReason = d.pollNDMSDNS(ctx)
+	}
+	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer func() { d.publishClientsLocked(time.Now()) }()
 	if ctx.Err() != nil {
 		return
 	}
 	d.ndms.observe(snapshot, reason)
+	if pollDNS && d.cfg != nil && d.cfg.DNS.NDMSRecords && d.ndmsDNS.generation == dnsGen {
+		d.ndmsDNS.observe(dnsHosts, dnsReason)
+		if d.rebuildLocalDNSLocked() {
+			d.resetDomainGeneration()
+			if !d.apply.isStartupBlockedLocked() {
+				d.writeDNSLocked()
+			}
+			d.wakeDomains()
+		}
+	}
 	if d.apply.isStartupBlockedLocked() {
 		_ = d.retryInactiveFirewallCleanupLocked(ctx)
 		return // discovery is still useful in management-only mode

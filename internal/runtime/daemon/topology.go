@@ -334,6 +334,15 @@ func (d *Daemon) installTopologyPlanLocked(ctx context.Context, topo topology.To
 	previousPlan, previousTopology := d.plan, d.topology
 	d.plan, d.topology = plan, topo
 	if err := d.installFirewallWithPrevious(ctx, previousPlan); err != nil {
+		if errors.Is(err, errPostCommitRouteCleanup) {
+			// The new firewall is installed and verified, and the routed set
+			// still covers its ingress. Leave cleanup for watchdog retry
+			// instead of detaching working interception.
+			if ctx.Err() == nil {
+				d.log.Warn("post-commit TPROXY policy route cleanup failed; keeping verified firewall for watchdog retry", "err", err)
+			}
+			return true
+		}
 		if ndmsChanged {
 			// A firewall-only retry must not promote the rejected overlay.
 			d.neighbors, d.plan, d.topology = previousNeighbors, previousPlan, previousTopology

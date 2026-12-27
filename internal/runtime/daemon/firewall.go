@@ -99,15 +99,18 @@ func (d *Daemon) installFirewallWithPrevious(ctx context.Context, previousPlan n
 	}
 	if clearAfterCommit {
 		if err := d.clearTProxyRouteLocked(); err != nil {
+			if d.routeRelease == nil {
+				d.planPending = true
+			}
 			d.firewallRun.failed("route_cleanup_failed")
-			return fmt.Errorf("release previous TPROXY policy route: %w", err)
+			return fmt.Errorf("%w: release previous TPROXY policy route: %w", errPostCommitRouteCleanup, err)
 		}
 		return nil
 	}
 	if pruneAfterCommit {
 		if err := d.reconcileRouteLocked(targetRoute); err != nil {
 			d.firewallRun.failed("route_cleanup_failed")
-			return fmt.Errorf("prune previous TPROXY policy route: %w", err)
+			return fmt.Errorf("%w: prune previous TPROXY policy route: %w", errPostCommitRouteCleanup, err)
 		}
 	}
 	return nil

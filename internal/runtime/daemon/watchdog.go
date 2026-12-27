@@ -176,12 +176,18 @@ func (d *Daemon) commitWatchdogNeighborPlanLocked(ctx context.Context, plan netf
 	if ndmsChanged {
 		// A firewall-only retry must never promote a rejected overlay.
 		// Rebuild the last accepted dependencies before admitting traffic.
-		if err := d.installFirewall(ctx); err != nil {
-			d.neighbors, d.plan = previous, previousPlan
-			d.dependenciesPending = true
-			d.log.Error("NDMS routing update could not be installed")
-			d.discardUnsafePlanLocked(ctx)
-			return
+		if err := d.installFirewallWithPrevious(ctx, previousPlan); err != nil {
+			if errors.Is(err, errPostCommitRouteCleanup) {
+				if ctx.Err() == nil {
+					d.log.Warn("post-commit TPROXY policy route cleanup failed; keeping verified firewall for watchdog retry", "err", err)
+				}
+			} else {
+				d.neighbors, d.plan = previous, previousPlan
+				d.dependenciesPending = true
+				d.log.Error("NDMS routing update could not be installed")
+				d.discardUnsafePlanLocked(ctx)
+				return
+			}
 		}
 		d.ndms.accepted = routing
 	}
@@ -195,11 +201,17 @@ func (d *Daemon) commitWatchdogNeighborPlanLocked(ctx context.Context, plan netf
 		return
 	}
 	if !ndmsChanged {
-		if err := d.installFirewall(ctx); err != nil {
-			if ctx.Err() == nil {
-				d.log.Error("rule update", "err", err)
+		if err := d.installFirewallWithPrevious(ctx, previousPlan); err != nil {
+			if errors.Is(err, errPostCommitRouteCleanup) {
+				if ctx.Err() == nil {
+					d.log.Warn("post-commit TPROXY policy route cleanup failed; keeping verified firewall for watchdog retry", "err", err)
+				}
+			} else {
+				if ctx.Err() == nil {
+					d.log.Error("rule update", "err", err)
+				}
+				return
 			}
-			return
 		}
 	}
 	d.clearBoundClientFenceLocked()

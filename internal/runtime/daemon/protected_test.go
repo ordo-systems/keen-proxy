@@ -1319,6 +1319,257 @@ func TestInstallTopologyPlanTwoPhaseTProxyRoute(t *testing.T) {
 	}
 }
 
+func TestInstallTopologyPlanPostCommitRouteCleanupFailureKeepsFirewall(t *testing.T) {
+	const (
+		nft    = model.FirewallBackendNFTables
+		tproxy = model.InterceptTProxy
+		mark   = uint32(0x2000)
+		table  = 101
+	)
+	cleanupErr := errors.New("transient netlink EBUSY")
+
+	cases := []struct {
+		name           string
+		initialIngress []string
+		nextIngress    []string
+		failPrune      bool
+		failRelease    bool
+	}{
+		{
+			name:           "prune failure keeps verified firewall and recovers on watchdog retry",
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			failPrune:      true,
+		},
+		{
+			name:           "empty ingress release failure keeps verified firewall and recovers on watchdog retry",
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    nil,
+			failRelease:    true,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Config{
+				LAN:       model.LAN{Interface: "br0"},
+				Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+			}
+			prior := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: tt.initialIngress}
+			next := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: tt.nextIngress}
+			priorTopo := topology.Topology{Ingress: topology.IngressSelection{Interfaces: tt.initialIngress}}
+			nextTopo := topology.Topology{Ingress: topology.IngressSelection{Interfaces: tt.nextIngress}}
+
+			held := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: append([]string(nil), tt.initialIngress...)}
+			failPrune := tt.failPrune
+			failRelease := tt.failRelease
+			released := false
+			detached := false
+
+			d := New(Options{Log: slog.New(slog.DiscardHandler)})
+			d.cfg = cfg
+			d.plan = prior
+			d.topology = priorTopo
+			d.planOn = true
+			d.ingressInstalled = true
+			d.route = held
+			d.routeLease = &netfilter.TProxyRouteLease{}
+			d.routeRelease = func() error {
+				if failRelease {
+					return cleanupErr
+				}
+				released = true
+				held = netfilter.TProxyRoute{}
+				return nil
+			}
+			d.reconcileTProxyRoute = func(_ *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				if failPrune && slices.Equal(route.Interfaces, tt.nextIngress) {
+					return cleanupErr
+				}
+				held = route
+				return nil
+			}
+			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
+				return held.Equal(route), nil
+			}
+			d.retireLegacyTProxyRoute = func(netfilter.TProxyRoute) error { return nil }
+
+			runner := firewallPlanRunner{
+				run: func(_ context.Context, input, name string, args ...string) error {
+					if name == "nft" && slices.Equal(args, []string{"-f", "-"}) && !strings.Contains(input, "table ip keenproxy {") {
+						detached = true
+					}
+					return nil
+				},
+				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "list", "tables"}):
+						return []byte(`{"nftables":[{"table":{"family":"inet","name":"fw4","handle":1}},{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}]}`), nil
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "-s", "list", "table", "ip", "keenproxy"}):
+						hooks := nftLifecycleInstalled
+						base := `{"rule":{"family":"ip","table":"keenproxy","chain":"dns","handle":5,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":53}},{"redirect":{"port":1053}}]}}`
+						if len(next.Interfaces) == 0 {
+							hooks = strings.Replace(hooks, ",\n  "+base, "", 1)
+						} else {
+							var rules []string
+							for i, iface := range next.Interfaces {
+								r := strings.Replace(base, `"handle":5`, fmt.Sprintf(`"handle":%d`, 5+i), 1)
+								r = strings.Replace(r, `"right":"br-lan"`, fmt.Sprintf(`"right":%q`, iface), 1)
+								rules = append(rules, r)
+							}
+							hooks = strings.Replace(hooks, base, strings.Join(rules, ",\n  "), 1)
+						}
+						hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
+						return []byte(hooks), nil
+					default:
+						return nil, fmt.Errorf("unexpected output %s %v", name, args)
+					}
+				},
+			}
+			d.opt.Firewall = &netfilter.Firewall{Run: runner}
+
+			d.mu.Lock()
+			ok := d.installTopologyPlanLocked(t.Context(), nextTopo, next, compile.ScopeGuardNone, devices.Neighbors{}, true)
+			gotPlan := d.plan
+			gotTopo := d.topology
+			gotInstalled := d.ingressInstalled
+			gotDepPending := d.dependenciesPending
+			gotLastErr := d.firewallRun.lastError
+			gotCleanupHealthy := d.tproxyRouteCleanupHealthyLocked()
+			d.mu.Unlock()
+
+			require.True(t, ok, "post-commit cleanup failure must not fail topology install")
+			assert.False(t, detached, "verified firewall must not be detached on post-commit route cleanup failure")
+			assert.Equal(t, next.Interfaces, gotPlan.Interfaces, "new plan must be kept")
+			assert.Equal(t, nextTopo.Ingress.Interfaces, gotTopo.Ingress.Interfaces, "new topology must be kept")
+			assert.True(t, gotInstalled, "verified firewall must stay installed")
+			assert.False(t, gotDepPending, "dependenciesPending must stay false when firewall succeeded")
+			assert.Equal(t, "route_cleanup_failed", gotLastErr)
+			assert.False(t, gotCleanupHealthy, "watchdog must see unhealthy route cleanup so it retries")
+
+			// Watchdog retry after transient netlink error clears.
+			failPrune = false
+			failRelease = false
+			d.mu.Lock()
+			d.checkFirewall(t.Context(), "watchdog")
+			gotCleanupHealthy = d.tproxyRouteCleanupHealthyLocked()
+			gotRoute := d.route
+			gotReleaseNil := d.routeRelease == nil
+			d.mu.Unlock()
+
+			assert.True(t, gotCleanupHealthy, "route cleanup should be healthy after watchdog retry")
+			if len(tt.nextIngress) == 0 {
+				assert.True(t, released)
+				assert.True(t, gotReleaseNil)
+			} else {
+				want := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: tt.nextIngress}
+				assert.True(t, held.Equal(want), "kernel lease %v != want %v", held.Interfaces, want.Interfaces)
+				assert.True(t, gotRoute.Equal(want), "daemon route %v != want %v", gotRoute.Interfaces, want.Interfaces)
+			}
+		})
+	}
+}
+
+func TestCommitWatchdogNeighborPlanPostCommitRouteCleanupFailureKeepsFirewall(t *testing.T) {
+	const (
+		nft    = model.FirewallBackendNFTables
+		tproxy = model.InterceptTProxy
+		mark   = uint32(0x2000)
+		table  = 101
+	)
+	pruneErr := errors.New("transient netlink EBUSY")
+
+	for _, ndmsChanged := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ndmsChanged=%v", ndmsChanged), func(t *testing.T) {
+			cfg := &model.Config{
+				LAN:       model.LAN{Interface: "br0"},
+				Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+			}
+			prior := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: []string{"br0", "br1"}}
+			next := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: []string{"br0"}}
+
+			held := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: []string{"br0", "br1"}}
+			failPrune := true
+			detached := false
+
+			d := New(Options{Log: slog.New(slog.DiscardHandler)})
+			d.cfg = cfg
+			d.plan = prior
+			d.planOn = true
+			d.ingressInstalled = true
+			d.route = held
+			d.routeLease = &netfilter.TProxyRouteLease{}
+			d.routeRelease = func() error { return nil }
+			d.reconcileTProxyRoute = func(_ *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				if failPrune && slices.Equal(route.Interfaces, []string{"br0"}) {
+					return pruneErr
+				}
+				held = route
+				return nil
+			}
+			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
+				return held.Equal(route), nil
+			}
+			d.retireLegacyTProxyRoute = func(netfilter.TProxyRoute) error { return nil }
+
+			runner := firewallPlanRunner{
+				run: func(_ context.Context, input, name string, args ...string) error {
+					if name == "nft" && slices.Equal(args, []string{"-f", "-"}) && !strings.Contains(input, "table ip keenproxy {") {
+						detached = true
+					}
+					return nil
+				},
+				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "list", "tables"}):
+						return []byte(`{"nftables":[{"table":{"family":"inet","name":"fw4","handle":1}},{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}]}`), nil
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "-s", "list", "table", "ip", "keenproxy"}):
+						hooks := strings.Replace(nftLifecycleInstalled, `"right":"br-lan"`, `"right":"br0"`, 1)
+						hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
+						return []byte(hooks), nil
+					default:
+						return nil, fmt.Errorf("unexpected output %s %v", name, args)
+					}
+				},
+			}
+			d.opt.Firewall = &netfilter.Firewall{Run: runner}
+
+			routing := ndmsRouting{profiles: map[string]bool{"p1": true}}
+			d.mu.Lock()
+			d.commitWatchdogNeighborPlanLocked(t.Context(), next, devices.Neighbors{}, routing, ndmsChanged, false)
+			gotPlan := d.plan
+			gotInstalled := d.ingressInstalled
+			gotDepPending := d.dependenciesPending
+			gotAccepted := d.ndms.accepted
+			gotLastErr := d.firewallRun.lastError
+			gotCleanupHealthy := d.tproxyRouteCleanupHealthyLocked()
+			d.mu.Unlock()
+
+			assert.False(t, detached, "verified firewall must not be detached on post-commit route cleanup failure")
+			assert.Equal(t, next.Interfaces, gotPlan.Interfaces, "new plan must be kept")
+			assert.True(t, gotInstalled, "verified firewall must stay installed")
+			assert.False(t, gotDepPending)
+			if ndmsChanged {
+				assert.Equal(t, routing, gotAccepted, "NDMS routing must be accepted once firewall is verified")
+			}
+			assert.Equal(t, "route_cleanup_failed", gotLastErr)
+			assert.False(t, gotCleanupHealthy, "watchdog must see unhealthy route cleanup so it retries")
+
+			failPrune = false
+			d.mu.Lock()
+			d.checkFirewall(t.Context(), "watchdog")
+			gotCleanupHealthy = d.tproxyRouteCleanupHealthyLocked()
+			gotRoute := d.route
+			d.mu.Unlock()
+
+			want := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: []string{"br0"}}
+			assert.True(t, gotCleanupHealthy)
+			assert.True(t, held.Equal(want), "kernel lease %v != want %v", held.Interfaces, want.Interfaces)
+			assert.True(t, gotRoute.Equal(want), "daemon route %v != want %v", gotRoute.Interfaces, want.Interfaces)
+		})
+	}
+}
+
 // Check phase order and outcome, not the incidental duration measurements.
 func assertProtectedInterceptionTiming(t *testing.T, data []byte, want []string, routeFailed, firewallFailed bool) {
 	t.Helper()

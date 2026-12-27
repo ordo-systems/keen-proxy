@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"strings"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
@@ -9,6 +11,51 @@ import (
 // all configured ones: an interface protected as WAN must not keep a rule.
 func tproxyRouteFor(cfg *model.Config, ingress []string) netfilter.TProxyRoute {
 	return netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable, Interfaces: ingress}
+}
+
+// activeTProxyInterfacesLocked returns all ingress interfaces that may still
+// need TPROXY policy routing while the previous firewall is active. Including
+// previousPlan.Interfaces preserves union protection even if a prior failed
+// reconcile cleared d.route.Interfaces.
+func (d *Daemon) activeTProxyInterfacesLocked(previousPlan netfilter.Plan) []string {
+	var active []string
+	if len(d.route.Interfaces) > 0 {
+		active = append(active, d.route.Interfaces...)
+	}
+	if previousPlan.Mode == model.InterceptTProxy && len(previousPlan.Interfaces) > 0 {
+		active = append(active, previousPlan.Interfaces...)
+	}
+	return active
+}
+
+// unionTProxyRoute combines active ingress interfaces with next.Interfaces into
+// a route with next's Mark and Table, and reports whether active contains any
+// interface absent from next (meaning a post-commit prune to next is required).
+func unionTProxyRoute(active []string, next netfilter.TProxyRoute) (netfilter.TProxyRoute, bool) {
+	nextSet := make(map[string]bool, len(next.Interfaces))
+	union := make([]string, 0, len(active)+len(next.Interfaces))
+	seen := make(map[string]bool, len(active)+len(next.Interfaces))
+	for _, iface := range next.Interfaces {
+		if iface = strings.TrimSpace(iface); iface != "" && !seen[iface] {
+			nextSet[iface] = true
+			seen[iface] = true
+			union = append(union, iface)
+		}
+	}
+	hasDropped := false
+	for _, iface := range active {
+		if iface = strings.TrimSpace(iface); iface != "" {
+			if !nextSet[iface] {
+				hasDropped = true
+			}
+			if !seen[iface] {
+				seen[iface] = true
+				union = append(union, iface)
+			}
+		}
+	}
+	next.Interfaces = union
+	return next, hasDropped
 }
 
 func (d *Daemon) acquireRouteLease(route netfilter.TProxyRoute) (func() error, error) {

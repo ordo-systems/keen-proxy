@@ -300,7 +300,7 @@ Rerunning the bootstrap with the same release and build variant does not restart
 
 Before rolling back, check the notes for the version you are leaving. For example, when returning from [1.1.0 to 1.0.0](releases/1.1.0.md#upgrade-and-rollback), a configuration can pass validation but still lose subscription selections on the first refresh if you did not restore the pre-upgrade backup.
 
-On OpenWrt, follow the [firewall backend downgrade steps](#openwrt-firewall-backend) before rolling back to a release that does not recognize `firewall.backend`.
+On OpenWrt, follow the [firewall backend downgrade steps](#openwrt-firewall-backend) before rolling back to a release that does not recognize `firewall.backend`. With native nftables and active TPROXY, a direct rollback to `v1.2.2` fails its `-check-nft` preflight on scoped `iif` TPROXY rules. Switch to `redirect` and choose **Apply** before rolling back.
 
 On an existing raw installation, `--raw --lite` can switch Full to Lite. A switch within the same tag does not create a separate panel rollback target. Omitting `--lite` preserves the installed Lite build; it does not switch back to Full. Package-managed upgrades preserve the installed variant.
 

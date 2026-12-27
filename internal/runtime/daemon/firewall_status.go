@@ -202,3 +202,21 @@ func (d *Daemon) nativeRouteHealthyLocked() bool {
 	ready := d.tproxyRouteStatusLocked(d.cfg)
 	return ready != nil && *ready
 }
+
+// tproxyRouteCleanupHealthyLocked reports whether any failed post-commit TPROXY
+// route prune or release still needs a watchdog retry.
+func (d *Daemon) tproxyRouteCleanupHealthyLocked() bool {
+	if d.plan.Mode != model.InterceptTProxy {
+		return true
+	}
+	if d.routeReleasePending {
+		return false
+	}
+	if len(d.plan.Interfaces) == 0 {
+		return d.routeRelease == nil
+	}
+	if d.routeRelease != nil && d.cfg != nil && !d.route.Equal(d.plannedTProxyRouteLocked()) {
+		return false
+	}
+	return true
+}

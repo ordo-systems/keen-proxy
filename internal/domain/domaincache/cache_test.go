@@ -569,6 +569,19 @@ func TestLateObservationKeepsOverflowHorizonWithoutDuplicate(t *testing.T) {
 	require.True(t, expiry.Equal(start.Add(62*time.Second)), "current answer was not promoted: %+v", r)
 }
 
+func TestAnswerHasAddresses(t *testing.T) {
+	require.False(t, AnswerHasAddresses("example.com", nil))
+	require.True(t, AnswerHasAddresses("example.com", answer("example.com. 60 IN A 203.0.113.1")))
+	require.True(t, AnswerHasAddresses("example.com", answer("example.com. 60 IN CNAME target.example.", "target.example. 30 IN A 203.0.113.2")))
+	require.False(t, AnswerHasAddresses("example.com", answer("example.com. 0 IN A 203.0.113.1")), "zero-TTL A must be rejected")
+	require.False(t, AnswerHasAddresses("example.com", answer("example.com. 0 IN CNAME target.example.", "target.example. 30 IN A 203.0.113.2")), "zero-TTL CNAME must be rejected")
+	require.False(t, AnswerHasAddresses("example.com", answer("other.example. 60 IN A 203.0.113.1")), "owner mismatch must be rejected")
+	require.False(t, AnswerHasAddresses("example.com", answer("example.com. 60 IN CNAME loop.example.", "loop.example. 60 IN CNAME example.com.", "example.com. 60 IN A 203.0.113.1")), "cyclic CNAME must be rejected")
+	servfail := answer("example.com. 60 IN A 203.0.113.1")
+	servfail.Rcode = dns.RcodeServerFailure
+	require.False(t, AnswerHasAddresses("example.com", servfail), "non-success Rcode must be rejected")
+}
+
 func TestLateObservationKeepsSingletonResolvedOverflow(t *testing.T) {
 	start := time.Unix(60000, 0)
 	now := start

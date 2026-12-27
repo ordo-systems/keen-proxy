@@ -11,6 +11,10 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
+// errPostCommitRouteCleanup marks policy-route prune/release failures that
+// happen after the replacement firewall has already been installed and verified.
+var errPostCommitRouteCleanup = errors.New("post-commit TPROXY policy route cleanup")
+
 // commitProtectedInterceptionLocked changes the route and firewall only after
 // the candidate core and DNS dependencies are ready.
 func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, plan netfilter.Plan, timing startupTiming) error {
@@ -18,14 +22,20 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	tproxy := cfg.Intercept.Mode == model.InterceptTProxy
 	wantRoute := tproxy && len(plan.Interfaces) != 0
 	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
+	detached := d.protectedFirewallNeedsDetachLocked(plan, newRoute, wantRoute)
 	if err := d.detachPreviousProtectedFirewallLocked(ctx, plan, newRoute, wantRoute); err != nil {
 		return err
 	}
-	releaseAfterCommit := oldNFT && newNFT && !tproxy
-	if err := d.prepareProtectedPolicyRouteLocked(newRoute, wantRoute, releaseAfterCommit, timing); err != nil {
+	previousPlan := d.plan
+	if detached {
+		previousPlan = netfilter.Plan{}
+	}
+	releaseAfterCommit := !wantRoute && !detached && (d.plan.Mode == model.InterceptTProxy || (oldNFT && newNFT))
+	preRoute, pruneAfterCommit, err := d.prepareProtectedPolicyRouteLocked(previousPlan, newRoute, wantRoute, releaseAfterCommit, timing)
+	if err != nil {
 		return err
 	}
-	if tproxy && !wantRoute {
+	if tproxy && !wantRoute && !releaseAfterCommit {
 		if err := d.retireLegacyTProxyRoute(newRoute); err != nil {
 			return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 		}
@@ -36,38 +46,71 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	d.scopeBoundIfIndex = topo.ScopeIfIndex
 	d.apply.clearRollbackLocked() // The plan and dependencies are ready; firewall-only retries are safe.
 	phase := timing.begin("firewall")
-	err := d.installFirewall(ctx)
+	err = d.installFirewallWithOptions(ctx, firewallInstallOptions{
+		preRoute:        preRoute,
+		deferRouteClear: releaseAfterCommit,
+	})
 	timing.end("firewall", phase, err == nil)
 	if err != nil {
 		return d.failedProtectedFirewallInstallLocked(err, newNFT)
 	}
 	if releaseAfterCommit {
-		return d.releasePreviousProtectedRouteLocked()
+		if err := d.releasePreviousProtectedRouteLocked(); err != nil {
+			return fmt.Errorf("%w: %w", errPostCommitRouteCleanup, err)
+		}
+		if tproxy && !wantRoute {
+			if err := d.retireLegacyTProxyRoute(newRoute); err != nil {
+				d.planPending = true
+				d.firewallRun.failed("route_cleanup_failed")
+				return fmt.Errorf("%w: %w", errPostCommitRouteCleanup, atConfigStage(err, "retire previous TPROXY policy route"))
+			}
+		}
+		return nil
+	}
+	if pruneAfterCommit {
+		phase := timing.begin("TPROXY policy route")
+		err := d.reconcileRouteLocked(newRoute)
+		timing.end("TPROXY policy route", phase, err == nil)
+		if err != nil {
+			d.firewallRun.failed("route_cleanup_failed")
+			return fmt.Errorf("%w: %w", errPostCommitRouteCleanup, atConfigStage(err, "prune previous TPROXY policy route"))
+		}
 	}
 	return nil
 }
 
 // prepareProtectedPolicyRouteLocked reuses a matching lease, updates its ingress,
-// or replaces it before publishing the candidate plan. An atomic native downgrade keeps its
-// old lease until the replacement firewall has been verified.
-func (d *Daemon) prepareProtectedPolicyRouteLocked(route netfilter.TProxyRoute, wantRoute, releaseAfterCommit bool, timing startupTiming) error {
+// or replaces it before publishing the candidate plan. Transitions that keep old
+// TPROXY hooks installed retain their lease until the replacement firewall has
+// been verified. When a reconcilable lease drops ingress interfaces, it reconciles
+// to the union of active and new interfaces first and asks the caller to prune
+// the dropped interfaces only after firewall install succeeds.
+func (d *Daemon) prepareProtectedPolicyRouteLocked(previousPlan netfilter.Plan, route netfilter.TProxyRoute, wantRoute, releaseAfterCommit bool, timing startupTiming) (netfilter.TProxyRoute, bool, error) {
 	if releaseAfterCommit || (wantRoute && d.routeRelease != nil && d.route.Equal(route)) {
-		return nil
+		return netfilter.TProxyRoute{}, false, nil
 	}
+	target := route
+	pruneAfterCommit := false
 	update := d.reconcileRouteLocked
 	if !wantRoute || !d.canReconcileRouteLocked(route) {
 		if err := d.releasePreviousProtectedRouteLocked(); err != nil || !wantRoute {
-			return err
+			return netfilter.TProxyRoute{}, false, err
 		}
 		update = d.acquireRouteLocked
+	} else if union, hasDropped := unionTProxyRoute(d.activeTProxyInterfacesLocked(previousPlan), route); hasDropped {
+		target = union
+		pruneAfterCommit = true
 	}
 	phase := timing.begin("TPROXY policy route")
-	err := update(route)
+	err := update(target)
 	timing.end("TPROXY policy route", phase, err == nil)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
+		return netfilter.TProxyRoute{}, false, fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 	}
-	return nil
+	if pruneAfterCommit {
+		return target, true, nil
+	}
+	return netfilter.TProxyRoute{}, false, nil
 }
 
 // detachPreviousProtectedFirewallLocked leaves the old native table installed

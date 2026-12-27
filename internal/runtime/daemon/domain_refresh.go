@@ -79,6 +79,13 @@ func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*
 // Applied short-TTL answers can request publication before a batch completes.
 // This is the explicit-refresh path: a new name takes priority admission.
 func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, name string, msg *dns.Msg, errText string, receivedAt time.Time) {
+	d.commitDomainForRoute(g, d.domainDNSRouteGen.Load(), cache, name, msg, errText, receivedAt)
+}
+
+// commitDomainForRoute is like commitDomain, but also drops a failed or empty
+// answer from a previous DNS failover outbound generation without imposing
+// backoff when writing to the live cache.
+func (d *Daemon) commitDomainForRoute(g *domainGeneration, routeGen uint64, cache *domaincache.Cache, name string, msg *dns.Msg, errText string, receivedAt time.Time) {
 	if msg == nil && errText == "" {
 		return
 	}
@@ -93,6 +100,10 @@ func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, nam
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.domainGeneration.Load() != g {
+		return
+	}
+	if routeGen != d.domainDNSRouteGen.Load() && (errText != "" || !domaincache.AnswerHasAddresses(name, msg)) {
+		d.wakeDomains()
 		return
 	}
 	if msg != nil {
@@ -111,6 +122,13 @@ func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, nam
 // still eligible; an observation that took the place first wins and the stale
 // result is dropped rather than evicting again.
 func (d *Daemon) commitScheduledDomain(g *domainGeneration, res domaincache.Reservation, msg *dns.Msg, errText string, receivedAt time.Time) {
+	d.commitScheduledDomainForRoute(g, d.domainDNSRouteGen.Load(), res, msg, errText, receivedAt)
+}
+
+// commitScheduledDomainForRoute is like commitScheduledDomain, but also drops a
+// failed or empty answer from a previous DNS failover outbound generation
+// without imposing backoff so the scheduler immediately retries on the new outbound.
+func (d *Daemon) commitScheduledDomainForRoute(g *domainGeneration, routeGen uint64, res domaincache.Reservation, msg *dns.Msg, errText string, receivedAt time.Time) {
 	if msg == nil && errText == "" {
 		d.domains.Release(res)
 		return
@@ -119,6 +137,11 @@ func (d *Daemon) commitScheduledDomain(g *domainGeneration, res domaincache.Rese
 	defer d.mu.Unlock()
 	if d.domainGeneration.Load() != g {
 		d.domains.Release(res)
+		return
+	}
+	if routeGen != d.domainDNSRouteGen.Load() && (errText != "" || !domaincache.AnswerHasAddresses(res.Name, msg)) {
+		d.domains.Release(res)
+		d.wakeDomains()
 		return
 	}
 	pub, stored := d.domains.CommitAttempt(res, msg, errText, receivedAt)
@@ -207,8 +230,9 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 			if _, isLocal := d.lookupLocalDNS(name); isLocal {
 				return
 			}
+			routeGen := d.domainDNSRouteGen.Load()
 			msg, errText, receivedAt := queryDomain(ctx, resolver, name)
-			d.commitDomain(commitGen, cache, name, msg, errText, receivedAt)
+			d.commitDomainForRoute(commitGen, routeGen, cache, name, msg, errText, receivedAt)
 		}(name)
 	}
 	wg.Wait()

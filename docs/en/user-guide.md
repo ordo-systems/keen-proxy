@@ -496,7 +496,7 @@ Use separate literal names, not a comma-separated field value. In **Settings →
 
 `lan.wan` remains a single name. The optional `lan.additional_wans` list adds exclusions without changing the outgoing interface or provider priority. For WAN exclusions you can use Linux alternative names (up to 127 bytes); for LAN use kernel interface names (up to 15 bytes). Display labels are not identities.
 
-KeenProxy checks kernel default routes, including policy tables. Optional Keenetic NDMS information can identify additional uplinks but cannot cancel a kernel or manual exclusion. Assign standby links explicitly: after a restart without firmware data, an idle link may have no route identifying it as a provider.
+Keenetic policy routes classify only interfaces with a default route as WAN. If a specialized uplink carries only static routes and has no `global`, `defaultgw`, or `backup` flags, remove it from the LAN interface list and add it to `lan.additional_wans`. KeenProxy checks kernel default routes, including policy tables. Optional Keenetic NDMS information can identify additional uplinks but cannot cancel a kernel or manual exclusion. Assign standby links explicitly: after a restart without firmware data, an idle link may have no route identifying it as a provider.
 
 KeenProxy retains NDMS exclusions by Linux name until the daemon restarts. A timeout or incomplete response cannot remove them. If you repurpose a provider port as LAN, first verify its role, routes and bridge membership, then restart KeenProxy to refresh the firmware exclusions. Applying a LAN request alone does not clear them.
 

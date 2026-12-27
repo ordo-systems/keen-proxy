@@ -58,15 +58,71 @@ func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) e
 	return atConfigStage(d.opt.Firewall.CheckOpenWrtScopePlatform(ctx), "openwrt_scope requires nftables and the OpenWrt fw4 table")
 }
 
+type firewallInstallOptions struct {
+	preRoute        netfilter.TProxyRoute
+	deferRouteClear bool
+}
+
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
 func (d *Daemon) installFirewall(ctx context.Context) error {
+	return d.installFirewallWithPrevious(ctx, d.plan)
+}
+
+// installFirewallWithPrevious installs d.plan while preserving two-phase TPROXY
+// policy-route safety against previousPlan: dropped ingress interfaces stay
+// routed until firewall replacement succeeds, and an empty-ingress transition
+// keeps the previous route lease until after the new firewall is verified.
+func (d *Daemon) installFirewallWithPrevious(ctx context.Context, previousPlan netfilter.Plan) error {
+	var opts firewallInstallOptions
+	var targetRoute netfilter.TProxyRoute
+	pruneAfterCommit := false
+	clearAfterCommit := false
+	if d.plan.Mode == model.InterceptTProxy {
+		if len(d.plan.Interfaces) == 0 {
+			if d.planOn && (d.routeRelease != nil || previousPlan.Mode == model.InterceptTProxy) {
+				opts.deferRouteClear = true
+				clearAfterCommit = true
+			}
+		} else if d.cfg != nil {
+			targetRoute = d.plannedTProxyRouteLocked()
+			if d.canReconcileRouteLocked(targetRoute) {
+				if union, hasDropped := unionTProxyRoute(d.activeTProxyInterfacesLocked(previousPlan), targetRoute); hasDropped {
+					opts.preRoute = union
+					pruneAfterCommit = true
+				}
+			}
+		}
+	}
+	if err := d.installFirewallWithOptions(ctx, opts); err != nil {
+		return err
+	}
+	if clearAfterCommit {
+		if err := d.clearTProxyRouteLocked(); err != nil {
+			d.firewallRun.failed("route_cleanup_failed")
+			return fmt.Errorf("release previous TPROXY policy route: %w", err)
+		}
+		return nil
+	}
+	if pruneAfterCommit {
+		if err := d.reconcileRouteLocked(targetRoute); err != nil {
+			d.firewallRun.failed("route_cleanup_failed")
+			return fmt.Errorf("prune previous TPROXY policy route: %w", err)
+		}
+	}
+	return nil
+}
+
+// installFirewallWithOptions installs the current plan while optionally preserving
+// a pre-commit TPROXY route (such as a union of old and new ingress interfaces)
+// or deferring empty-ingress route cleanup until after firewall verification.
+func (d *Daemon) installFirewallWithOptions(ctx context.Context, opts firewallInstallOptions) error {
 	if isNativeNFT(d.plan) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, firewallNativeTimeout)
 		defer cancel()
 	}
-	if err := d.installFirewallPlan(ctx); err != nil {
+	if err := d.installFirewallPlanWithOptions(ctx, opts); err != nil {
 		d.firewallRun.failed("apply_failed")
 		return err
 	}
@@ -95,23 +151,27 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 
 // A repair must verify the installed plan before publishing it to DNS.
 func (d *Daemon) installFirewallPlan(ctx context.Context) error {
+	return d.installFirewallPlanWithOptions(ctx, firewallInstallOptions{})
+}
+
+func (d *Daemon) installFirewallPlanWithOptions(ctx context.Context, opts firewallInstallOptions) error {
 	d.ingressInstalled = false
 	d.invalidateFakeIP()
 	if d.fakeIPWithoutIngress() {
 		d.fenceFakeIPRecoveryLocked()
 	}
-	err := d.applyFirewallPlan(ctx)
+	err := d.applyFirewallPlan(ctx, opts)
 	d.planPending = err != nil
 	return err
 }
 
 // applyFirewallPlan owns the ordering of route, legacy guards, and rule writes.
-func (d *Daemon) applyFirewallPlan(ctx context.Context) error {
+func (d *Daemon) applyFirewallPlan(ctx context.Context, opts firewallInstallOptions) error {
 	native := isNativeNFT(d.plan)
 	if native && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := d.ensureTProxyRouteLocked(); err != nil {
+	if err := d.ensureTProxyRouteForLocked(opts.preRoute, opts.deferRouteClear); err != nil {
 		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 	}
 	if !native {
@@ -273,7 +333,7 @@ func (d *Daemon) reconcileFirewallObservation(ctx context.Context, native bool, 
 	if event.Outcome != "" {
 		return false
 	}
-	healthy := event.Before == nil && !d.planPending && d.nativeRouteHealthyLocked()
+	healthy := event.Before == nil && !d.planPending && d.nativeRouteHealthyLocked() && d.tproxyRouteCleanupHealthyLocked()
 	if ctx.Err() != nil {
 		return false
 	}

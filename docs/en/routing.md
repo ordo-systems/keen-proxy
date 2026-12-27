@@ -148,7 +148,7 @@ On a network configured for sign-in without a token, changing manual records or 
 
 Only clients whose queries reach the KeenProxy DNS frontend see the records. Sources in `dns.bypass_sources`, applications using their own DoH or DoT, and KeenProxy's own lookups, such as connection probes, do not use them. Full YAML backups include manual records and the import setting, not the records read from Keenetic. Support bundles omit `dns.records` and the imported records; the redacted YAML retains only the boolean import setting if enabled. The same names and addresses can still appear elsewhere in a support export, for example in routing group entries or client addresses, so inspect the file before sharing it.
 
-Older versions reject YAML fields they do not recognize. Before rolling back to a version without Keenetic import, turn it off and choose **Apply** to remove `dns.ndms_records` from the saved YAML. If the target version does not support `dns.records` either, remove the manual records and apply that change as well.
+Older versions reject YAML fields they do not recognize. Before rolling back to a version without Keenetic import, turn it off and choose **Apply** to remove `dns.ndms_records` from the saved YAML. If the target version does not support `dns.records` either, remove the manual records and apply that change as well. After either change is applied, `/api/config/previous` still contains the older manifest with those DNS fields until a second **changed** compatible configuration is saved and rotates the previous snapshot. Take an external backup first; `v1.2.2` cannot read that previous snapshot until it has been overwritten.
 
 ### Unencrypted UDP fallback { #dns-udp-fallback }
 

@@ -58,11 +58,12 @@ type daemonHooks struct {
 //   - domains, domainSlots, domainWake, and domainUrgent are immutable after New
 //     (domains is internally synchronized).
 //   - domainGeneration, domainPublished, domainFirstQueued, domainFallback,
-//     domainIndex, and fakeIP are lock-free atomics (configuration-derived
-//     snapshots are written under Daemon.mu, except domainIndex which is
-//     lazily cached per immutable *model.Config pointer).
+//     domainIndex, domainDNSRouteGen, and fakeIP are lock-free atomics
+//     (configuration-derived snapshots are written under Daemon.mu, except
+//     domainIndex which is lazily cached per immutable *model.Config pointer).
 //   - domainMu protects domainError, domainWritten, domainFingerprint,
-//     domainPublishedCfg, domainPublishedLocal, and domainCleanedCfg.
+//     domainPublishedFiles, domainPublishedCfg, domainPublishedLocal,
+//     domainCleanedCfg, domainCleanRetryDir, and domainCleanRetryAt.
 //     Lock order: Daemon.mu -> domainMu (leaf lock).
 //   - domainUrgentMu protects domainUrgentAt.
 //     Lock order: Daemon.mu -> domainUrgentMu (leaf lock; never nested with domainMu).
@@ -79,10 +80,14 @@ type domainRuntime struct {
 	domainError          string
 	domainWritten        time.Time
 	domainFingerprint    []byte
+	domainPublishedFiles []string        // dns-*.json filenames written on the last successful publish
 	domainPublishedCfg   *model.Config   // config pointer last published to rule files
 	domainPublishedLocal *model.LocalDNS // localDNS pointer last published to rule files
 	domainCleanedCfg     *model.Config   // config pointer last pruned of stale dns-*.json files
+	domainCleanRetryDir  string          // failing DNS rule-set dir currently under cleanup cooldown
+	domainCleanRetryAt   time.Time       // earliest retry time for domainCleanRetryDir
 	domainFirstQueued    atomic.Bool     // one first-answer wake until the next publication attempt
+	domainDNSRouteGen    atomic.Uint64   // monotonic counter incremented on DNS failover outbound switches
 	domainFallback       atomic.Pointer[compile.DNSFallbackMatcher]
 	domainIndex          atomic.Pointer[domainConfigIndex]
 	localDNS             atomic.Pointer[model.LocalDNS]

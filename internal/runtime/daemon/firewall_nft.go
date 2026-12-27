@@ -94,16 +94,26 @@ func (d *Daemon) detachResidualLegacyLocked(ctx context.Context) error {
 // ensureTProxyRouteLocked reconciles the policy route with the ingress of the
 // current TPROXY plan, which can change without Apply when topology changes.
 func (d *Daemon) ensureTProxyRouteLocked() error {
+	return d.ensureTProxyRouteForLocked(netfilter.TProxyRoute{}, false)
+}
+
+func (d *Daemon) ensureTProxyRouteForLocked(override netfilter.TProxyRoute, deferClear bool) error {
 	if d.plan.Mode != model.InterceptTProxy {
 		return nil
 	}
 	if len(d.plan.Interfaces) == 0 {
+		if deferClear {
+			return nil
+		}
 		return d.clearTProxyRouteLocked()
 	}
 	if d.cfg == nil {
 		return errors.New("no configuration for the TPROXY route")
 	}
-	route := d.plannedTProxyRouteLocked()
+	route := override
+	if len(route.Interfaces) == 0 {
+		route = d.plannedTProxyRouteLocked()
+	}
 	if d.routeRelease != nil {
 		if kept, err := d.keepRouteLeaseLocked(route); kept || err != nil {
 			return err

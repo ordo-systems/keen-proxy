@@ -102,6 +102,7 @@ func (d *Daemon) switchDNSRecoveryLocked(results map[string]probeResult, now tim
 	}
 	d.failover.commitChainSelectionLocked(fc.ID, next)
 	d.failover.resetDNSRecoveryLocked()
+	d.resetDNSRetryBackoffIfTargetLocked(fc.ID)
 	d.log.Warn("protected DNS is unavailable, switching to reachable fallback", "connection", fc.ID, "from", cur, "to", next)
 	d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
 		fmt.Sprintf("Protected DNS unavailable via %s; traffic via %s", d.connName(cur), d.connName(next)))

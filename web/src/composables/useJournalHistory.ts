@@ -46,7 +46,7 @@ export function useJournalHistory(
   function noteClient({ client, client_name }: JournalEntry) {
     const ip = clientIP(client)
     if (kind() !== 'routes' || !ip) return
-    notedSinceRequest.set(`${ip}\0${client_name ?? ''}`, { client, client_name } as JournalEntry)
+    if (loading.value) notedSinceRequest.set(`${ip}\0${client_name ?? ''}`, { client, client_name } as JournalEntry)
     const ips = facets.value.client ?? []
     if (!ips.includes(ip)) facets.value.client = [...ips, ip].sort()
     const names = clientNames.value[ip] ?? []
@@ -67,6 +67,7 @@ export function useJournalHistory(
 
   function invalidate() {
     loadSequence++
+    notedSinceRequest.clear()
     refresh = undefined
     olderCapacity = undefined
     loading.value = false
@@ -144,7 +145,10 @@ export function useJournalHistory(
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
       clientNames.value = page.client_names ?? {}
-      for (const row of [...notedSinceRequest.values(), ...[...accepted?.updates.values() ?? []].map(update => update.entry)]) noteClient(row)
+      const noted = [...notedSinceRequest.values()]
+      notedSinceRequest.clear()
+      for (const row of [...noted, ...[...accepted?.updates.values() ?? []].map(update => update.entry)]) noteClient(row)
+      notedSinceRequest.clear()
       if (more && unread.value.size) {
         for (const { id } of entries.value) {
           unread.value.delete(id)
@@ -189,6 +193,7 @@ export function useJournalHistory(
       }
     } finally {
       if (seq === loadSequence) {
+        notedSinceRequest.clear()
         olderCapacity = undefined
         refresh = undefined
         loading.value = false

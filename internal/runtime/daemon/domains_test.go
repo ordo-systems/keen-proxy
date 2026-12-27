@@ -1552,3 +1552,282 @@ func TestResetDomainGenerationResetsBackoff(t *testing.T) {
 	require.Zero(t, meta["failing.test"].ConsecutiveFailures)
 	require.Equal(t, now.Add(4*time.Second+domainRetryFloor), domainRefreshAt(meta["failing.test"]))
 }
+
+func TestFailoverDNSSwitchResetsDomainRetryBackoff(t *testing.T) {
+	const raw = `{"log":{"disabled":true},"outbounds":[
+		{"type":"direct","tag":"direct"},
+		{"type":"direct","tag":"vpn1"},
+		{"type":"direct","tag":"vpn2"},
+		{"type":"direct","tag":"other1"},
+		{"type":"direct","tag":"other2"},
+		{"type":"selector","tag":"sel-vpn1","outbounds":["vpn1","vpn2"]},
+		{"type":"selector","tag":"sel-other1","outbounds":["other1","other2"]}
+	]}`
+	now := time.Unix(5000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	t.Cleanup(func() { _ = d.eng.Close() })
+	_, err := d.eng.Apply([]byte(raw))
+	require.NoError(t, err)
+
+	d.domains = domaincache.New(func() time.Time { return now })
+	d.cfg = &model.Config{
+		Connections: []model.Connection{
+			{ID: "vpn1", Name: "VPN 1"},
+			{ID: "vpn2", Name: "VPN 2"},
+			{ID: "other1", Name: "Other 1"},
+			{ID: "other2", Name: "Other 2"},
+		},
+		DNS:      model.DNS{Route: "connection", Connection: "vpn1"},
+		Failover: model.Failover{DownAfter: 1, UpAfter: 1},
+	}
+	d.failover.chains = []compile.FailoverChain{
+		{ID: "vpn1", Tag: "sel-vpn1", Chain: []string{"vpn1", "vpn2"}},
+		{ID: "other1", Tag: "sel-other1", Chain: []string{"other1", "other2"}},
+	}
+	d.failover.active["vpn1"] = "vpn1"
+	d.failover.active["other1"] = "other1"
+
+	seedBackoff := func(at time.Time) {
+		for i := range 5 {
+			d.domains.SetErrorAt("failing.test", "DNS: SERVFAIL", at.Add(time.Duration(i-5)*time.Second))
+		}
+		d.domains.ObserveAt("healthy.test", dnsAnswer("healthy.test.", 600, "203.0.113.10"), "resolved", at.Add(-time.Second))
+		select {
+		case <-d.domainWake:
+		default:
+		}
+	}
+
+	sched := &domainScheduler{d: d, inflight: map[string]bool{}}
+
+	seedBackoff(now)
+	routeGen := d.domainDNSRouteGen.Load()
+	meta, _ := d.domains.ScheduleMetadata(nil)
+	require.Equal(t, 5, meta["failing.test"].ConsecutiveFailures)
+	sched.syncDNSRouteGen(meta, routeGen)
+	require.Empty(t, domainRefreshQueueFor([]string{"failing.test", "healthy.test"}, meta, nil, now, sched.retryDueNow))
+
+	// Switching an unrelated connection must not reset backoff or wake the scheduler.
+	d.failover.health["other1"] = &health{}
+	d.failover.health["other1"].record(false, 0, "down", now.Add(-10*time.Second))
+	d.failover.health["other2"] = &health{}
+	d.failover.health["other2"].record(true, 10*time.Millisecond, "", now.Add(-10*time.Second))
+	d.mu.Lock()
+	d.switchLocked(now)
+	d.mu.Unlock()
+	require.Equal(t, "other2", d.failover.active["other1"])
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Equal(t, 5, meta["failing.test"].ConsecutiveFailures, "unrelated switch must not reset backoff")
+	require.Empty(t, d.domainWake, "unrelated switch must not wake domain scheduler")
+
+	// Capture routeGen for an in-flight lookup started on the old outbound before
+	// the failover switch.
+	d.resetDomainGeneration()
+	gen := d.domainGeneration.Load()
+	oldRouteGen := d.domainDNSRouteGen.Load()
+	inFlightRes, ok := d.domains.Reserve("failing.test", false)
+	require.True(t, ok)
+
+	// Switching the DNS failover connection via regular failover resets backoff and wakes the scheduler.
+	d.failover.health["vpn1"] = &health{}
+	d.failover.health["vpn1"].record(false, 0, "down", now.Add(-10*time.Second))
+	d.failover.health["vpn2"] = &health{}
+	d.failover.health["vpn2"].record(true, 10*time.Millisecond, "", now.Add(-10*time.Second))
+	d.mu.Lock()
+	d.switchLocked(now)
+	d.mu.Unlock()
+	require.Equal(t, "vpn2", d.failover.active["vpn1"])
+	require.Len(t, d.domainWake, 1, "DNS failover switch must wake domain scheduler")
+	<-d.domainWake
+
+	// If the old in-flight lookup fails AFTER the failover switch, it must not
+	// re-impose failure backoff and must wake the scheduler for immediate retry.
+	d.commitScheduledDomainForRoute(gen, oldRouteGen, inFlightRes, nil, "DNS: SERVFAIL", now.Add(time.Second))
+	require.Len(t, d.domainWake, 1, "stale in-flight failure should wake scheduler to retry on new outbound")
+	<-d.domainWake
+
+	routeGen = d.domainDNSRouteGen.Load()
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["failing.test"].ConsecutiveFailures, "stale in-flight failure must not re-impose backoff")
+	sched.syncDNSRouteGen(meta, routeGen)
+	queue := domainRefreshQueueFor([]string{"failing.test", "healthy.test"}, meta, nil, now, sched.retryDueNow)
+	require.Equal(t, []string{"failing.test"}, queue, "failed domain must become due immediately after DNS failover switch")
+
+	// Once dispatched on the new outbound, a new failure resumes normal floor backoff (30s).
+	delete(sched.retryDueNow, "failing.test")
+	newRouteGen := d.domainDNSRouteGen.Load()
+	newRes, ok := d.domains.Reserve("failing.test", false)
+	require.True(t, ok)
+	afterSwitch := now.Add(2 * time.Second)
+	d.commitScheduledDomainForRoute(gen, newRouteGen, newRes, nil, "DNS: SERVFAIL", afterSwitch)
+	routeGen = d.domainDNSRouteGen.Load()
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Equal(t, 1, meta["failing.test"].ConsecutiveFailures)
+	sched.syncDNSRouteGen(meta, routeGen)
+	require.Equal(t, afterSwitch.Add(domainRetryFloor), domainRefreshAtFor("failing.test", meta["failing.test"], sched.retryDueNow))
+
+	// DNS recovery switch path (switchDNSRecoveryLocked) also resets backoff and wakes the scheduler.
+	later := now.Add(10 * time.Minute)
+	d.failover.active["vpn1"] = "vpn1"
+	require.True(t, d.eng.Select("sel-vpn1", "vpn1"))
+	seedBackoff(later)
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Equal(t, 6, meta["failing.test"].ConsecutiveFailures)
+
+	results := map[string]probeResult{
+		"vpn1": {recovery: recoveryFailed},
+		"vpn2": {recovery: recoveryReached},
+	}
+	d.mu.Lock()
+	d.switchDNSRecoveryLocked(results, later)
+	d.switchDNSRecoveryLocked(results, later.Add(2*time.Second))
+	d.mu.Unlock()
+	require.Equal(t, "vpn2", d.failover.active["vpn1"])
+	require.Len(t, d.domainWake, 1, "DNS recovery switch must wake domain scheduler")
+	<-d.domainWake
+
+	routeGen = d.domainDNSRouteGen.Load()
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["failing.test"].ConsecutiveFailures)
+	sched.syncDNSRouteGen(meta, routeGen)
+	queue = domainRefreshQueueFor([]string{"failing.test", "healthy.test"}, meta, nil, later.Add(2*time.Second), sched.retryDueNow)
+	require.Equal(t, []string{"failing.test"}, queue, "failed domain must become due immediately after DNS recovery switch")
+}
+
+func TestScheduleMetadataRouteGenRaceDoesNotSkipRetryReset(t *testing.T) {
+	now := time.Unix(7000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.domains = domaincache.New(func() time.Time { return now })
+	d.cfg = &model.Config{
+		DNS:    model.DNS{Route: "connection", Connection: "vpn1"},
+		Groups: []model.Group{{Name: "G1", Target: "direct", Entries: []string{"raced.test"}}},
+	}
+	d.live.Store(d.cfg)
+	sched := &domainScheduler{d: d, inflight: map[string]bool{}}
+
+	// 1. Scheduler reads routeGen before ScheduleMetadata while raced.test is still healthy.
+	d.domains.ObserveAt("raced.test", dnsAnswer("raced.test.", 600, "203.0.113.5"), "resolved", now)
+	staleGen := d.domainDNSRouteGen.Load()
+	staleMeta, _ := d.domains.ScheduleMetadata(nil)
+
+	// 2. Before syncDNSRouteGen runs (e.g., during flushIfDue), raced.test fails
+	// on the old outbound and failover bumps domainDNSRouteGen.
+	d.domains.SetErrorAt("raced.test", "DNS: SERVFAIL", now.Add(time.Second))
+	d.resetDomainRetryBackoff()
+	<-d.domainWake
+	require.Greater(t, d.domainDNSRouteGen.Load(), staleGen)
+
+	// 3. Passing the stale snapshot's generation to syncDNSRouteGen must NOT
+	// advance sched.dnsRouteGen to the new generation.
+	sched.syncDNSRouteGen(staleMeta, staleGen)
+	require.Equal(t, staleGen, sched.dnsRouteGen, "syncDNSRouteGen must not advance past snapshot's generation")
+	require.Empty(t, sched.retryDueNow)
+
+	// 4. Re-reading routeGen before ScheduleMetadata observes the new generation
+	// and marks raced.test immediately due.
+	freshGen := d.domainDNSRouteGen.Load()
+	freshMeta, _ := d.domains.ScheduleMetadata(nil)
+	sched.syncDNSRouteGen(freshMeta, freshGen)
+	require.Equal(t, freshGen, sched.dnsRouteGen)
+	queue := domainRefreshQueueFor([]string{"raced.test"}, freshMeta, nil, now.Add(time.Second), sched.retryDueNow)
+	require.Equal(t, []string{"raced.test"}, queue, "failed domain must become due immediately after re-reading ScheduleMetadata")
+}
+
+func TestStaleRouteGenDNSResultsDoNotImposeBackoff(t *testing.T) {
+	now := time.Unix(6000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.domains = domaincache.New(func() time.Time { return now })
+	d.cfg = &model.Config{
+		DNS: model.DNS{Route: "connection", Connection: "vpn1"},
+		Groups: []model.Group{
+			{Name: "G1", Target: "direct", Entries: []string{"zero-ttl.test", "manual.test"}},
+		},
+	}
+	d.live.Store(d.cfg)
+	d.resetDomainGeneration()
+	gen := d.domainGeneration.Load()
+
+	// 1. Scheduled lookup: a stale-routeGen response with TTL=0 (which
+	// domaincache rejects as non-cacheable) must NOT record a failure/backoff.
+	oldRouteGen := d.domainDNSRouteGen.Load()
+	res, ok := d.domains.Reserve("zero-ttl.test", false)
+	require.True(t, ok)
+
+	// Simulate failover switch incrementing domainDNSRouteGen.
+	d.resetDomainRetryBackoff()
+	<-d.domainWake
+
+	zeroTTL := dnsAnswer("zero-ttl.test.", 0, "203.0.113.10")
+	d.commitScheduledDomainForRoute(gen, oldRouteGen, res, zeroTTL, "", now.Add(time.Second))
+	require.Len(t, d.domainWake, 1, "stale TTL=0 response should wake scheduler for retry")
+	<-d.domainWake
+
+	meta, _ := d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["zero-ttl.test"].ConsecutiveFailures, "stale TTL=0 response must not impose failure backoff")
+	require.False(t, meta["zero-ttl.test"].HadAddresses)
+
+	// Also verify owner-mismatch / CNAME-mismatch stale response does not impose backoff.
+	res2, ok := d.domains.Reserve("zero-ttl.test", false)
+	require.True(t, ok)
+	wrongOwner := dnsAnswer("other.test.", 60, "203.0.113.11")
+	d.commitScheduledDomainForRoute(gen, oldRouteGen, res2, wrongOwner, "", now.Add(2*time.Second))
+	require.Len(t, d.domainWake, 1)
+	<-d.domainWake
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["zero-ttl.test"].ConsecutiveFailures, "stale mismatched-owner response must not impose failure backoff")
+
+	// 2. Manual RefreshDomains(..., preview=false): a stale-routeGen failure
+	// finishing after failover switch must NOT record a failure/backoff.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := &dns.Server{
+		Net: "udp",
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			resp.Rcode = dns.RcodeServerFailure
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv.PacketConn = pc
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	d.cfg.DNS = model.DNS{
+		Route:      "direct",
+		Upstreams:  []string{"udp://" + pc.LocalAddr().String()},
+		Listen:     "127.0.0.1:0",
+		Connection: "vpn1",
+	}
+	d.live.Store(d.cfg)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.RefreshDomains(t.Context(), []string{"manual.test"}, false)
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-done:
+		require.FailNowf(t, "RefreshDomains returned before reaching upstream", "err=%v", err)
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "timed out waiting for RefreshDomains upstream query")
+	}
+	// Failover switch happens while manual RefreshDomains lookup is in flight.
+	d.resetDomainRetryBackoff()
+	<-d.domainWake
+	close(release)
+
+	require.NoError(t, <-done)
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["manual.test"].ConsecutiveFailures, "stale manual RefreshDomains failure must not impose backoff")
+	require.Empty(t, meta["manual.test"].Error, "stale manual RefreshDomains failure must not record error")
+}

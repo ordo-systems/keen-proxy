@@ -60,7 +60,7 @@ func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRol
 			d.log.Error("rollback also failed", "reason", logLine(reason))
 			details += "; rollback also failed: " + reason
 			rollbackRestore = journalRestoreFailure(rbErr)
-			if !errors.Is(rbErr, errInstallInterception) {
+			if !errors.Is(rbErr, errInstallInterception) && !errors.Is(rbErr, errPostCommitRouteCleanup) {
 				details += d.deferApplyRollbackLocked(rollback)
 			}
 			err = &ApplyRollbackError{cause: err, detachFailed: d.planDetachPending}

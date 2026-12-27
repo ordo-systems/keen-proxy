@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -170,13 +171,22 @@ func (d *Daemon) flushDomains() bool {
 	if !ok {
 		return false
 	}
+	dnsDir := d.dnsRuleSetDir()
+	now := time.Now()
 	d.domainMu.Lock()
-	needClean := d.domainError == "" && (wrote || d.domainCleanedCfg != d.cfg)
+	needClean := d.domainError == "" && (wrote || (d.domainCleanedCfg != d.cfg && (d.domainCleanRetryDir != dnsDir || !now.Before(d.domainCleanRetryAt))))
 	d.domainMu.Unlock()
 	if needClean {
 		if d.cleanDNSFilesLocked() {
 			d.domainMu.Lock()
 			d.domainCleanedCfg = d.cfg
+			d.domainCleanRetryDir = ""
+			d.domainCleanRetryAt = time.Time{}
+			d.domainMu.Unlock()
+		} else {
+			d.domainMu.Lock()
+			d.domainCleanRetryDir = dnsDir
+			d.domainCleanRetryAt = now.Add(domainCleanRetryCooldown)
 			d.domainMu.Unlock()
 		}
 	}
@@ -191,12 +201,27 @@ func (d *Daemon) writeDNSLocked() bool {
 	return ok
 }
 
+// domainPublishedFilesExistLocked reports whether every DNS rule-set file from
+// the previous publication still exists in a volatile DNSRuleSetDir. Requires domainMu.
+func (d *Daemon) domainPublishedFilesExistLocked(dnsDir string) bool {
+	if d.opt.DNSRuleSetDir == "" {
+		return true
+	}
+	for _, name := range d.domainPublishedFiles {
+		if _, err := os.Stat(filepath.Join(dnsDir, name)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Daemon) writeDNSFilesLocked() (ok, wrote bool) {
 	// Apply publishes before the live view advances, so follow d.cfg here.
 	rev, prom := d.domains.PublicationState()
 	localPtr := d.localDNS.Load()
+	dnsDir := d.dnsRuleSetDir()
 	d.domainMu.Lock()
-	if d.domainError == "" && d.domainPublishedCfg == d.cfg && d.domainPublishedLocal == localPtr && d.domainFingerprint != nil && d.domainPublished.Load() == rev {
+	if d.domainError == "" && d.domainPublishedCfg == d.cfg && d.domainPublishedLocal == localPtr && d.domainFingerprint != nil && d.domainPublished.Load() == rev && d.domainPublishedFilesExistLocked(dnsDir) {
 		d.domainMu.Unlock()
 		d.domains.AcknowledgePromotions(prom)
 		return true, false
@@ -208,7 +233,7 @@ func (d *Daemon) writeDNSFilesLocked() (ok, wrote bool) {
 	sets := compile.DNSRuleSets(d.cfg, recordsMap(view.records))
 	fingerprint, _ := json.Marshal(sets)
 	d.domainMu.Lock()
-	if bytes.Equal(fingerprint, d.domainFingerprint) && d.domainError == "" {
+	if bytes.Equal(fingerprint, d.domainFingerprint) && d.domainError == "" && d.domainPublishedFilesExistLocked(dnsDir) {
 		d.domainPublished.Store(view.revision)
 		d.domainPublishedCfg = d.cfg
 		d.domainPublishedLocal = localPtr
@@ -217,22 +242,29 @@ func (d *Daemon) writeDNSFilesLocked() (ok, wrote bool) {
 		return true, false
 	}
 	d.domainCleanedCfg = nil
-	dnsDir := d.dnsRuleSetDir()
-	if len(sets) > 0 || d.opt.DNSRuleSetDir != "" {
+	if len(sets) > 0 {
 		if err := os.MkdirAll(dnsDir, 0o755); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
 			return false, false
 		}
+	} else if d.opt.DNSRuleSetDir != "" {
+		// Best-effort creation when no DNS rule-sets are needed so legacy
+		// cleanup still sees a writable runtime directory without breaking
+		// configs that have zero active DNS groups.
+		_ = os.MkdirAll(dnsDir, 0o755)
 	}
+	publishedFiles := make([]string, 0, len(sets))
 	for name, raw := range sets {
 		if err := writeFile(dnsDir, name, raw, 0o644); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
 			return false, false
 		}
+		publishedFiles = append(publishedFiles, name)
 	}
 	d.domainFingerprint = fingerprint
+	d.domainPublishedFiles = publishedFiles
 	d.domainWritten = time.Now()
 	d.domainError = ""
 	d.domainPublished.Store(view.revision)
@@ -267,6 +299,9 @@ const (
 	// domainObservedWindow keeps a device-observed subdomain warm after its
 	// last observation even when the configuration only matches its parent.
 	domainObservedWindow = 10 * time.Minute
+	// domainCleanRetryCooldown rate-limits repeated cleanup retries and warnings
+	// when a volatile DNS rule-set directory is temporarily inaccessible.
+	domainCleanRetryCooldown = time.Minute
 )
 
 // runDomains renews due names in free resolver slots and rebuilds the DNS rule
@@ -323,6 +358,32 @@ type domainScheduler struct {
 	retriesInFlight int
 	lastAdmit       time.Time
 	nextReclaim     time.Time
+	dnsRouteGen     uint64
+	retryDueNow     map[string]struct{}
+}
+
+// syncDNSRouteGen notices DNS failover outbound switches and marks currently
+// failing entries due immediately without relying on wall-clock comparisons.
+// snapshotGen must have been read from domainDNSRouteGen before existing was
+// captured so a failover switch racing after ScheduleMetadata cannot advance
+// s.dnsRouteGen on a stale snapshot.
+func (s *domainScheduler) syncDNSRouteGen(existing map[string]domaincache.ScheduleEntry, snapshotGen uint64) {
+	if snapshotGen != s.dnsRouteGen {
+		s.dnsRouteGen = snapshotGen
+		if s.retryDueNow == nil {
+			s.retryDueNow = make(map[string]struct{})
+		}
+		for name, r := range existing {
+			if domainRefreshRetry(r) {
+				s.retryDueNow[name] = struct{}{}
+			}
+		}
+	}
+	for name := range s.retryDueNow {
+		if r, ok := existing[name]; !ok || !domainRefreshRetry(r) {
+			delete(s.retryDueNow, name)
+		}
+	}
 }
 
 func (s *domainScheduler) stop() {
@@ -385,7 +446,9 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 	idx := s.d.domainIndexFor(cfg)
 	var existing map[string]domaincache.ScheduleEntry
 	var deadlines domaincache.Deadlines
+	var routeGen uint64
 	if freeBefore > 0 {
+		routeGen = s.d.domainDNSRouteGen.Load()
 		existing, deadlines = s.d.domains.ScheduleMetadata(idx.match)
 	} else {
 		deadlines = s.d.domains.DeadlineMetadata(idx.match)
@@ -400,12 +463,13 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 		return wait
 	}
 	if freeBefore == 0 {
+		routeGen = s.d.domainDNSRouteGen.Load()
 		existing, _ = s.d.domains.ScheduleMetadata(idx.match)
 	}
-	return s.scheduleRefreshes(ctx, idx, existing, free, wait)
+	return s.scheduleRefreshes(ctx, idx, existing, routeGen, free, wait)
 }
 
-func (s *domainScheduler) scheduleRefreshes(ctx context.Context, idx *domainConfigIndex, existing map[string]domaincache.ScheduleEntry, free int, wait time.Duration) time.Duration {
+func (s *domainScheduler) scheduleRefreshes(ctx context.Context, idx *domainConfigIndex, existing map[string]domaincache.ScheduleEntry, routeGen uint64, free int, wait time.Duration) time.Duration {
 	now := time.Now()
 	names := refreshScheduleNames(idx, existing, now)
 	if s.shouldReclaim(names, existing, now) {
@@ -414,6 +478,7 @@ func (s *domainScheduler) scheduleRefreshes(ctx context.Context, idx *domainConf
 		}
 		s.nextReclaim = time.Now().Add(domainFlushInterval)
 		var deadlines domaincache.Deadlines
+		routeGen = s.d.domainDNSRouteGen.Load()
 		existing, deadlines = s.d.domains.ScheduleMetadata(idx.match)
 		s.publication.openingAt, s.publication.openingUntil = deadlines.OpeningAt, deadlines.OpeningUntil
 		now = time.Now()
@@ -421,13 +486,20 @@ func (s *domainScheduler) scheduleRefreshes(ctx context.Context, idx *domainConf
 			wait = max(0, min(wait, time.Until(at)))
 		}
 	}
+	if s.d.domainDNSRouteGen.Load() != routeGen {
+		routeGen = s.d.domainDNSRouteGen.Load()
+		existing, _ = s.d.domains.ScheduleMetadata(idx.match)
+		now = time.Now()
+		names = refreshScheduleNames(idx, existing, now)
+	}
 
+	s.syncDNSRouteGen(existing, routeGen)
 	s.dispatch(ctx, names, existing, free, now)
 	for _, name := range names {
 		if _, busy := s.inflight[name]; busy {
 			continue
 		}
-		if at := domainRefreshAt(existing[name]); at.After(now) {
+		if at := domainRefreshAtFor(name, existing[name], s.retryDueNow); at.After(now) {
 			wait = min(wait, at.Sub(now))
 		}
 	}
@@ -454,7 +526,7 @@ func (s *domainScheduler) shouldReclaim(names []string, existing map[string]doma
 // renewals and at most one paced replacement probe.
 func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing map[string]domaincache.ScheduleEntry, free int, now time.Time) {
 	d := s.d
-	queue := domainRefreshQueue(names, existing, s.inflight, now)
+	queue := domainRefreshQueueFor(names, existing, s.inflight, now, s.retryDueNow)
 	var picked []string
 	var probed bool
 	retryRunning := s.retriesInFlight > 0
@@ -482,6 +554,8 @@ func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing
 		if res.TakesSlot() {
 			s.lastAdmit = now
 		}
+		routeGen := d.domainDNSRouteGen.Load()
+		delete(s.retryDueNow, name)
 		qctx, cancel := domainQueryContext(ctx, gen, core)
 		retry := domainRefreshRetry(existing[name])
 		s.inflight[name] = retry
@@ -508,7 +582,7 @@ func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing
 				return
 			}
 			msg, errText, receivedAt := queryDomain(qctx, resolver, name)
-			d.commitScheduledDomain(gen, res, msg, errText, receivedAt)
+			d.commitScheduledDomainForRoute(gen, routeGen, res, msg, errText, receivedAt)
 		}()
 	}
 }
@@ -713,8 +787,34 @@ func pickSaturatedRefreshes(due []string, existing map[string]domaincache.Schedu
 	return picked, false
 }
 
+// resetDNSRetryBackoffIfTargetLocked clears accumulated retry backoff and wakes
+// the domain scheduler when a failover switch changes the active outbound for
+// DNS-over-connection.
+func (d *Daemon) resetDNSRetryBackoffIfTargetLocked(connID string) {
+	if d.cfg == nil || d.cfg.DNS.Route != "connection" || d.cfg.DNS.Connection != connID {
+		return
+	}
+	d.resetDomainRetryBackoff()
+}
+
+// resetDomainRetryBackoff clears accumulated failure counts in the domain
+// cache, advances the monotonic DNS route generation so currently failing
+// entries become immediately due and stale in-flight failures are ignored, and
+// wakes the scheduler.
+func (d *Daemon) resetDomainRetryBackoff() {
+	if d.domains != nil {
+		d.domains.ResetBackoff()
+	}
+	d.domainDNSRouteGen.Add(1)
+	d.wakeDomains()
+}
+
 // domainRefreshQueue orders due renewals by expiry, ahead of ordinary retries.
 func domainRefreshQueue(names []string, existing map[string]domaincache.ScheduleEntry, inflight map[string]bool, now time.Time) []string {
+	return domainRefreshQueueFor(names, existing, inflight, now, nil)
+}
+
+func domainRefreshQueueFor(names []string, existing map[string]domaincache.ScheduleEntry, inflight map[string]bool, now time.Time, dueNow map[string]struct{}) []string {
 	type dueName struct {
 		name  string
 		at    time.Time
@@ -726,13 +826,13 @@ func domainRefreshQueue(names []string, existing map[string]domaincache.Schedule
 			continue
 		}
 		r := existing[name]
-		if !domainRefreshDue(r, now) {
+		if !domainRefreshDueFor(name, r, now, dueNow) {
 			continue
 		}
 		retry := domainRefreshRetry(r)
 		at := r.AnswerExpiresAt
 		if retry {
-			at = domainRefreshAt(r)
+			at = domainRefreshAtFor(name, r, dueNow)
 		}
 		if at.IsZero() {
 			at = now // no attempt history: due, but without historical priority
@@ -776,8 +876,15 @@ func domainRetryDelay(failures int) time.Duration {
 // addresses remain routable. A known positive answer uses the latest answer's
 // renewal deadline; a missing or zero deadline means the name is due now.
 func domainRefreshAt(r domaincache.ScheduleEntry) time.Time {
+	return domainRefreshAtFor("", r, nil)
+}
+
+func domainRefreshAtFor(name string, r domaincache.ScheduleEntry, dueNow map[string]struct{}) time.Time {
 	if r.Error != "" || !r.HadAddresses {
 		if r.AttemptedAt.IsZero() {
+			return time.Time{}
+		}
+		if _, due := dueNow[name]; due {
 			return time.Time{}
 		}
 		return r.AttemptedAt.Add(domainRetryDelay(r.ConsecutiveFailures))
@@ -787,7 +894,11 @@ func domainRefreshAt(r domaincache.ScheduleEntry) time.Time {
 
 // domainRefreshDue reports whether a name has reached its renewal deadline.
 func domainRefreshDue(r domaincache.ScheduleEntry, now time.Time) bool {
-	return !now.Before(domainRefreshAt(r))
+	return domainRefreshDueFor("", r, now, nil)
+}
+
+func domainRefreshDueFor(name string, r domaincache.ScheduleEntry, now time.Time, dueNow map[string]struct{}) bool {
+	return !now.Before(domainRefreshAtFor(name, r, dueNow))
 }
 
 // pickDomainRefreshes limits a dispatch wave to free slots and keeps one slot for

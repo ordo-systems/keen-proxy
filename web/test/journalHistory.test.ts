@@ -773,6 +773,41 @@ test('the device filter learns addresses and names from the stream, including fi
   assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Tablet', 'Phone'], '192.0.2.11': ['Early'] })
 })
 
+test('client facets merge only SSE events received during the active page load', async () => {
+  const journal = setup('routes')
+  const initial = journal.load()
+  journal.receive({ ...entry(3), client: '192.0.2.11:1', client_name: 'During' }, true)
+  journal.requests[0]!.respond({ ...page([2]), facets: { client: ['192.0.2.10'] }, client_names: { '192.0.2.10': ['Server'] } })
+  await initial
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10', '192.0.2.11'])
+  assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Server'], '192.0.2.11': ['During'] })
+
+  journal.receive({ ...entry(4), client: '192.0.2.12:1', client_name: 'Between' }, true)
+  const refresh = journal.load()
+  journal.requests[1]!.respond({ ...page([2]), facets: { client: ['192.0.2.10'] }, client_names: { '192.0.2.10': ['Server'] } })
+  await refresh
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10'])
+  assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Server'] })
+})
+
+test('client notes from a failed load do not leak into the next page', async () => {
+  const journal = setup('routes')
+  const initial = journal.load()
+  journal.requests[0]!.respond({ ...page([10]), facets: { client: ['192.0.2.10'] }, client_names: { '192.0.2.10': ['Server'] } })
+  await initial
+
+  const failed = journal.load()
+  journal.receive({ ...entry(11), client: '192.0.2.11:1', client_name: 'FailedLoad' }, true)
+  journal.requests[1]!.reject(new Error('request failed'))
+  await failed
+
+  const retry = journal.load()
+  journal.requests[2]!.respond({ ...page([10]), facets: { client: ['192.0.2.10'] }, client_names: { '192.0.2.10': ['Server'] } })
+  await retry
+  assert.deepEqual(journal.facets.value.client, ['192.0.2.10'])
+  assert.deepEqual(journal.clientNames.value, { '192.0.2.10': ['Server'] })
+})
+
 test('an older page does not drop filter names the stream delivered while it loaded', async () => {
   const journal = setup('routes')
   const initial = journal.load()

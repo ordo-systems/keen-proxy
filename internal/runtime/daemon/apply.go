@@ -499,6 +499,12 @@ func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Conf
 				err = errors.Join(err, atConfigStage(detachErr, "detach stale native interception"))
 			}
 		}
+	case errors.Is(err, errPostCommitRouteCleanup):
+		// Interception rules and dependencies are already installed; only
+		// post-commit policy route cleanup needs a watchdog retry.
+		if !d.fakeIPWithoutIngress() {
+			d.dnsAdmission.Resume()
+		}
 	case err != nil:
 		d.neighbors = neighbors
 	case !d.fakeIPWithoutIngress():

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
@@ -61,6 +62,11 @@ func (d *Daemon) watch(ctx context.Context) {
 			d.log.Error("retry previous configuration", "reason", configFailureReason(err))
 		}
 		return
+	}
+	if d.plan.Mode != model.InterceptTProxy && d.routeReleasePending {
+		if err := d.removeRouteLocked(); err != nil {
+			d.log.Warn("retry residual TPROXY route cleanup", "err", err)
+		}
 	}
 	topo, ok := d.refreshTopologyLocked(ctx)
 	if !ok {

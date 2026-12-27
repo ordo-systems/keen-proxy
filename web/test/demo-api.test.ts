@@ -18,6 +18,15 @@ test('demo status exposes its synthetic router timezone', async () => {
   assert.equal(status.router_utc_offset_minutes, 0)
 })
 
+test('demo accepts loopback redirect and rejects loopback TPROXY', async () => {
+  const draft = structuredClone(await api.config())
+  draft.lan.interface = 'lo'
+  draft.intercept.mode = 'redirect'
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  draft.intercept.mode = 'tproxy'
+  await assert.rejects(api.validateConfig(draft), /lan\.interface:.*intercept\.mode tproxy/)
+})
+
 test('demo validates and applies Direct sources for each family without changing routing policy', async () => {
   const saved = await api.config()
   const draft = structuredClone(saved)

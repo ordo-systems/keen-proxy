@@ -333,7 +333,7 @@ func (d *Daemon) installTopologyPlanLocked(ctx context.Context, topo topology.To
 	d.dependenciesPending = false
 	previousPlan, previousTopology := d.plan, d.topology
 	d.plan, d.topology = plan, topo
-	if err := d.installFirewall(ctx); err != nil {
+	if err := d.installFirewallWithPrevious(ctx, previousPlan); err != nil {
 		if ndmsChanged {
 			// A firewall-only retry must not promote the rejected overlay.
 			d.neighbors, d.plan, d.topology = previousNeighbors, previousPlan, previousTopology

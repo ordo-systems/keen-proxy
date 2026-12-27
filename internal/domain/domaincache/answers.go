@@ -108,6 +108,17 @@ func RouteAddresses(name string, m *dns.Msg, receivedAt, now time.Time) (address
 	return addresses, cacheable, false
 }
 
+// AnswerHasAddresses reports whether m contains at least one cacheable IPv4
+// answer for name under the same CNAME-chain, owner, and non-zero TTL rules
+// used by Observe and CommitAttempt.
+func AnswerHasAddresses(name string, m *dns.Msg) bool {
+	if m == nil || m.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	r := answerRecord(Normalize(name), m, "resolved", time.Time{}, time.Time{})
+	return r.Error == "" && r.HadAddresses
+}
+
 // answerRecord parses one successful reply into a detached attempt record. A
 // zero-TTL link or terminal A stays transaction-only and is never cached.
 func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.Time) Record {

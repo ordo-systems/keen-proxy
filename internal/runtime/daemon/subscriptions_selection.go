@@ -71,6 +71,7 @@ func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
 			continue
 		}
 		d.failover.setActiveLocked(sc.ID, next)
+		d.resetDNSRetryBackoffIfTargetLocked(sc.ID)
 		d.log.Info("subscription switched server", "subscription", sc.ID, "from", cur, "to", next)
 		d.audit("subscription", "Subscription server selected", sc.ID, "ok",
 			fmt.Sprintf("«%s» now routes via «%s»", d.subscriptionName(sc.ID), d.connName(next)))

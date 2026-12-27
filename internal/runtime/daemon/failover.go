@@ -109,6 +109,7 @@ func (d *Daemon) switchLocked(now time.Time) {
 			continue
 		}
 		d.failover.commitChainSelectionLocked(fc.ID, next)
+		d.resetDNSRetryBackoffIfTargetLocked(fc.ID)
 		d.reportFailoverSwitchLocked(fc, cur, next, now)
 	}
 	d.switchSubscriptionsLocked(now)

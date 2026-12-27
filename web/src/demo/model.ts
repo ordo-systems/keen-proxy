@@ -131,7 +131,7 @@ function validateDNSUpstreams(dns: Config['dns'], scopedDNSListen?: string) {
   }
 }
 
-function validateIngress({ lan, dns, networks, clients }: Config) {
+function validateIngress({ lan, dns, networks, clients, intercept }: Config) {
   const primary = lan.interface == null || lan.interface === '' ? 'br0' : lan.interface
   const listen = dns.listen == null || dns.listen === '' ? '0.0.0.0:5354' : dns.listen
   const additional = lan.additional_interfaces ?? []
@@ -152,6 +152,9 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
   additionalWANs.forEach((name, index) => checkWAN(`lan.additional_wans[${index}]`, name))
 
   const seen = new Set<string>()
+  if (primary === 'lo' && intercept.mode === 'tproxy' && additional.length === 0) {
+    throw new Error('lan.interface: loopback cannot be used with intercept.mode tproxy')
+  }
   function check(field: string, name: string) {
     if (typeof name !== 'string' || !validInterfaceName(name)) {
       throw new Error(`${field}: expected one interface name (use lan.additional_interfaces for more)`)

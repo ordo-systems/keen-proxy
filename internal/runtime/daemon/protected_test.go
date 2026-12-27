@@ -22,6 +22,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
@@ -401,15 +402,37 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			wantOps: "release acquire write", wantState: "owned ready", published: true,
 			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-work"}}},
 		{name: "native exclusion of an ingress reconciles without detaching", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
-			wantOps: "reconcile check-route write verify", wantState: "owned ready", published: true, wantLease: oldRoute},
+			wantOps: "reconcile check-route write verify reconcile", wantState: "owned ready", published: true, wantLease: oldRoute},
 		{name: "legacy exclusion of an ingress reconciles without releasing", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
-			wantOps: "reconcile write", wantState: "owned ready", published: true, wantLease: oldRoute},
+			wantOps: "reconcile write reconcile", wantState: "owned ready", published: true, wantLease: oldRoute},
+		{name: "native additive ingress reconciles once before install", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, reconcilable: true, ingress: []string{"br-work"},
+			wantOps: "reconcile check-route write verify", wantState: "owned ready", published: true,
+			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-work"}}},
+		{name: "legacy additive ingress reconciles once before install", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, reconcilable: true, ingress: []string{"br-work"},
+			wantOps: "reconcile write", wantState: "owned ready", published: true,
+			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-work"}}},
+		{name: "native exclusion keeps union lease when firewall write fails", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
+			fail: "write", cause: rejected, sentinel: errInstallInterception, reason: "interception rules", lastError: "apply_failed",
+			wantOps: "reconcile check-route write", wantState: "owned pending", published: true,
+			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-guest"}}},
+		{name: "native exclusion keeps union lease when firewall verify fails", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
+			fail: "verify", sentinel: errInstallInterception, reason: "interception rules", lastError: "verify_failed",
+			wantOps: "reconcile check-route write verify", wantState: "owned pending", published: true,
+			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-guest"}}},
 		{name: "reconcilable lease is still replaced for another table", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, reconcilable: true, table: 102,
 			wantOps: "remove release acquire check-route write verify", wantState: "owned ready", published: true, wantLease: newRoute},
 		{name: "failed legacy rule retirement does not publish candidate", backend: legacy, mode: tproxy, noIngress: true,
 			fail: "retire", cause: rejected, sentinel: errPolicyRouteAcquisition, reason: "acquire TPROXY policy route", wantOps: "retire"},
-		{name: "legacy loss of all ingress releases its lease", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, noIngress: true,
-			wantOps: "release retire retire write", wantState: "owned ready", published: true},
+		{name: "legacy loss of all ingress releases its lease after firewall write", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, noIngress: true,
+			wantOps: "write release retire", wantState: "owned ready", published: true},
+		{name: "legacy loss of all ingress keeps lease when firewall write fails", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, noIngress: true,
+			fail: "write", cause: rejected, sentinel: errInstallInterception, reason: "interception rules: iptables-restore failed", lastError: "apply_failed",
+			wantOps: "write cleanup flush", wantState: "pending", published: true, wantLease: oldRoute},
+		{name: "native loss of all ingress releases its lease after firewall verify", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, noIngress: true,
+			wantOps: "write verify release retire", wantState: "owned ready", published: true},
+		{name: "native loss of all ingress keeps lease when firewall write fails", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, noIngress: true,
+			fail: "write", cause: rejected, sentinel: errInstallInterception, reason: "interception rules", lastError: "apply_failed",
+			wantOps: "write", wantState: "owned pending", published: true, wantLease: oldRoute},
 		{name: "legacy tproxy without ingress acquires nothing", backend: legacy, mode: tproxy, noIngress: true,
 			wantOps: "retire retire write", wantState: "owned ready", published: true},
 		{name: "native refresh without owned lease does not detach", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, table: 102,
@@ -628,7 +651,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 						return nil
 					case name == "fake-iptables" && slices.Contains(args, "-D"):
 						checkCleanupContext(callCtx)
-						if tt.noIngress {
+						if tt.fakeIP && tt.noIngress {
 							assert.NotContains(t, args, netfilter.ChainQUIC, "FakeIP cleanup removed the pool guard jump")
 						}
 						if !removing {
@@ -676,6 +699,19 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 							return nil, err
 						}
 						hooks := nftLifecycleInstalled
+						base := `{"rule":{"family":"ip","table":"keenproxy","chain":"dns","handle":5,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":53}},{"redirect":{"port":1053}}]}}`
+						switch {
+						case len(next.Interfaces) == 0:
+							hooks = strings.Replace(hooks, ",\n  "+base, "", 1)
+						case len(next.Interfaces) > 1:
+							var rules []string
+							for i, iface := range next.Interfaces {
+								r := strings.Replace(base, `"handle":5`, fmt.Sprintf(`"handle":%d`, 5+i), 1)
+								r = strings.Replace(r, `"right":"br-lan"`, fmt.Sprintf(`"right":%q`, iface), 1)
+								rules = append(rules, r)
+							}
+							hooks = strings.Replace(hooks, base, strings.Join(rules, ",\n  "), 1)
+						}
 						if tt.mode == tproxy {
 							hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
 						}
@@ -768,15 +804,517 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			assert.Equal(t, tt.wantState, strings.Join(state, " "), "firewall state")
 			assert.Equal(t, tt.lastError, d.firewallRun.lastError, "firewall diagnostic")
 			var wantPhases []string
+			firewallAdded := false
 			for _, op := range strings.Fields(tt.wantOps) {
-				if op == "acquire" || op == "reconcile" {
+				switch op {
+				case "acquire", "reconcile":
 					wantPhases = append(wantPhases, "TPROXY policy route", "TPROXY policy route")
+				case "write":
+					if tt.published && !firewallAdded {
+						wantPhases = append(wantPhases, "firewall", "firewall")
+						firewallAdded = true
+					}
 				}
 			}
-			if tt.published {
+			if tt.published && !firewallAdded {
 				wantPhases = append(wantPhases, "firewall", "firewall")
 			}
 			assertProtectedInterceptionTiming(t, logs.Bytes(), wantPhases, tt.fail == "acquire", !strings.Contains(tt.wantState, "ready"))
+		})
+	}
+}
+
+func TestCommitProtectedInterceptionTwoPhaseReconcile(t *testing.T) {
+	const (
+		nft    = model.FirewallBackendNFTables
+		legacy = model.FirewallBackendIPTables
+		tproxy = model.InterceptTProxy
+		mark   = uint32(0x2000)
+		table  = 101
+	)
+	rejected := errors.New("synthetic firewall write failure")
+
+	cases := []struct {
+		name           string
+		backend        string
+		initialIngress []string
+		nextIngress    []string
+		failWrite      bool
+		wantSteps      []string
+		wantReconciles [][]string
+		wantFinalLease []string
+	}{
+		{
+			name:           "native shrink reconciles union before firewall and prunes after",
+			backend:        nft,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			wantSteps:      []string{"reconcile", "write", "reconcile"},
+			wantReconciles: [][]string{{"br0", "br1"}, {"br0"}},
+			wantFinalLease: []string{"br0"},
+		},
+		{
+			name:           "legacy shrink reconciles union before firewall and prunes after",
+			backend:        legacy,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			wantSteps:      []string{"reconcile", "write", "reconcile"},
+			wantReconciles: [][]string{{"br0", "br1"}, {"br0"}},
+			wantFinalLease: []string{"br0"},
+		},
+		{
+			name:           "native shrink and add reconciles union first then prunes dropped interface",
+			backend:        nft,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0", "br2"},
+			wantSteps:      []string{"reconcile", "write", "reconcile"},
+			wantReconciles: [][]string{{"br0", "br2", "br1"}, {"br0", "br2"}},
+			wantFinalLease: []string{"br0", "br2"},
+		},
+		{
+			name:           "native failed firewall install during shrink does not prune br1",
+			backend:        nft,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			failWrite:      true,
+			wantSteps:      []string{"reconcile", "write"},
+			wantReconciles: [][]string{{"br0", "br1"}},
+			wantFinalLease: []string{"br0", "br1"},
+		},
+		{
+			name:           "legacy failed firewall install during shrink does not prune br1",
+			backend:        legacy,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			failWrite:      true,
+			wantSteps:      []string{"reconcile", "write"},
+			wantReconciles: [][]string{{"br0", "br1"}},
+			wantFinalLease: []string{"br0", "br1"},
+		},
+		{
+			name:           "purely additive ingress performs single reconcile before install",
+			backend:        nft,
+			initialIngress: []string{"br0"},
+			nextIngress:    []string{"br0", "br1"},
+			wantSteps:      []string{"reconcile", "write"},
+			wantReconciles: [][]string{{"br0", "br1"}},
+			wantFinalLease: []string{"br0", "br1"},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Config{
+				LAN:       model.LAN{Interface: tt.nextIngress[0], AdditionalInterfaces: tt.nextIngress[1:]},
+				Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+			}
+			prior := netfilter.Plan{Backend: tt.backend, Mode: tproxy, FWMark: mark, Interfaces: tt.initialIngress, DNSPort: 5353}
+			next := netfilter.Plan{Backend: tt.backend, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: tt.nextIngress}
+
+			held := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: append([]string(nil), tt.initialIngress...)}
+			d := &Daemon{
+				cfg: cfg,
+				interceptionRuntime: interceptionRuntime{
+					plan:             prior,
+					planOn:           true,
+					ingressInstalled: true,
+					route:            held,
+					routeLease:       &netfilter.TProxyRouteLease{},
+					routeRelease:     func() error { t.Fatal("unexpected route release"); return nil },
+				},
+			}
+
+			var steps []string
+			var reconciles [][]string
+			d.reconcileTProxyRoute = func(lease *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				assert.Same(t, d.routeLease, lease)
+				steps = append(steps, "reconcile")
+				reconciles = append(reconciles, append([]string(nil), route.Interfaces...))
+				held = route
+				return nil
+			}
+			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
+				return held.Equal(route), nil
+			}
+
+			runner := firewallPlanRunner{
+				run: func(_ context.Context, input, name string, args ...string) error {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-c", "-f", "-"}):
+						return nil
+					case name == "nft" && slices.Equal(args, []string{"-f", "-"}):
+						steps = append(steps, "write")
+						// Before firewall replacement completes, dropped interfaces must still be routed.
+						for _, iface := range tt.initialIngress {
+							assert.Contains(t, held.Interfaces, iface, "dropped interface %q pruned before firewall install", iface)
+						}
+						if tt.failWrite {
+							return rejected
+						}
+						return nil
+					case name == "fake-restore":
+						steps = append(steps, "write")
+						for _, iface := range tt.initialIngress {
+							assert.Contains(t, held.Interfaces, iface, "dropped interface %q pruned before firewall install", iface)
+						}
+						if tt.failWrite {
+							return rejected
+						}
+						return nil
+					case name == "fake-iptables":
+						if slices.Contains(args, "-D") {
+							return &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
+						}
+						return nil
+					default:
+						return fmt.Errorf("unexpected command %s %v", name, args)
+					}
+				},
+				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "list", "tables"}):
+						return []byte(`{"nftables":[{"table":{"family":"inet","name":"fw4","handle":1}},{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}]}`), nil
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "-s", "list", "table", "ip", "keenproxy"}):
+						hooks := nftLifecycleInstalled
+						base := `{"rule":{"family":"ip","table":"keenproxy","chain":"dns","handle":5,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":53}},{"redirect":{"port":1053}}]}}`
+						var rules []string
+						for i, iface := range next.Interfaces {
+							r := strings.Replace(base, `"handle":5`, fmt.Sprintf(`"handle":%d`, 5+i), 1)
+							r = strings.Replace(r, `"right":"br-lan"`, fmt.Sprintf(`"right":%q`, iface), 1)
+							rules = append(rules, r)
+						}
+						hooks = strings.Replace(hooks, base, strings.Join(rules, ",\n  "), 1)
+						hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
+						return []byte(hooks), nil
+					default:
+						return nil, fmt.Errorf("unexpected output %s %v", name, args)
+					}
+				},
+			}
+			d.opt.Firewall = &netfilter.Firewall{Run: runner, IPTables: "fake-iptables", Restore: "fake-restore"}
+
+			d.mu.Lock()
+			err := d.commitProtectedInterceptionLocked(t.Context(), cfg, topology.Topology{}, next, startupTiming{})
+			d.mu.Unlock()
+
+			if tt.failWrite {
+				require.ErrorIs(t, err, rejected)
+				require.ErrorIs(t, err, errInstallInterception)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantSteps, steps, "reconcile/write ordering")
+			assert.Equal(t, tt.wantReconciles, reconciles, "reconcile targets")
+			assert.True(t, held.Equal(netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: tt.wantFinalLease}),
+				"final kernel lease %v != want %v", held.Interfaces, tt.wantFinalLease)
+			assert.True(t, d.route.Equal(netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: tt.wantFinalLease}),
+				"final daemon lease %v != want %v", d.route.Interfaces, tt.wantFinalLease)
+		})
+	}
+}
+
+func TestCommitProtectedInterceptionRollbackAfterPruneFailureKeepsUnion(t *testing.T) {
+	const (
+		nft    = model.FirewallBackendNFTables
+		tproxy = model.InterceptTProxy
+		mark   = uint32(0x2000)
+		table  = 101
+	)
+	pruneErr := errors.New("synthetic phase-2 prune failure")
+
+	cfgOld := &model.Config{
+		LAN:       model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+	}
+	cfgNew := &model.Config{
+		LAN:       model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br2"}},
+		Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+	}
+	planOld := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: []string{"br0", "br1"}}
+	planNew := netfilter.Plan{Backend: nft, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: []string{"br0", "br2"}}
+
+	held := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: []string{"br0", "br1"}}
+	d := &Daemon{
+		cfg: cfgOld,
+		interceptionRuntime: interceptionRuntime{
+			plan:             planOld,
+			planOn:           true,
+			ingressInstalled: true,
+			route:            held,
+			routeLease:       &netfilter.TProxyRouteLease{},
+			routeRelease:     func() error { t.Fatal("unexpected route release"); return nil },
+		},
+	}
+
+	activePlan := planNew
+	var steps []string
+	var reconciles [][]string
+	failSecondReconcile := true
+	reconcileCalls := 0
+	d.reconcileTProxyRoute = func(lease *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+		reconcileCalls++
+		steps = append(steps, "reconcile")
+		reconciles = append(reconciles, append([]string(nil), route.Interfaces...))
+		if failSecondReconcile && reconcileCalls == 2 {
+			return pruneErr
+		}
+		held = route
+		return nil
+	}
+	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
+		return held.Equal(route), nil
+	}
+
+	runner := firewallPlanRunner{
+		run: func(_ context.Context, input, name string, args ...string) error {
+			switch {
+			case name == "nft" && slices.Equal(args, []string{"-c", "-f", "-"}):
+				return nil
+			case name == "nft" && slices.Equal(args, []string{"-f", "-"}):
+				steps = append(steps, "write")
+				// During rollback, br2 (from the installed planNew) must still be routed!
+				if slices.Equal(activePlan.Interfaces, planOld.Interfaces) {
+					assert.Contains(t, held.Interfaces, "br2", "rollback dropped active br2 before restoring old firewall")
+				}
+				return nil
+			default:
+				return fmt.Errorf("unexpected command %s %v", name, args)
+			}
+		},
+		capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			switch {
+			case name == "nft" && slices.Equal(args, []string{"-j", "-a", "list", "tables"}):
+				return []byte(`{"nftables":[{"table":{"family":"inet","name":"fw4","handle":1}},{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}]}`), nil
+			case name == "nft" && slices.Equal(args, []string{"-j", "-a", "-s", "list", "table", "ip", "keenproxy"}):
+				hooks := nftLifecycleInstalled
+				base := `{"rule":{"family":"ip","table":"keenproxy","chain":"dns","handle":5,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":53}},{"redirect":{"port":1053}}]}}`
+				var rules []string
+				for i, iface := range activePlan.Interfaces {
+					r := strings.Replace(base, `"handle":5`, fmt.Sprintf(`"handle":%d`, 5+i), 1)
+					r = strings.Replace(r, `"right":"br-lan"`, fmt.Sprintf(`"right":%q`, iface), 1)
+					rules = append(rules, r)
+				}
+				hooks = strings.Replace(hooks, base, strings.Join(rules, ",\n  "), 1)
+				hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
+				return []byte(hooks), nil
+			default:
+				return nil, fmt.Errorf("unexpected output %s %v", name, args)
+			}
+		},
+	}
+	d.opt.Firewall = &netfilter.Firewall{Run: runner, IPTables: "fake-iptables", Restore: "fake-restore"}
+
+	// Step 1: Apply {br0, br2}; phase-2 prune fails and clears d.route.Interfaces.
+	d.mu.Lock()
+	err := d.commitProtectedInterceptionLocked(t.Context(), cfgNew, topology.Topology{}, planNew, startupTiming{})
+	d.mu.Unlock()
+	require.ErrorIs(t, err, pruneErr)
+	require.Nil(t, d.route.Interfaces, "failed reconcile clears d.route.Interfaces")
+	require.Equal(t, []string{"br0", "br2"}, d.plan.Interfaces, "new firewall plan is active")
+
+	// Step 2: Rollback to {br0, br1}; must still compute union {br0, br1, br2}
+	// from the active firewall plan before restoring {br0, br1}, then prune br2.
+	activePlan = planOld
+	steps = nil
+	reconciles = nil
+	d.mu.Lock()
+	err = d.commitProtectedInterceptionLocked(t.Context(), cfgOld, topology.Topology{}, planOld, startupTiming{})
+	d.mu.Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"reconcile", "write", "reconcile"}, steps)
+	assert.Equal(t, [][]string{{"br0", "br1", "br2"}, {"br0", "br1"}}, reconciles)
+	assert.True(t, d.route.Equal(netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: []string{"br0", "br1"}}))
+}
+
+func TestInstallTopologyPlanTwoPhaseTProxyRoute(t *testing.T) {
+	const (
+		nft    = model.FirewallBackendNFTables
+		legacy = model.FirewallBackendIPTables
+		tproxy = model.InterceptTProxy
+		mark   = uint32(0x2000)
+		table  = 101
+	)
+	rejected := errors.New("synthetic firewall write failure")
+
+	cases := []struct {
+		name           string
+		backend        string
+		initialIngress []string
+		nextIngress    []string
+		failWrite      bool
+		wantSteps      []string
+		wantFinalLease []string
+		wantReleased   bool
+	}{
+		{
+			name:           "native topology shrink keeps union until after verify then prunes",
+			backend:        nft,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			wantSteps:      []string{"write", "reconcile"},
+			wantFinalLease: []string{"br0"},
+		},
+		{
+			name:           "legacy topology shrink keeps union until after write then prunes",
+			backend:        legacy,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			wantSteps:      []string{"write", "reconcile"},
+			wantFinalLease: []string{"br0"},
+		},
+		{
+			name:           "native topology shrink write failure does not prune",
+			backend:        nft,
+			initialIngress: []string{"br0", "br1"},
+			nextIngress:    []string{"br0"},
+			failWrite:      true,
+			wantSteps:      []string{"write"},
+			wantFinalLease: []string{"br0", "br1"},
+		},
+		{
+			name:           "native topology empty ingress releases only after firewall verify",
+			backend:        nft,
+			initialIngress: []string{"br0"},
+			nextIngress:    nil,
+			wantSteps:      []string{"write", "release", "retire"},
+			wantReleased:   true,
+		},
+		{
+			name:           "legacy topology empty ingress releases only after firewall write",
+			backend:        legacy,
+			initialIngress: []string{"br0"},
+			nextIngress:    nil,
+			wantSteps:      []string{"write", "release", "retire"},
+			wantReleased:   true,
+		},
+		{
+			name:           "legacy topology empty ingress write failure keeps lease",
+			backend:        legacy,
+			initialIngress: []string{"br0"},
+			nextIngress:    nil,
+			failWrite:      true,
+			wantSteps:      []string{"write"},
+			wantFinalLease: []string{"br0"},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &model.Config{
+				LAN:       model.LAN{Interface: "br0"},
+				Intercept: model.Intercept{Mode: tproxy, FWMark: mark, RouteTable: table},
+			}
+			prior := netfilter.Plan{Backend: tt.backend, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: tt.initialIngress}
+			next := netfilter.Plan{Backend: tt.backend, Mode: tproxy, FWMark: mark, UDPPort: 19081, TCPPort: 19080, DNSPort: 1053, Interfaces: tt.nextIngress}
+
+			held := netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: append([]string(nil), tt.initialIngress...)}
+			released := false
+			var steps []string
+			d := &Daemon{
+				cfg: cfg,
+				log: slog.New(slog.DiscardHandler),
+				interceptionRuntime: interceptionRuntime{
+					plan:             prior,
+					planOn:           true,
+					ingressInstalled: true,
+					route:            held,
+					routeLease:       &netfilter.TProxyRouteLease{},
+					routeRelease: func() error {
+						steps = append(steps, "release")
+						released = true
+						held = netfilter.TProxyRoute{}
+						return nil
+					},
+				},
+			}
+			d.reconcileTProxyRoute = func(lease *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				steps = append(steps, "reconcile")
+				held = route
+				return nil
+			}
+			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
+				return held.Equal(route), nil
+			}
+			d.retireLegacyTProxyRoute = func(route netfilter.TProxyRoute) error {
+				steps = append(steps, "retire")
+				return nil
+			}
+
+			runner := firewallPlanRunner{
+				run: func(_ context.Context, input, name string, args ...string) error {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-c", "-f", "-"}):
+						return nil
+					case name == "nft" && slices.Equal(args, []string{"-f", "-"}):
+						if !strings.Contains(input, "table ip keenproxy {") {
+							return nil
+						}
+						steps = append(steps, "write")
+						assert.False(t, released, "route lease released before firewall write")
+						for _, iface := range tt.initialIngress {
+							assert.Contains(t, held.Interfaces, iface, "dropped interface %q pruned before firewall write", iface)
+						}
+						if tt.failWrite {
+							return rejected
+						}
+						return nil
+					case name == "fake-restore":
+						steps = append(steps, "write")
+						assert.False(t, released, "route lease released before firewall write")
+						for _, iface := range tt.initialIngress {
+							assert.Contains(t, held.Interfaces, iface, "dropped interface %q pruned before firewall write", iface)
+						}
+						if tt.failWrite {
+							return rejected
+						}
+						return nil
+					case name == "fake-iptables":
+						if slices.Contains(args, "-D") {
+							return &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
+						}
+						return nil
+					default:
+						return fmt.Errorf("unexpected command %s %v", name, args)
+					}
+				},
+				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
+					switch {
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "list", "tables"}):
+						return []byte(`{"nftables":[{"table":{"family":"inet","name":"fw4","handle":1}},{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}]}`), nil
+					case name == "nft" && slices.Equal(args, []string{"-j", "-a", "-s", "list", "table", "ip", "keenproxy"}):
+						hooks := nftLifecycleInstalled
+						base := `{"rule":{"family":"ip","table":"keenproxy","chain":"dns","handle":5,"expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"br-lan"}},{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":{"set":["tcp","udp"]}}},{"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":53}},{"redirect":{"port":1053}}]}}`
+						if len(next.Interfaces) == 0 {
+							hooks = strings.Replace(hooks, ",\n  "+base, "", 1)
+						} else {
+							var rules []string
+							for i, iface := range next.Interfaces {
+								r := strings.Replace(base, `"handle":5`, fmt.Sprintf(`"handle":%d`, 5+i), 1)
+								r = strings.Replace(r, `"right":"br-lan"`, fmt.Sprintf(`"right":%q`, iface), 1)
+								rules = append(rules, r)
+							}
+							hooks = strings.Replace(hooks, base, strings.Join(rules, ",\n  "), 1)
+						}
+						hooks = strings.TrimSuffix(hooks, "]}") + `,{"chain":{"family":"ip","table":"keenproxy","name":"udp_tproxy","type":"filter","hook":"prerouting","prio":-97,"policy":"accept","handle":11}}]}`
+						return []byte(hooks), nil
+					default:
+						return nil, fmt.Errorf("unexpected output %s %v", name, args)
+					}
+				},
+			}
+			d.opt.Firewall = &netfilter.Firewall{Run: runner, IPTables: "fake-iptables", Restore: "fake-restore"}
+
+			d.mu.Lock()
+			ok := d.installTopologyPlanLocked(t.Context(), topology.Topology{}, next, compile.ScopeGuardNone, devices.Neighbors{}, false)
+			d.mu.Unlock()
+
+			assert.Equal(t, !tt.failWrite, ok)
+			assert.Equal(t, tt.wantSteps, steps)
+			assert.Equal(t, tt.wantReleased, released)
+			if !tt.wantReleased {
+				assert.True(t, held.Equal(netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: tt.wantFinalLease}),
+					"final kernel lease %v != want %v", held.Interfaces, tt.wantFinalLease)
+			}
 		})
 	}
 }

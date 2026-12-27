@@ -184,8 +184,8 @@ Interface, name = Second:
 }
 
 // One aligned policy trace pins state resets across orphan fields, repeated
-// headers, truncated routes, connected LAN routes, and EOF; no route may bleed
-// destination, gateway, or interface refs into a later route.
+// headers, truncated routes, non-default static and connected routes, and EOF;
+// no route may bleed destination or interface refs into a later route.
 func TestParsePolicyEgressTrace(t *testing.T) {
 	const trace = `          interface: orphan
 policy, name = Policy0:
@@ -193,9 +193,13 @@ policy, name = Policy0:
             gateway: 198.51.100.1
           interface: orphan0
     route:
+        destination: ::/0
+            gateway: fe80::1
+          interface: first
+    route:
         destination: 203.0.113.0/24
             gateway: 198.51.100.1
-          interface: first
+          interface: staticgw
 policy, name = Policy0:
     route:
         destination: 0.0.0.0/0

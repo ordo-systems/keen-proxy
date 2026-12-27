@@ -60,11 +60,15 @@ Interface, name = Tunnel:
             gateway: 0.0.0.0
           interface: Guest
     route:
+        destination: 192.0.2.0/24
+            gateway: 10.1.30.10
+          interface: Guest
+    route:
         destination: 0.0.0.0/0
             gateway: 0.0.0.0
           interface: Policy
     route:
-        destination: 203.0.113.0/24
+        destination: 0.0.0.0/0
             gateway: 198.51.100.1
           interface: OtherISP
 `
@@ -105,6 +109,55 @@ func TestIssue264FirmwarePolicyOmissionDoesNotGrantIngress(t *testing.T) {
 `, addrs)
 	checkProtected(t, got, "eth3", "br0")
 	assert.Equal(t, wantLabels, got.Labels, "labels changed after new egress evidence")
+}
+
+// #325: KeeneticOS copies non-default static routes via a LAN gateway into
+// policy tables. Only default routes (0.0.0.0/0 and ::/0) identify policy
+// egress; non-default routes through a LAN segment must not exclude that LAN.
+func TestIssue325NonDefaultPolicyRouteViaGatewayDoesNotExcludeLAN(t *testing.T) {
+	const interfaces = `Interface, name = Home:
+             id: Bridge0
+    system-name: br0
+    description: Home network
+        address: 192.0.2.1
+Interface, name = Modem:
+             id: UsbQmi0
+    system-name: qmi_br0
+Interface, name = Tunnel:
+             id: Wireguard0
+    system-name: nwg0
+`
+	const policy = `policy, name = Policy0:
+    table: 4096
+    route:
+        destination: 0.0.0.0/0
+            gateway: 198.51.100.1
+          interface: UsbQmi0
+    route:
+        destination: 192.0.2.0/24
+            gateway: 0.0.0.0
+          interface: Bridge0
+    route:
+        destination: 198.51.100.0/24
+            gateway: 192.0.2.10
+          interface: Bridge0
+policy, name = Policy1:
+    table: 4098
+    route:
+        destination: ::/0
+            gateway: ::
+          interface: Wireguard0
+    route:
+        destination: 2001:db8:1::/48
+            gateway: fe80::10
+          interface: Bridge0
+`
+	links := testLinks("br0", "qmi_br0", "nwg0")
+	got := fixtureView(links, interfaces, policy, fixtureAddresses(1, "192.0.2.1"))
+	checkProtected(t, got, "qmi_br0", "nwg0")
+	assert.Equal(t, policyEgress, got.Protected["qmi_br0"])
+	assert.Equal(t, policyEgress, got.Protected["nwg0"])
+	assert.Equal(t, map[string]string{"br0": "Home network"}, got.Labels)
 }
 
 func TestPolicyMemberProtectsBridgeWithoutUsingLabels(t *testing.T) {

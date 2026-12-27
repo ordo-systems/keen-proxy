@@ -113,22 +113,24 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 	return records
 }
 
-// parsePolicyEgress ignores connected routes, which are copied into policies
-// even for ordinary LANs (KeeneticOS 5.0 CLI guide §3.153.57).
+// parsePolicyEgress matches only default routes (0.0.0.0/0 and ::/0).
+// KeeneticOS copies connected routes and static gateway routes (including
+// subnets behind a LAN gateway) into routing policies (KeeneticOS 5.0 CLI
+// guide §3.153.57).
 func parsePolicyEgress(raw []byte) []string {
 	if !usableResponse(raw) {
 		return nil
 	}
 	var out, refs []string
-	var destination, defaultRoute, viaGateway, inPolicy bool
+	var defaultRoute, inPolicy bool
 	routeColumn, fieldColumn := -1, -1
 	flush := func() {
-		if destination && (defaultRoute || viaGateway) {
+		if defaultRoute {
 			out = append(out, refs...)
 		}
 		refs = refs[:0]
 		routeColumn, fieldColumn = -1, -1
-		destination, defaultRoute, viaGateway = false, false, false
+		defaultRoute = false
 	}
 	scan := bufio.NewScanner(bytes.NewReader(raw))
 	for scan.Scan() {
@@ -158,12 +160,7 @@ func parsePolicyEgress(raw []byte) []string {
 		switch key {
 		case "destination":
 			if prefix, err := netip.ParsePrefix(value); err == nil {
-				destination = true
 				defaultRoute = defaultRoute || prefix.Bits() == 0 && prefix.Addr().IsUnspecified()
-			}
-		case "gateway":
-			if gateway, err := netip.ParseAddr(value); err == nil {
-				viaGateway = viaGateway || !gateway.IsUnspecified()
 			}
 		case "interface":
 			refs = appendReference(refs, value)

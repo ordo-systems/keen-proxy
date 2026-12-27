@@ -98,7 +98,7 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 			if value == "yes" {
 				current.reason = "Keenetic WAN role"
 			}
-		case "members":
+		case "bridge", "members":
 			if value == "" {
 				memberColumn = i
 			}

@@ -1,6 +1,7 @@
 package domaincache
 
 import (
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -199,9 +200,15 @@ func (c *Cache) observeLocked(r Record) Publication {
 	}
 	// A later failure wins attempt status, but does not invalidate a
 	// successful answer that arrived before it.
-	if r.CheckedAt.Before(existing.AttemptedAt) {
+	switch {
+	case r.CheckedAt.Before(existing.AttemptedAt):
 		r.AttemptedAt = existing.AttemptedAt
 		r.Error = existing.Error
+		r.ConsecutiveFailures = existing.ConsecutiveFailures
+	case r.HadAddresses:
+		r.ConsecutiveFailures = 0
+	default:
+		r.ConsecutiveFailures = saturateFailureCount(existing.ConsecutiveFailures)
 	}
 	var limited bool
 	r.Addresses, r.overflow, limited = mergeAnswers(preserved, r.Addresses)
@@ -407,9 +414,32 @@ func (c *Cache) setErrorLocked(a Record) uint64 {
 	r.Name = name
 	r.Error = a.Error
 	r.AttemptedAt = a.AttemptedAt
+	r.ConsecutiveFailures = saturateFailureCount(r.ConsecutiveFailures)
 	if r.Addresses == nil {
 		r.Addresses = []Address{}
 	}
 	c.put(r)
 	return c.revision
+}
+
+func saturateFailureCount(n int) int {
+	if n < math.MaxInt {
+		return n + 1
+	}
+	return math.MaxInt
+}
+
+// ResetBackoff clears consecutive failure counters across cached records so a
+// configuration or resolver change retries previously failing domains at the
+// floor interval without disturbing attempt timestamps or published revisions.
+func (c *Cache) ResetBackoff() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, r := range c.records {
+		if r.ConsecutiveFailures == 0 {
+			continue
+		}
+		r.ConsecutiveFailures = 0
+		c.records[name] = r
+	}
 }

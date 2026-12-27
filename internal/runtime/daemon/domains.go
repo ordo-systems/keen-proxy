@@ -41,14 +41,49 @@ func (d *Daemon) domainSnapshot() ([]domaincache.Record, uint64) {
 }
 
 // domainView is one pruned cache projection filtered to the live configuration,
-// with the publication counters and deadlines observed under the same locks.
+// with the publication counters observed under the same locks.
 type domainView struct {
-	records           []domaincache.Record
-	revision          uint64
-	promotions        uint64
-	promotionDeadline time.Time
-	openingAt         time.Time
-	openingUntil      time.Time
+	records    []domaincache.Record
+	revision   uint64
+	promotions uint64
+}
+
+// domainConfigIndex caches configuration-derived domain structures for one
+// immutable *model.Config snapshot so periodic scheduler scans and flushes do
+// not re-parse configured group entries.
+type domainConfigIndex struct {
+	cfg           *model.Config
+	matcher       *compile.DomainMatcher
+	names         []string
+	configuredSet map[string]bool
+	dnsRuleFiles  map[string]bool
+}
+
+func buildDomainConfigIndex(cfg *model.Config) *domainConfigIndex {
+	names := compile.DomainNames(cfg)
+	configuredSet := make(map[string]bool, len(names))
+	for _, name := range names {
+		configuredSet[domaincache.Normalize(name)] = true
+	}
+	return &domainConfigIndex{
+		cfg:           cfg,
+		matcher:       compile.NewDomainMatcher(cfg),
+		names:         names,
+		configuredSet: configuredSet,
+		dnsRuleFiles:  compile.DNSRuleSetFilenames(cfg),
+	}
+}
+
+func (d *Daemon) domainIndexFor(cfg *model.Config) *domainConfigIndex {
+	if cfg == nil {
+		return nil
+	}
+	if idx := d.domainIndex.Load(); idx != nil && idx.cfg == cfg {
+		return idx
+	}
+	idx := buildDomainConfigIndex(cfg)
+	d.domainIndex.Store(idx)
+	return idx
 }
 
 func (d *Daemon) domainView() domainView {
@@ -56,34 +91,20 @@ func (d *Daemon) domainView() domainView {
 	if cfg == nil {
 		return domainView{}
 	}
-	return d.domainViewWith(compile.NewDomainMatcher(cfg))
+	return d.domainViewWith(d.domainIndexFor(cfg).matcher)
 }
 
-// domainViewWith projects the cache through an already-built matcher, so a
-// scheduler pass that first read deadlines does not index the configuration
-// twice.
+// domainViewWith projects the cache through an already-built matcher.
 func (d *Daemon) domainViewWith(matcher *compile.DomainMatcher) domainView {
 	projection := d.domains.Projection(nil)
 	records := projection.Records
 	out := records[:0]
-	view := domainView{revision: projection.Revision, promotions: projection.Promotions, promotionDeadline: projection.PromotionDeadline}
 	for _, r := range records {
-		if !matcher.Match(r.Name) {
-			continue
-		}
-		out = append(out, r)
-		if r.OpeningAt.IsZero() {
-			continue
-		}
-		if view.openingAt.IsZero() || r.OpeningAt.Before(view.openingAt) {
-			view.openingAt = r.OpeningAt
-		}
-		if view.openingUntil.IsZero() || r.OpeningUntil.Before(view.openingUntil) {
-			view.openingUntil = r.OpeningUntil
+		if matcher.Match(r.Name) {
+			out = append(out, r)
 		}
 	}
-	view.records = out
-	return view
+	return domainView{records: out, revision: projection.Revision, promotions: projection.Promotions}
 }
 
 // Domains returns cache records, shared-IP conflicts, and the latest write status.
@@ -119,58 +140,88 @@ func (d *Daemon) flushDomains() bool {
 	if d.cfg == nil {
 		return false
 	}
-	ok := d.writeDNSLocked()
-	if ok && d.domainError == "" {
-		d.cleanDNSFilesLocked()
+	ok, wrote := d.writeDNSFilesLocked()
+	if !ok {
+		return false
 	}
-	return ok
+	d.domainMu.Lock()
+	needClean := d.domainError == "" && (wrote || d.domainCleanedCfg != d.cfg)
+	d.domainMu.Unlock()
+	if needClean {
+		if d.cleanDNSFilesLocked() {
+			d.domainMu.Lock()
+			d.domainCleanedCfg = d.cfg
+			d.domainMu.Unlock()
+		}
+	}
+	return true
 }
 
 // writeDNSLocked writes changed DNS fallback sets while d.mu is held, and records
 // write progress under domainMu. Promotion deadlines are acknowledged only
 // after the files reflect them; a failed write leaves them pending.
 func (d *Daemon) writeDNSLocked() bool {
+	ok, _ := d.writeDNSFilesLocked()
+	return ok
+}
+
+func (d *Daemon) writeDNSFilesLocked() (ok, wrote bool) {
 	// Apply publishes before the live view advances, so follow d.cfg here.
-	view := d.domainViewWith(compile.NewDomainMatcher(d.cfg))
+	rev, prom := d.domains.PublicationState()
+	d.domainMu.Lock()
+	if d.domainError == "" && d.domainPublishedCfg == d.cfg && d.domainFingerprint != nil && d.domainPublished.Load() == rev {
+		d.domainMu.Unlock()
+		d.domains.AcknowledgePromotions(prom)
+		return true, false
+	}
+	d.domainMu.Unlock()
+
+	idx := d.domainIndexFor(d.cfg)
+	view := d.domainViewWith(idx.matcher)
 	sets := compile.DNSRuleSets(d.cfg, recordsMap(view.records))
 	fingerprint, _ := json.Marshal(sets)
 	d.domainMu.Lock()
 	if bytes.Equal(fingerprint, d.domainFingerprint) && d.domainError == "" {
 		d.domainPublished.Store(view.revision)
+		d.domainPublishedCfg = d.cfg
 		d.domainMu.Unlock()
 		d.domains.AcknowledgePromotions(view.promotions)
-		return true
+		return true, false
 	}
+	d.domainCleanedCfg = nil
 	dnsDir := d.dnsRuleSetDir()
 	if len(sets) > 0 || d.opt.DNSRuleSetDir != "" {
 		if err := os.MkdirAll(dnsDir, 0o755); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
-			return false
+			return false, false
 		}
 	}
 	for name, raw := range sets {
 		if err := writeFile(dnsDir, name, raw, 0o644); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
-			return false
+			return false, false
 		}
 	}
 	d.domainFingerprint = fingerprint
 	d.domainWritten = time.Now()
 	d.domainError = ""
 	d.domainPublished.Store(view.revision)
+	d.domainPublishedCfg = d.cfg
 	d.domainMu.Unlock()
 	d.domains.AcknowledgePromotions(view.promotions)
-	return true
+	return true, true
 }
 
 const (
 	// maxDomainsPerRefresh bounds one API refresh request; the background
 	// scheduler dispatches at most one name per free resolver slot.
 	maxDomainsPerRefresh = 100
-	// domainRetryFloor spaces retries after a failed or empty answer.
+	// domainRetryFloor spaces initial retries after a failed or empty answer.
 	domainRetryFloor = 30 * time.Second
+	// domainRetryCap caps exponential retry backoff for repeated failed or empty answers.
+	domainRetryCap = 5 * time.Minute
 	// domainFlushInterval is the ordinary rule-set publication cadence.
 	domainFlushInterval = time.Second
 	// Leave room for sing-box's 100 ms file-watch debounce between coalesced
@@ -292,7 +343,7 @@ func (s *domainScheduler) freeSlots() int {
 }
 
 // scan always services publication, even while every lookup slot is occupied.
-// Only an admission pass needs the full cache projection.
+// Only an admission pass needs per-record scheduling metadata.
 func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 	now := time.Now()
 	cfg, gen, core := s.d.domainState()
@@ -302,18 +353,13 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 		return s.publication.wait()
 	}
 	s.updateResolver(cfg, gen, core)
-	matcher := compile.NewDomainMatcher(cfg)
-	var view domainView
+	idx := s.d.domainIndexFor(cfg)
+	var existing map[string]domaincache.ScheduleEntry
 	var deadlines domaincache.Deadlines
 	if freeBefore > 0 {
-		view = s.d.domainViewWith(matcher)
-		deadlines = domaincache.Deadlines{
-			PromotionDeadline: view.promotionDeadline,
-			OpeningAt:         view.openingAt,
-			OpeningUntil:      view.openingUntil,
-		}
+		existing, deadlines = s.d.domains.ScheduleMetadata(idx.matcher.Match)
 	} else {
-		deadlines = s.d.domains.DeadlineMetadata(matcher.Match)
+		deadlines = s.d.domains.DeadlineMetadata(idx.matcher.Match)
 	}
 	s.publication.flushIfDue(s.d, deadlines, now)
 	wait := s.publication.wait()
@@ -325,23 +371,22 @@ func (s *domainScheduler) scan(ctx context.Context) time.Duration {
 		return wait
 	}
 	if freeBefore == 0 {
-		view = s.d.domainViewWith(matcher)
+		existing, _ = s.d.domains.ScheduleMetadata(idx.matcher.Match)
 	}
-	return s.scheduleRefreshes(ctx, cfg, matcher, view.records, free, wait)
+	return s.scheduleRefreshes(ctx, idx, existing, free, wait)
 }
 
-func (s *domainScheduler) scheduleRefreshes(ctx context.Context, cfg *model.Config, matcher *compile.DomainMatcher, records []domaincache.Record, free int, wait time.Duration) time.Duration {
+func (s *domainScheduler) scheduleRefreshes(ctx context.Context, idx *domainConfigIndex, existing map[string]domaincache.ScheduleEntry, free int, wait time.Duration) time.Duration {
 	now := time.Now()
-	names := refreshDomainNames(cfg, records, now)
-	existing := indexDomainRecords(records)
+	names := refreshScheduleNames(idx, existing, now)
 	if s.shouldReclaim(names, existing, now) {
-		if !s.d.retainScheduled(s.generation, cfg) {
+		if !s.d.retainScheduled(s.generation, idx) {
 			return wait
 		}
 		s.nextReclaim = time.Now().Add(domainFlushInterval)
-		view := s.d.domainViewWith(matcher)
-		s.publication.openingAt, s.publication.openingUntil = view.openingAt, view.openingUntil
-		existing = indexDomainRecords(view.records)
+		var deadlines domaincache.Deadlines
+		existing, deadlines = s.d.domains.ScheduleMetadata(idx.matcher.Match)
+		s.publication.openingAt, s.publication.openingUntil = deadlines.OpeningAt, deadlines.OpeningUntil
 		now = time.Now()
 		if at := s.publication.openingWriteAt(now); !at.IsZero() {
 			wait = max(0, min(wait, time.Until(at)))
@@ -361,17 +406,9 @@ func (s *domainScheduler) scheduleRefreshes(ctx context.Context, cfg *model.Conf
 	return min(wait, s.publication.wait())
 }
 
-func indexDomainRecords(records []domaincache.Record) map[string]domaincache.Record {
-	existing := make(map[string]domaincache.Record, len(records))
-	for _, r := range records {
-		existing[r.Name] = r
-	}
-	return existing
-}
-
 // shouldReclaim lets a replacement configuration reclaim inactive cache slots
 // before paced admission would queue new names behind the old records.
-func (s *domainScheduler) shouldReclaim(names []string, existing map[string]domaincache.Record, now time.Time) bool {
+func (s *domainScheduler) shouldReclaim(names []string, existing map[string]domaincache.ScheduleEntry, now time.Time) bool {
 	if s.d.domains.HasCapacity() || now.Before(s.nextReclaim) {
 		return false
 	}
@@ -386,7 +423,7 @@ func (s *domainScheduler) shouldReclaim(names []string, existing map[string]doma
 
 // dispatch starts a wave of reserved lookups. A full cache admits retained
 // renewals and at most one paced replacement probe.
-func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing map[string]domaincache.Record, free int, now time.Time) {
+func (s *domainScheduler) dispatch(ctx context.Context, names []string, existing map[string]domaincache.ScheduleEntry, free int, now time.Time) {
 	d := s.d
 	queue := domainRefreshQueue(names, existing, s.inflight, now)
 	var picked []string
@@ -587,13 +624,7 @@ func promotionUrgentAt(nextFlush, lastFlush, deadline, now time.Time) time.Time 
 // retainScheduled reclaims inactive cache slots without dropping live client
 // routes. It re-checks the generation and tests client eligibility from the
 // current records under the cache lock, not from the scheduler snapshot.
-func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool {
-	configured := compile.DomainNames(cfg)
-	keep := make(map[string]bool, len(configured))
-	for _, name := range configured {
-		keep[domaincache.Normalize(name)] = true
-	}
-	matcher := compile.NewDomainMatcher(cfg)
+func (d *Daemon) retainScheduled(gen *domainGeneration, idx *domainConfigIndex) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.domainGeneration.Load() != gen {
@@ -601,10 +632,10 @@ func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool 
 	}
 	now := time.Now()
 	d.domains.Retain(func(name string, observedAt time.Time, liveClient bool) bool {
-		if keep[name] {
+		if idx.configuredSet[name] {
 			return true
 		}
-		return (liveClient || domainRecentlyObserved(observedAt, now)) && matcher.Match(name)
+		return (liveClient || domainRecentlyObserved(observedAt, now)) && idx.matcher.Match(name)
 	})
 	return true
 }
@@ -616,7 +647,7 @@ func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool 
 // per probe interval. Missing names otherwise enter through device
 // observations or an explicit RefreshDomains call. The cache re-checks the
 // promised victim at commit and refuses the insert if it became protected.
-func pickSaturatedRefreshes(due []string, existing map[string]domaincache.Record, free int, retryRunning, probeDue bool) ([]string, bool) {
+func pickSaturatedRefreshes(due []string, existing map[string]domaincache.ScheduleEntry, free int, retryRunning, probeDue bool) ([]string, bool) {
 	retained := make([]string, 0, len(due))
 	for _, name := range due {
 		if _, ok := existing[name]; ok {
@@ -636,13 +667,13 @@ func pickSaturatedRefreshes(due []string, existing map[string]domaincache.Record
 }
 
 // domainRefreshQueue orders due renewals by expiry, ahead of ordinary retries.
-func domainRefreshQueue(names []string, existing map[string]domaincache.Record, inflight map[string]bool, now time.Time) []string {
+func domainRefreshQueue(names []string, existing map[string]domaincache.ScheduleEntry, inflight map[string]bool, now time.Time) []string {
 	type dueName struct {
 		name  string
 		at    time.Time
 		retry bool
 	}
-	due := make([]dueName, 0, len(names))
+	var due []dueName
 	for _, name := range names {
 		if _, busy := inflight[name]; busy {
 			continue
@@ -661,6 +692,9 @@ func domainRefreshQueue(names []string, existing map[string]domaincache.Record, 
 		}
 		due = append(due, dueName{name: name, at: at, retry: retry})
 	}
+	if len(due) == 0 {
+		return nil
+	}
 	sort.Slice(due, func(i, j int) bool {
 		if due[i].retry != due[j].retry {
 			return !due[i].retry
@@ -677,28 +711,41 @@ func domainRefreshQueue(names []string, existing map[string]domaincache.Record, 
 	return out
 }
 
+// domainRetryDelay computes exponential backoff for repeated failed or empty
+// DNS answers: 30s -> 60s -> 120s -> 240s -> 300s (domainRetryCap).
+func domainRetryDelay(failures int) time.Duration {
+	delay := domainRetryFloor
+	for i := 1; i < failures && delay < domainRetryCap; i++ {
+		delay *= 2
+	}
+	if delay > domainRetryCap {
+		return domainRetryCap
+	}
+	return delay
+}
+
 // domainRefreshAt is when a name should be resolved again. A failed or empty
-// answer waits at least 30 seconds even while cached addresses remain routable.
-// A known positive answer uses the latest answer's renewal deadline; a missing
-// or zero deadline means the name is due now.
-func domainRefreshAt(r domaincache.Record) time.Time {
+// answer backs off from domainRetryFloor up to domainRetryCap even while cached
+// addresses remain routable. A known positive answer uses the latest answer's
+// renewal deadline; a missing or zero deadline means the name is due now.
+func domainRefreshAt(r domaincache.ScheduleEntry) time.Time {
 	if r.Error != "" || !r.HadAddresses {
 		if r.AttemptedAt.IsZero() {
 			return time.Time{}
 		}
-		return r.AttemptedAt.Add(domainRetryFloor)
+		return r.AttemptedAt.Add(domainRetryDelay(r.ConsecutiveFailures))
 	}
 	return r.RenewAt
 }
 
 // domainRefreshDue reports whether a name has reached its renewal deadline.
-func domainRefreshDue(r domaincache.Record, now time.Time) bool {
+func domainRefreshDue(r domaincache.ScheduleEntry, now time.Time) bool {
 	return !now.Before(domainRefreshAt(r))
 }
 
 // pickDomainRefreshes limits a dispatch wave to free slots and keeps one slot for
 // a due retry when live records fill it, so short TTLs cannot starve error retries.
-func pickDomainRefreshes(due []string, existing map[string]domaincache.Record, free int, retryRunning bool) []string {
+func pickDomainRefreshes(due []string, existing map[string]domaincache.ScheduleEntry, free int, retryRunning bool) []string {
 	if free <= 0 || len(due) == 0 {
 		return nil
 	}
@@ -724,7 +771,7 @@ func pickDomainRefreshes(due []string, existing map[string]domaincache.Record, f
 }
 
 // domainRefreshRetry reports a record whose last attempt did not produce addresses.
-func domainRefreshRetry(r domaincache.Record) bool {
+func domainRefreshRetry(r domaincache.ScheduleEntry) bool {
 	return r.Error != "" || !r.HadAddresses
 }
 
@@ -743,38 +790,44 @@ func domainRecentlyObserved(observedAt, now time.Time) bool {
 	return !observedAt.IsZero() && now.Sub(observedAt) < domainObservedWindow
 }
 
-// refreshDomainNames keeps configured roots and recently observed subdomains warm;
-// service refreshes do not count as device use.
-func refreshDomainNames(cfg *model.Config, records []domaincache.Record, now time.Time) []string {
-	names := compile.DomainNames(cfg)
-	matcher := compile.NewDomainMatcher(cfg)
-	seen := map[string]bool{}
-	for _, n := range names {
-		seen[n] = true
-	}
-	for _, r := range records {
-		if matcher.Match(r.Name) && !seen[r.Name] && domainRecentlyObserved(r.ObservedAt, now) {
-			names = append(names, r.Name)
-			seen[r.Name] = true
+// refreshScheduleNames keeps configured roots and recently observed subdomains
+// warm without copying idx.names when no extra subdomains qualify.
+func refreshScheduleNames(idx *domainConfigIndex, existing map[string]domaincache.ScheduleEntry, now time.Time) []string {
+	var extra []string
+	for name, r := range existing {
+		if idx.configuredSet[name] || !domainRecentlyObserved(r.ObservedAt, now) {
+			continue
+		}
+		if idx.matcher.Match(name) {
+			extra = append(extra, name)
 		}
 	}
-	return names
+	if len(extra) == 0 {
+		return idx.names
+	}
+	sort.Strings(extra)
+	out := make([]string, 0, len(idx.names)+len(extra))
+	out = append(out, idx.names...)
+	out = append(out, extra...)
+	return out
 }
 
 // Called after Apply/rollback is finished, never while the old engine still uses its files.
-func (d *Daemon) cleanDNSFilesLocked() {
-	keep := compile.DNSRuleSets(d.cfg, nil)
+func (d *Daemon) cleanDNSFilesLocked() bool {
+	keep := d.domainIndexFor(d.cfg).dnsRuleFiles
 	dnsDir := d.dnsRuleSetDir()
-	d.pruneRuleSetFilesIn(dnsDir, func(_ int, name string) bool {
-		_, active := keep[name]
-		return !active && compile.IsDNSRuleSetFilename(name)
+	ok := d.pruneRuleSetFilesIn(dnsDir, func(_ int, name string) bool {
+		return !keep[name] && compile.IsDNSRuleSetFilename(name)
 	})
 	if dnsInfo, err := os.Stat(dnsDir); err == nil && dnsInfo.IsDir() {
 		if ruleSetInfo, err := os.Stat(d.opt.RuleSetDir); err == nil && ruleSetInfo.IsDir() && !os.SameFile(dnsInfo, ruleSetInfo) {
 			// Prune any legacy dns-*.json left in RuleSetDir from earlier releases.
-			d.pruneRuleSetFilesIn(d.opt.RuleSetDir, func(_ int, name string) bool {
+			if !d.pruneRuleSetFilesIn(d.opt.RuleSetDir, func(_ int, name string) bool {
 				return compile.IsDNSRuleSetFilename(name)
-			})
+			}) {
+				ok = false
+			}
 		}
 	}
+	return ok
 }

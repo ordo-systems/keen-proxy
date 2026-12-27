@@ -161,6 +161,46 @@ func TestParseInterfacesBridgeMembers(t *testing.T) {
 			want: []string{"br3"},
 		},
 		{
+			name: "empty bridge recognizes direct interface entries without members header",
+			raw: `Interface, name = "Transit"
+               id: Bridge3
+      system-name: br3
+           global: yes
+           bridge:
+            interface, link = yes: GigabitEthernet0/Vlan1
+            interface, link = yes, inherited = yes:
+                       wlan2
+          summary:
+Interface, name = "GigabitEthernet0/Vlan1"
+               id: GigabitEthernet0/Vlan1
+      system-name: eth2.1
+`,
+			want: []string{"br3", "eth2.1", "wlan2"},
+		},
+		{
+			name: "nonempty bridge ignores direct interface entries",
+			raw: `Interface, name = Transit:
+             id: Bridge3
+    system-name: br3
+         global: yes
+         bridge: Bridge0
+            interface, link = yes: wlan2
+`,
+			want: []string{"br3"},
+		},
+		{
+			name: "same-column field resets direct bridge members",
+			raw: `Interface, name = Transit:
+             id: Bridge3
+    system-name: br3
+         global: yes
+         bridge:
+        summary:
+            interface, link = yes: wlan2
+`,
+			want: []string{"br3"},
+		},
+		{
 			name: "next interface header resets bridge state",
 			raw: `Interface, name = First:
              id: Bridge3
@@ -177,15 +217,15 @@ Interface, name = Second:
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := fixtureView(testLinks("br3", "br4", "wlan2"), tt.raw, "", nil)
+			got := fixtureView(testLinks("br3", "br4", "eth2.1", "wlan2"), tt.raw, "", nil)
 			checkProtected(t, got, tt.want...)
 		})
 	}
 }
 
 // One aligned policy trace pins state resets across orphan fields, repeated
-// headers, truncated routes, connected LAN routes, and EOF; no route may bleed
-// destination, gateway, or interface refs into a later route.
+// headers, truncated routes, non-default static and connected routes, and EOF;
+// no route may bleed destination or interface refs into a later route.
 func TestParsePolicyEgressTrace(t *testing.T) {
 	const trace = `          interface: orphan
 policy, name = Policy0:
@@ -193,9 +233,13 @@ policy, name = Policy0:
             gateway: 198.51.100.1
           interface: orphan0
     route:
+        destination: ::/0
+            gateway: fe80::1
+          interface: first
+    route:
         destination: 203.0.113.0/24
             gateway: 198.51.100.1
-          interface: first
+          interface: staticgw
 policy, name = Policy0:
     route:
         destination: 0.0.0.0/0

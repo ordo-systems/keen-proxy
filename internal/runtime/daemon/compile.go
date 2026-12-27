@@ -145,28 +145,30 @@ func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
 }
 
 // pruneRuleSetFiles works relative to a pinned directory and only unlinks
-// regular, recognized children. Unlink cannot delete a directory.
-func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
-	d.pruneRuleSetFilesIn(d.opt.RuleSetDir, remove)
+// regular, recognized children. Unlink cannot delete a directory. It reports
+// whether the directory scan and every required removal succeeded.
+func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) bool {
+	return d.pruneRuleSetFilesIn(d.opt.RuleSetDir, remove)
 }
 
-func (d *Daemon) pruneRuleSetFilesIn(path string, remove func(dirFD int, name string) bool) {
+func (d *Daemon) pruneRuleSetFilesIn(path string, remove func(dirFD int, name string) bool) bool {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) && d.log != nil {
-			d.log.Warn("failed to scan rule-set directory", "dir", path, "err", err)
+		if d.log != nil {
+			d.log.Warn("open rule set dir for pruning", "dir", path, "err", err)
 		}
-		return
+		return false
 	}
 	dir := os.NewFile(uintptr(fd), path)
 	defer dir.Close()
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) && d.log != nil {
-			d.log.Warn("failed to scan rule-set directory", "dir", path, "err", err)
+		if d.log != nil {
+			d.log.Warn("read rule set dir for pruning", "dir", path, "err", err)
 		}
-		return
+		return false
 	}
+	ok := true
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.Type().IsRegular() || !remove(fd, name) {
@@ -176,6 +178,8 @@ func (d *Daemon) pruneRuleSetFilesIn(path string, remove func(dirFD int, name st
 			if d.log != nil {
 				d.log.Warn("remove stale rule set", "file", name, "err", err)
 			}
+			ok = false
 		}
 	}
+	return ok
 }

@@ -159,6 +159,18 @@ func hasDNSFallback(g *model.Group) bool {
 	return !g.IsGeo() && len(g.UDPPorts) == 0 && g.Target != model.TargetBlock
 }
 
+// DNSRuleSetFilenames returns the active DNS fallback rule-set filenames for c
+// without compiling or marshaling rule-set payloads.
+func DNSRuleSetFilenames(c *model.Config) map[string]bool {
+	out := make(map[string]bool)
+	for _, g := range ordinaryGroups(c) {
+		if hasDNSFallback(g) {
+			out[DomainTag(*g)+".json"] = true
+		}
+	}
+	return out
+}
+
 // DNSRuleSets builds deterministic IPv4 fallback sets for ordinary enabled routing groups.
 // Records must contain fresh cache addresses indexed by normalized DNS names.
 // Empty sets match nothing.

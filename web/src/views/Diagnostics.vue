@@ -22,6 +22,7 @@ import { reportedFailoverExit } from '../domain/activation'
 import { duration } from '../composables/useFormat'
 import { routerTimestamp } from '../composables/useRouterTimestamp'
 import { formatBuild } from '../utils/buildIdentity'
+import { copyToClipboard } from '../utils/clipboard'
 import { saveDownload } from '../utils/download'
 import { diagnosticErrorKey, sameAppliedConnection, safeDiagnosticsReport } from '../domain/diagnostics'
 import type { DiagnosticReport, FeatureStatus } from '../types'
@@ -45,11 +46,10 @@ const buildText = computed(() => {
 })
 
 async function copyBuild(text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
+  if (await copyToClipboard(text)) {
     message.success(t('build.copied'))
-  } catch {
-    // Router panels served over HTTP may have no Clipboard API.
+  } else {
+    // Router panels served over HTTP may disallow all programmatic clipboard writes.
     dialog.info({
       title: t('build.details'),
       content: () => h(NInput, { type: 'textarea', readonly: true, value: text, 'aria-label': t('build.details') }),

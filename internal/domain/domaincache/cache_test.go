@@ -3,6 +3,7 @@ package domaincache
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -1047,6 +1048,158 @@ func TestProbeCommitUsesFreedCapacity(t *testing.T) {
 	require.False(t, ok, "retained-away record returned")
 	require.Equal(t, MaxRecords, c.Size(), "cache size")
 	require.False(t, c.Limited(), "using freed capacity reported a capacity eviction")
+}
+
+func TestConsecutiveFailuresTrackingAndJSONOmission(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+
+	c.SetErrorAt("backoff.test", "DNS: SERVFAIL", now)
+	require.Equal(t, 1, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	// Older error must not increment consecutive failures.
+	c.SetErrorAt("backoff.test", "DNS: stale", now.Add(-time.Second))
+	require.Equal(t, 1, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	now = now.Add(time.Second)
+	c.SetErrorAt("backoff.test", "DNS: SERVFAIL", now)
+	require.Equal(t, 2, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	// Empty answers also increment consecutive failures.
+	now = now.Add(time.Second)
+	c.ObserveAt("backoff.test", answer(), "resolved", now)
+	require.Equal(t, 3, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	now = now.Add(time.Second)
+	c.ObserveAt("backoff.test", answer(), "resolved", now)
+	rec := c.Snapshot(nil)[0]
+	require.Equal(t, 4, rec.ConsecutiveFailures)
+
+	// ConsecutiveFailures must never leak into the API JSON payload.
+	raw, err := json.Marshal(rec)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "consecutive_failures")
+	require.NotContains(t, string(raw), "ConsecutiveFailures")
+
+	// ScheduleMetadata mirrors ConsecutiveFailures without copying addresses.
+	meta, _ := c.ScheduleMetadata(nil)
+	require.Equal(t, 4, meta["backoff.test"].ConsecutiveFailures)
+
+	// Older positive answer behind a newer failure preserves failure count.
+	c.ObserveAt("backoff.test", answer("backoff.test. 60 IN A 203.0.113.1"), "observed", now.Add(-2*time.Second))
+	require.Equal(t, 4, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	// Newer positive answer resets consecutive failures to zero.
+	now = now.Add(time.Second)
+	c.ObserveAt("backoff.test", answer("backoff.test. 60 IN A 203.0.113.2"), "resolved", now)
+	require.Zero(t, c.Snapshot(nil)[0].ConsecutiveFailures)
+	meta, _ = c.ScheduleMetadata(nil)
+	require.Zero(t, meta["backoff.test"].ConsecutiveFailures)
+}
+
+func TestConsecutiveFailuresSaturationAndResetBackoff(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+
+	c.SetErrorAt("sat.test", "DNS: SERVFAIL", now)
+	c.mu.Lock()
+	r := c.records["sat.test"]
+	r.ConsecutiveFailures = math.MaxInt
+	c.records["sat.test"] = r
+	c.mu.Unlock()
+
+	// Further errors and empty answers must saturate at math.MaxInt, never overflow.
+	now = now.Add(time.Second)
+	c.SetErrorAt("sat.test", "DNS: SERVFAIL", now)
+	require.Equal(t, math.MaxInt, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	now = now.Add(time.Second)
+	c.ObserveAt("sat.test", answer(), "resolved", now)
+	require.Equal(t, math.MaxInt, c.Snapshot(nil)[0].ConsecutiveFailures)
+
+	// ResetBackoff zeroes ConsecutiveFailures without changing AttemptedAt or revision.
+	c.ObserveAt("ok.test", answer("ok.test. 60 IN A 203.0.113.1"), "resolved", now)
+	revBefore, _ := c.PublicationState()
+	attemptedBefore := c.records["sat.test"].AttemptedAt
+
+	c.ResetBackoff()
+
+	revAfter, _ := c.PublicationState()
+	require.Equal(t, revBefore, revAfter, "ResetBackoff must not advance revision")
+	meta, _ := c.ScheduleMetadata(nil)
+	require.Zero(t, meta["sat.test"].ConsecutiveFailures)
+	require.True(t, meta["sat.test"].AttemptedAt.Equal(attemptedBefore), "ResetBackoff must preserve AttemptedAt")
+	require.Zero(t, meta["ok.test"].ConsecutiveFailures)
+}
+
+func TestNextExpiryPruning(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+
+	// Empty cache: PublicationState initializes nextExpiryKnown with hasExpiring=false.
+	rev0, prom0 := c.PublicationState()
+	require.Zero(t, rev0)
+	require.Zero(t, prom0)
+
+	// Add a 60s record.
+	c.ObserveAt("long.test", answer("long.test. 60 IN A 203.0.113.1"), "resolved", now)
+	rev1, _ := c.PublicationState()
+	require.Greater(t, rev1, rev0)
+
+	// Add a 10s record: must lower nextExpiry so it prunes at +10s.
+	c.ObserveAt("short.test", answer("short.test. 10 IN A 203.0.113.2"), "resolved", now)
+	rev2, _ := c.PublicationState()
+	require.Greater(t, rev2, rev1)
+
+	// Before expiry (+9s): nothing pruned, revision unchanged.
+	now = time.Unix(1009, 0)
+	revUnexpired, _ := c.PublicationState()
+	require.Equal(t, rev2, revUnexpired)
+
+	// Exact expiry (+10s): short.test pruned, long.test kept.
+	now = time.Unix(1010, 0)
+	revPruned, _ := c.PublicationState()
+	require.Greater(t, revPruned, rev2)
+	rShort, ok := recordNamed(c.Snapshot(nil), "short.test")
+	require.True(t, ok)
+	require.Empty(t, rShort.Addresses)
+	rLong, ok := recordNamed(c.Snapshot(nil), "long.test")
+	require.True(t, ok)
+	require.Len(t, rLong.Addresses, 1)
+
+	// Removing all records resets expiry state; later additions still prune accurately.
+	c.Retain(func(string, time.Time, bool) bool { return false })
+	require.Zero(t, c.Size())
+	c.ObserveAt("after-clear.test", answer("after-clear.test. 5 IN A 203.0.113.3"), "resolved", now)
+	revAfterClear, _ := c.PublicationState()
+	now = now.Add(5 * time.Second)
+	revAfterClearExpired, _ := c.PublicationState()
+	require.Greater(t, revAfterClearExpired, revAfterClear)
+	require.Empty(t, c.Snapshot(nil)[0].Addresses)
+
+	// Reserve promotion: visible expiry at +4s promotes reserve expiring at +6s,
+	// and the promoted reserve itself prunes at +6s.
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("reserve.test. 4 IN A 198.51.100.%d", i))
+	}
+	c.ObserveAt("reserve.test", answer(lines...), "observed", now)
+	c.ObserveAt("reserve.test", answer("reserve.test. 5 IN A 203.0.113.99"), "observed", now.Add(time.Second))
+	revBeforeOpen, promBeforeOpen := c.PublicationState()
+	now = now.Add(4 * time.Second)
+	revOpen, promOpen := c.PublicationState()
+	require.Greater(t, revOpen, revBeforeOpen)
+	require.Greater(t, promOpen, promBeforeOpen)
+	rRes, _ := recordNamed(c.Snapshot(nil), "reserve.test")
+	_, promotedVisible := addressExpiry(rRes, "203.0.113.99")
+	require.True(t, promotedVisible, "reserve address was not promoted at slot opening")
+
+	// Promoted address expires 2 seconds later.
+	now = now.Add(2 * time.Second)
+	revReserveExpired, _ := c.PublicationState()
+	require.Greater(t, revReserveExpired, revOpen)
+	rRes, _ = recordNamed(c.Snapshot(nil), "reserve.test")
+	require.Empty(t, rRes.Addresses, "promoted reserve address was not pruned at its own expiry")
 }
 
 func TestProbeCommitKeepsOtherReservedSlot(t *testing.T) {

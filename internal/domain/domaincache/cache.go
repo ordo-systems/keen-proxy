@@ -46,6 +46,10 @@ type Record struct {
 	RenewAt time.Time `json:"-"`
 	// AnswerExpiresAt is the earliest expiry in the latest answer, not in the routing union.
 	AnswerExpiresAt time.Time `json:"-"`
+	// ConsecutiveFailures counts consecutive failed or empty answers for
+	// scheduler retry backoff. It resets to zero when an answer carries at
+	// least one address.
+	ConsecutiveFailures int `json:"-"`
 	// overflow keeps addresses the routing union dropped at the address bound.
 	// Live client-observed entries come first and survive fresh answers until
 	// a slot opens; current-answer entries after them are replaced by the next
@@ -124,6 +128,12 @@ type Cache struct {
 	// write so a status read cannot consume the deadline.
 	promotionLog []promotion
 	acknowledged uint64
+	// nextExpiry is a lower bound on the earliest ExpiresAt across all
+	// Addresses and overflow entries in records when nextExpiryKnown is true.
+	// hasExpiring distinguishes an empty address set from a zero timestamp.
+	nextExpiry      time.Time
+	hasExpiring     bool
+	nextExpiryKnown bool
 }
 
 // promotion is one batch of reserve addresses made visible by expiry.

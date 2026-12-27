@@ -1971,6 +1971,26 @@ test('concurrent polls share one read and an explicit load reads after it', asyn
   assert.equal(store.dirty.value, false)
 })
 
+test('refreshAppliedConfig waits for an in-flight poll and performs a fresh read', async (t) => {
+  const first = Promise.withResolvers<Config>()
+  const second = Promise.withResolvers<Config>()
+  const replies = [first.promise, second.promise]
+  const read = t.mock.method(api, 'config', () => replies.shift()!)
+
+  const poll = store.syncConfig()
+  const fresh = store.refreshAppliedConfig()
+  assert.equal(read.mock.callCount(), 1)
+  first.resolve({ ...config(), revision: 'poll:stale' })
+  await poll
+  await Promise.resolve()
+  assert.equal(read.mock.callCount(), 2)
+  assert.equal(store.applied.value?.revision, 'poll:stale')
+
+  second.resolve({ ...config(), revision: 'fresh:live' })
+  await fresh
+  assert.equal(store.applied.value?.revision, 'fresh:live')
+})
+
 test('a pre-Apply poll cannot overwrite the save or a subsequent fresh load', async (t) => {
   const beforeApply = Promise.withResolvers<Config>()
   const afterApply = Promise.withResolvers<Config>()

@@ -24,8 +24,15 @@ import { routerTimestamp } from '../composables/useRouterTimestamp'
 import { formatBuild } from '../utils/buildIdentity'
 import { copyToClipboard } from '../utils/clipboard'
 import { saveDownload } from '../utils/download'
-import { diagnosticErrorKey, sameAppliedConnection, safeDiagnosticsReport } from '../domain/diagnostics'
-import type { DiagnosticReport, FeatureStatus } from '../types'
+import {
+  diagnosticErrorKey,
+  dnsCheckStatusText,
+  runAppliedDNSCheck,
+  sameAppliedConnection,
+  sameAppliedDNS,
+  safeDiagnosticsReport,
+} from '../domain/diagnostics'
+import type { DiagnosticReport, DNSCheck, FeatureStatus } from '../types'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import ConnectionChecks from '../components/ConnectionChecks.vue'
 import KernelModulesPanel from '../components/KernelModulesPanel.vue'
@@ -67,17 +74,32 @@ const conn = computed(() =>
 const reportedExit = computed(() => conn.value && reportedFailoverExit(st.value?.failover?.[conn.value.id]))
 const features = ref<FeatureStatus | null>(null),
   report = ref<DiagnosticReport | null>(null),
+  dnsResult = ref<DNSCheck | null>(null),
   loading = ref(false),
+  dnsLoading = ref(false),
   error = ref(''),
+  dnsError = ref(''),
   updated = ref('')
-const demo = computed(() => features.value?.demo || report.value?.demo)
+const demo = computed(
+  () => features.value?.demo || report.value?.demo || dnsResult.value?.demo,
+)
 const exportingBundle = ref(false)
 const bundleError = ref(false)
 watch(
   () => store.state.saved,
   () => {
     report.value = null
+    dnsResult.value = null
+    dnsError.value = ''
   },
+)
+watch(
+  () => cfg.value.dns,
+  () => {
+    dnsResult.value = null
+    dnsError.value = ''
+  },
+  { deep: true },
 )
 watch(selected, () => {
   report.value = null
@@ -173,6 +195,9 @@ const pending = computed(
       applied.value?.connections?.find((c) => c.id === selected.value),
     ),
 )
+const pendingDNS = computed(
+  () => !sameAppliedDNS(cfg.value.dns, applied.value?.dns),
+)
 const appliedOff = computed(() => !!applied.value?.connections?.find((c) => c.id === selected.value)?.disabled)
 function appliedConnectionOff(id: string) {
   return !!applied.value?.connections?.find((item) => item.id === id)?.disabled
@@ -201,6 +226,34 @@ async function check() {
   }
 }
 
+// Probe the applied DNS settings after refreshing the saved snapshot so stale DNS policies are not tested.
+async function checkDNS() {
+  if (!applied.value || pendingDNS.value || dnsLoading.value) return
+  dnsLoading.value = true
+  try {
+    const ran = await runAppliedDNSCheck({
+      syncConfig: () => store.refreshAppliedConfig(),
+      getSaved: () => store.state.saved,
+      getDraftDNS: () => store.state.config?.dns,
+      getApplied: () => applied.value,
+      probe: (config) => api.checkDNS(config),
+      clear: () => {
+        dnsResult.value = null
+        dnsError.value = ''
+      },
+      onResult: (value) => {
+        dnsResult.value = value
+      },
+      onError: (cause) => {
+        dnsError.value = t(diagnosticErrorKey(cause))
+      },
+    })
+    if (ran) await refresh()
+  } finally {
+    dnsLoading.value = false
+  }
+}
+
 // Export only the sanitized machine-result allowlist, excluding raw errors and secrets.
 function downloadReport() {
   const data = safeDiagnosticsReport(
@@ -208,7 +261,8 @@ function downloadReport() {
     report.value,
     selected.value,
     store.dirty.value,
-    features.value?.demo ?? false,
+    !!demo.value,
+    dnsResult.value,
   )
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
   saveDownload(blob, 'keenproxy-diagnostics.json')
@@ -349,6 +403,20 @@ async function downloadBundle() {
           <Globe :size="22" />
           <h3>{{ t('ui.dnsPath') }}</h3>
           <p class="muted">{{ t('ui.dnsNote') }}</p>
+          <div class="actions dns-check-actions">
+            <NButton
+              :loading="dnsLoading"
+              :disabled="!applied || pendingDNS"
+              @click="checkDNS"
+            >{{ t('settings.dnsCheck') }}</NButton>
+            <span v-if="features?.dns.route" class="muted">{{ t('features.lastRoute') }}: {{ features.dns.route }}</span>
+          </div>
+          <NAlert v-if="pendingDNS" type="warning">{{ t('ui.pendingDNS') }}</NAlert>
+          <NAlert
+            v-if="dnsResult"
+            :type="dnsResult.error || dnsResult.rcode !== 0 ? 'warning' : 'success'"
+          >{{ dnsResult.demo ? t('features.demo') : `${dnsResult.route} · ${dnsResult.latency_ms} ms · ${dnsCheckStatusText(dnsResult)}` }}</NAlert>
+          <NAlert v-if="dnsError" type="error">{{ dnsError }}</NAlert>
         </div>
       </aside>
     </div>
@@ -459,6 +527,13 @@ h2 {
   margin-top: 36px;
   padding-top: 24px;
   border-top: 1px solid var(--line);
+}
+.dns-check-actions {
+  align-items: center;
+  margin-top: 12px;
+}
+.dns-note .n-alert {
+  margin-top: 12px;
 }
 .detail-pane > p {
   overflow-wrap: anywhere;

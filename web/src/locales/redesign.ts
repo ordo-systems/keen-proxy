@@ -136,6 +136,7 @@ export const redesignRu = {
   checkDisclaimer:
     'Тест выполняется через выбранное применённое соединение. Результат не изменяет резервирование.',
   pendingConnection: 'Сначала примените новое соединение.',
+  pendingDNS: 'Сначала примените изменения DNS.',
   dnsPath: 'Маршрут DNS не проверен',
   dnsNote: 'Настроенный DNS и успешный ответ не доказывают отсутствие утечек.',
   configuration: 'Конфигурация',
@@ -300,6 +301,7 @@ export const redesignEn: Record<keyof typeof redesignRu, string> = {
   checkDisclaimer:
     'Checks use the selected applied connection and do not change failover.',
   pendingConnection: 'Apply this new connection first.',
+  pendingDNS: 'Apply DNS changes first.',
   dnsPath: 'DNS route has not been verified',
   dnsNote:
     'Configured DNS and a successful reply do not prove there are no leaks.',

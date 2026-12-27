@@ -493,6 +493,12 @@ export const store = {
     return readConfig(false)
   },
 
+  // Force a fresh applied-config read after any in-flight background poll settles.
+  async refreshAppliedConfig() {
+    await pendingConfig?.catch(() => {})
+    return readConfig(false)
+  },
+
   // A URL refresh may commit a new revision. Never start one on top of unsaved edits.
   async refreshNativeRuleSet(id: string, token?: string): Promise<boolean> {
     if (store.dirty.value || state.applying || state.tokenRequired) return false

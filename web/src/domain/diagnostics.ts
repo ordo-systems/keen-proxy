@@ -105,15 +105,16 @@ export function safeDiagnosticsReport(
         }
       : null,
     dns_route_verified: false,
-    dns_check: dnsCheck
-      ? {
-          ok: !dnsCheck.error && dnsCheck.rcode === 0,
-          rcode: dnsCheck.rcode,
-          latency_ms: dnsCheck.latency_ms,
-          error:
-            dnsCheck.error || dnsCheck.rcode !== 0 ? 'check_failed' : undefined,
-        }
-      : null,
+    dns_check:
+      dnsCheck && !dnsCheck.demo
+        ? {
+            ok: !dnsCheck.error && dnsCheck.rcode === 0,
+            rcode: dnsCheck.rcode,
+            latency_ms: dnsCheck.latency_ms,
+            error:
+              dnsCheck.error || dnsCheck.rcode !== 0 ? 'check_failed' : undefined,
+          }
+        : null,
     checks: (report?.results ?? []).map((r) => ({
       kind: r.kind,
       ok: r.ok,

@@ -248,7 +248,13 @@ async function checkDNS() {
         dnsError.value = t(diagnosticErrorKey(cause))
       },
     })
-    if (ran) await refresh()
+    if (ran) {
+      try {
+        features.value = await api.features()
+      } catch {
+        // Keep the completed DNS check result and any connection-check error intact.
+      }
+    }
   } finally {
     dnsLoading.value = false
   }

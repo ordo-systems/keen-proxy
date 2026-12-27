@@ -134,6 +134,17 @@ test('safe report includes sanitized DNS check results without claiming leak pro
     latency_ms: 45,
     error: 'check_failed',
   })
+
+  const demoDNS: DNSCheck = {
+    demo: true,
+    rcode: 0,
+    latency_ms: 0,
+    route: 'demo',
+    error: 'Demo: network requests are disabled',
+  }
+  const demoReport = safeDiagnosticsReport(null, null, 'one', false, true, demoDNS)
+  assert.equal(demoReport.demo, true)
+  assert.equal(demoReport.dns_check, null)
 })
 test('DNS check status text never labels non-zero RCODE without error text as NOERROR', () => {
   assert.equal(dnsCheckStatusText({ rcode: 0, latency_ms: 10, route: 'direct' }), 'NOERROR')

@@ -2,6 +2,7 @@ package journal
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,19 +116,65 @@ func TestBufferedFlushOnErrorWithCooldown(t *testing.T) {
 		assert.Equal(t, "boot", got[0].Message)
 		assert.Equal(t, "first error", got[1].Message)
 
-		// Second ERROR within 30s cooldown stays buffered.
+		// Second ERROR within 30s cooldown stays buffered until cooldown ends.
 		time.Sleep(errorFlushCooldown - time.Second)
 		j.Add(Entry{Level: "ERROR", Message: "storm error"})
 		got = readJSONLEntries(t, path)
 		require.Len(t, got, 2, "error within cooldown bypassed rate limit")
 
-		// ERROR once cooldown expires flushes both itself and the queued storm error.
+		// Once cooldown expires, the buffered ERROR flushes automatically without
+		// waiting for the 30-minute FlushInterval or another event.
 		time.Sleep(time.Second)
+		synctest.Wait()
+		got = readJSONLEntries(t, path)
+		require.Len(t, got, 3, "buffered error must flush when cooldown expires")
+		assert.Equal(t, "storm error", got[2].Message)
+
+		// Another ERROR immediately after the cooldown flush is rate-limited again,
+		// while an ERROR after a full cooldown flushes immediately.
+		time.Sleep(errorFlushCooldown)
 		j.Add(Entry{Level: "ERROR", Message: "after cooldown"})
 		got = readJSONLEntries(t, path)
 		require.Len(t, got, 4)
-		assert.Equal(t, "storm error", got[2].Message)
 		assert.Equal(t, "after cooldown", got[3].Message)
+	})
+}
+
+func TestBufferedErrorShortensPendingRegularTimer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "system.jsonl")
+	synctest.Test(t, func(t *testing.T) {
+		j := New(Options{
+			File:          path,
+			FlushInterval: 30 * time.Minute,
+			FlushBytes:    64 << 10,
+			FlushOnError:  true,
+		})
+		defer j.Close()
+
+		// First ERROR flushes immediately and starts the 30s cooldown.
+		j.Add(Entry{Level: "ERROR", Message: "first error"})
+		require.Len(t, readJSONLEntries(t, path), 1)
+
+		// An INFO entry arms the regular 30-minute timer.
+		time.Sleep(5 * time.Second)
+		j.Add(Entry{Level: "INFO", Message: "between errors"})
+		require.Len(t, readJSONLEntries(t, path), 1)
+
+		// A second ERROR during cooldown must shorten the 30-minute timer to the
+		// remaining cooldown window (25s).
+		j.Add(Entry{Level: "ERROR", Message: "second error"})
+		require.Len(t, readJSONLEntries(t, path), 1)
+
+		time.Sleep(errorFlushCooldown - 6*time.Second)
+		synctest.Wait()
+		require.Len(t, readJSONLEntries(t, path), 1, "flushed before cooldown expired")
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		got := readJSONLEntries(t, path)
+		require.Len(t, got, 3, "expected INFO and second ERROR to flush when cooldown ended")
+		assert.Equal(t, "between errors", got[1].Message)
+		assert.Equal(t, "second error", got[2].Message)
 	})
 }
 
@@ -479,5 +526,56 @@ func TestBufferedRescansAfterOversizedRetry(t *testing.T) {
 		assert.Equal(t, uint64(25), got[0].ID)
 		assert.Equal(t, uint64(26), got[1].ID)
 		assert.Equal(t, "after oversized", got[1].Message)
+	})
+}
+
+func TestBufferedRescanRunsOnceAcrossMultipleAdds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "routes.jsonl")
+
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, os.Mkdir(path, 0o700))
+
+		j := New(Options{
+			File:          path,
+			FlushInterval: 30 * time.Minute,
+			FlushBytes:    256 << 10,
+		})
+		defer j.Close()
+
+		// Trigger outage while the active file is unavailable, then let backoff expire.
+		j.Add(Entry{Host: "during-outage.example"})
+		time.Sleep(persistenceBackoff + time.Second)
+
+		// Storage returns with history up to ID 25.
+		require.NoError(t, os.Remove(path))
+		prior := []byte("{\"id\":25,\"host\":\"prior.example\"}\n")
+		require.NoError(t, os.WriteFile(path, prior, 0o600))
+
+		// First eligible Add scans disk once and reconciles IDs.
+		first := j.Add(Entry{Host: "first.example"})
+		require.Equal(t, uint64(26), first.ID)
+
+		// Replace the active file with a directory. If subsequent buffered Adds
+		// re-ran scanHistory, they would hit an open error, enter outage backoff,
+		// and discard pending entries.
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.Mkdir(path, 0o700))
+
+		for i := 0; i < 5; i++ {
+			e := j.Add(Entry{Host: fmt.Sprintf("route-%d.example", i)})
+			require.Equal(t, uint64(27+i), e.ID)
+		}
+
+		// Restore the history file before Flush; all 6 buffered entries must persist.
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.WriteFile(path, prior, 0o600))
+		require.NoError(t, j.Flush())
+
+		got := readJSONLEntries(t, path)
+		require.Len(t, got, 7)
+		assert.Equal(t, uint64(25), got[0].ID)
+		assert.Equal(t, uint64(26), got[1].ID)
+		assert.Equal(t, uint64(31), got[6].ID)
 	})
 }

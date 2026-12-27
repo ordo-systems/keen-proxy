@@ -183,11 +183,13 @@ type Journal struct {
 	subs           map[*subscriber]struct{}
 	retryAt        time.Time // Nonzero while persistence is degraded.
 	diskID         uint64    // Highest known persisted ID, including any retained backup.
-	rescan         bool      // Reconcile restored history before appending.
-	pending        []Entry   // Eligible entries buffered in RAM awaiting batch flush.
+	rescan         bool        // Reconcile restored history before appending.
+	idsReconciled  bool        // Avoid repeating add-time history scans before the next flush.
+	pending        []Entry     // Eligible entries buffered in RAM awaiting batch flush.
 	pendingBytes   int64
-	flushTimer     *time.Timer // Armed only when pending is non-empty and FlushInterval > 0.
+	flushTimer     *time.Timer // Armed only when pending is non-empty.
 	flushTimerGen  uint64
+	flushDeadline  time.Time // Scheduled fire time for flushTimer.
 	lastErrorFlush time.Time // Rate-limits immediate FlushOnError writes.
 	closed         bool
 }
@@ -485,15 +487,18 @@ func (j *Journal) addLocked(e Entry) (Entry, error) {
 	if j.buffered() {
 		var reportErr error
 		skipEnqueue := false
-		if j.rescan && j.opt.File != "" && !j.closed && e.storage == pending && e.persistAt(j.logLevel) &&
+		if j.rescan && !j.idsReconciled && j.opt.File != "" && !j.closed && e.storage == pending && e.persistAt(j.logLevel) &&
 			(j.retryAt.IsZero() || !time.Now().Before(j.retryAt)) {
 			// An unreadable backup does not make the active file unsafe to use.
 			// Keep j.rescan set until flushLocked actually persists an entry so
-			// skipped oversized records still trigger reconciliation later.
+			// skipped oversized records still trigger reconciliation later, while
+			// idsReconciled prevents repeating full disk scans on every buffered Add.
 			if _, err := j.scanHistory(false); err != nil {
 				j.clearPendingLocked()
 				reportErr = j.pauseLocked(err)
 				skipEnqueue = true
+			} else {
+				j.idsReconciled = true
 			}
 		}
 		e = j.recordLocked(e)
@@ -615,23 +620,40 @@ func (j *Journal) enqueueLocked(e Entry) error {
 		j.pendingBytes += cost
 	}
 	flushNow := j.opt.FlushBytes > 0 && j.pendingBytes >= int64(j.opt.FlushBytes)
-	if !flushNow && j.opt.FlushOnError && e.Level == "ERROR" &&
-		(j.lastErrorFlush.IsZero() || !now.Before(j.lastErrorFlush.Add(errorFlushCooldown))) {
-		j.lastErrorFlush = now
-		flushNow = true
+	var errorCooldownDelay time.Duration
+	if !flushNow && j.opt.FlushOnError && e.Level == "ERROR" {
+		if j.lastErrorFlush.IsZero() || !now.Before(j.lastErrorFlush.Add(errorFlushCooldown)) {
+			j.lastErrorFlush = now
+			flushNow = true
+		} else {
+			errorCooldownDelay = j.lastErrorFlush.Add(errorFlushCooldown).Sub(now)
+		}
 	}
 	if flushNow {
 		_, reportErr := j.flushLocked()
 		return reportErr
 	}
-	if j.opt.FlushInterval > 0 && j.flushTimer == nil {
-		j.flushTimerGen++
-		gen := j.flushTimerGen
-		j.flushTimer = time.AfterFunc(j.opt.FlushInterval, func() {
-			j.flushFromTimer(gen)
-		})
+	delay := j.opt.FlushInterval
+	if errorCooldownDelay > 0 && (delay <= 0 || errorCooldownDelay < delay) {
+		delay = errorCooldownDelay
+	}
+	if delay > 0 {
+		j.armFlushTimerLocked(now, delay)
 	}
 	return nil
+}
+
+func (j *Journal) armFlushTimerLocked(now time.Time, delay time.Duration) {
+	deadline := now.Add(delay)
+	if j.flushTimer != nil && !deadline.Before(j.flushDeadline) {
+		return
+	}
+	j.stopFlushTimerLocked()
+	gen := j.flushTimerGen
+	j.flushDeadline = deadline
+	j.flushTimer = time.AfterFunc(delay, func() {
+		j.flushFromTimer(gen)
+	})
 }
 
 func (j *Journal) flushFromTimer(gen uint64) {
@@ -641,6 +663,7 @@ func (j *Journal) flushFromTimer(gen uint64) {
 		return
 	}
 	j.flushTimer = nil
+	j.flushDeadline = time.Time{}
 	_, reportErr := j.flushLocked()
 	j.mu.Unlock()
 	if reportErr != nil {
@@ -654,12 +677,14 @@ func (j *Journal) stopFlushTimerLocked() {
 		j.flushTimer.Stop()
 		j.flushTimer = nil
 	}
+	j.flushDeadline = time.Time{}
 }
 
 func (j *Journal) clearPendingLocked() {
 	clear(j.pending)
 	j.pending = nil
 	j.pendingBytes = 0
+	j.idsReconciled = false
 }
 
 func (j *Journal) setRingStorageLocked(id uint64, st entryStorage) {
@@ -713,6 +738,7 @@ func (j *Journal) flushLocked() (opErr, reportErr error) {
 	var batch []byte
 	var records []batchRecord
 	wroteAny := false
+	flushedError := false
 
 	for i := range j.pending {
 		e := &j.pending[i]
@@ -750,6 +776,9 @@ func (j *Journal) flushLocked() (opErr, reportErr error) {
 				}
 			}
 		}
+		if e.Level == "ERROR" {
+			flushedError = true
+		}
 		batch = append(batch, raw...)
 		jsonEnd := len(batch)
 		batch = append(batch, '\n')
@@ -771,12 +800,16 @@ func (j *Journal) flushLocked() (opErr, reportErr error) {
 	if wroteAny {
 		j.rescan = false
 		j.retryAt = time.Time{}
+		if j.opt.FlushOnError && flushedError {
+			j.lastErrorFlush = time.Now()
+		}
 	}
 	return nil, nil
 }
 
 func (j *Journal) pauseLocked(err error) error {
 	_ = j.closeFileLocked()
+	j.idsReconciled = false
 	first := j.retryAt.IsZero()
 	j.retryAt = time.Now().Add(persistenceBackoff)
 	if first {

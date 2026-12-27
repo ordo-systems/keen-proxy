@@ -201,6 +201,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 func (d *Daemon) restoreNDMSDNSAttemptLocked(saved ndmsDNSState) {
 	gen := d.ndmsDNS.generation
 	d.ndmsDNS = saved
+	d.ndmsDNS.builtCfg = nil
 	if gen > d.ndmsDNS.generation {
 		d.ndmsDNS.generation = gen
 	}

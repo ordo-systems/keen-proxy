@@ -18,13 +18,15 @@ type NDMSDNSStatus struct {
 }
 
 // ndmsDNSState tracks the last polled raw NDMS static host table, the
-// effective filtered record set derived from it, and a monotonic generation
+// effective filtered record set derived from it, the config pointer used to
+// build the currently published LocalDNS index, and a monotonic generation
 // incremented on every poll observation or Apply NDMSRecords transition.
 type ndmsDNSState struct {
 	raw        []ndms.DNSHost
 	loaded     bool
 	reason     string
 	active     []model.DNSRecord
+	builtCfg   *model.Config
 	generation uint64
 }
 
@@ -39,7 +41,7 @@ type ndmsDNSPreviewCall struct {
 	done    chan struct{}
 	hosts   []ndms.DNSHost
 	reason  string
-	waiters int
+	waiters int // test hook: number of callers awaiting this in-flight preview
 }
 
 func (s *ndmsDNSState) observe(hosts []ndms.DNSHost, reason string) {
@@ -49,6 +51,13 @@ func (s *ndmsDNSState) observe(hosts []ndms.DNSHost, reason string) {
 		s.raw = hosts
 		s.loaded = true
 	}
+}
+
+func (s *ndmsDNSState) clear() {
+	s.generation++
+	s.raw = nil
+	s.loaded = false
+	s.reason = ""
 }
 
 func ndmsHostsToRecords(hosts []ndms.DNSHost) []model.DNSRecord {
@@ -83,8 +92,9 @@ func (d *Daemon) pollNDMSDNS(ctx context.Context) ([]ndms.DNSHost, string) {
 }
 
 // rebuildLocalDNSLocked recomputes the effective imported records and publishes
-// the combined LocalDNS index atomically. It reports whether the effective
-// imported record set changed.
+// the combined LocalDNS index atomically when the config pointer or effective
+// imported set changed. It reports whether the effective imported record set
+// changed.
 func (d *Daemon) rebuildLocalDNSLocked() bool {
 	var imported []model.DNSRecord
 	var manual []model.DNSRecord
@@ -95,7 +105,11 @@ func (d *Daemon) rebuildLocalDNSLocked() bool {
 		}
 	}
 	changed := !slices.Equal(d.ndmsDNS.active, imported)
+	if !changed && d.ndmsDNS.builtCfg == d.cfg && d.localDNS.Load() != nil {
+		return false
+	}
 	d.ndmsDNS.active = imported
+	d.ndmsDNS.builtCfg = d.cfg
 	combined := model.NewLocalDNS(imported, manual)
 	d.localDNS.Store(&combined)
 	return changed

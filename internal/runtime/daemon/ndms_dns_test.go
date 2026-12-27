@@ -755,3 +755,71 @@ func TestNDMSDNSStaleApplyDoesNotOverwriteNewerWatchdog(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "192.168.1.50", ip.String())
 }
+
+func TestNDMSDNSUnchangedWatchdogPreservesLocalDNSPointer(t *testing.T) {
+	holdMemoryLimit(t)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+
+	hosts := []ndms.DNSHost{{Domain: "router.home.arpa", Address: "192.168.1.1"}}
+	d.readNDMS = func(context.Context) (ndmsSnapshot, string) { return ndmsSnapshot{}, "" }
+	d.readNDMSDNS = func(context.Context) ([]ndms.DNSHost, string) { return hosts, "" }
+
+	cfg := quietConfig(t)
+	cfg.DNS.NDMSRecords = true
+	require.NoError(t, d.Apply(t.Context(), cfg))
+
+	before := d.localDNS.Load()
+	require.NotNil(t, before)
+
+	// An unchanged watchdog poll must keep the same LocalDNS pointer so
+	// domainIndexFor and writeDNSLocked fast paths stay warm.
+	d.watch(t.Context())
+	require.Same(t, before, d.localDNS.Load())
+
+	// When the effective imported set changes, a new pointer is published.
+	hosts = []ndms.DNSHost{{Domain: "router.home.arpa", Address: "192.168.1.2"}}
+	d.watch(t.Context())
+	require.NotSame(t, before, d.localDNS.Load())
+	ip, ok := d.lookupLocalDNS("router.home.arpa")
+	require.True(t, ok)
+	require.Equal(t, "192.168.1.2", ip.String())
+}
+
+func TestNDMSDNSDisableClearsCachedSnapshot(t *testing.T) {
+	holdMemoryLimit(t)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+
+	var failPoll atomic.Bool
+	d.readNDMS = func(context.Context) (ndmsSnapshot, string) { return ndmsSnapshot{}, "" }
+	d.readNDMSDNS = func(context.Context) ([]ndms.DNSHost, string) {
+		if failPoll.Load() {
+			return nil, ndms.ReasonRead
+		}
+		return []ndms.DNSHost{{Domain: "old.home.arpa", Address: "192.168.1.40"}}, ""
+	}
+
+	cfg := quietConfig(t)
+	cfg.DNS.NDMSRecords = true
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	require.Equal(t, "ready", d.NDMSLocalDNS(t.Context()).State)
+
+	// Disabling import clears the cached snapshot.
+	off := d.Config()
+	off.DNS.NDMSRecords = false
+	require.NoError(t, d.Apply(t.Context(), off))
+
+	// Re-enabling later while RCI is unreachable must report unavailable, not stale old hosts.
+	failPoll.Store(true)
+	onAgain := d.Config()
+	onAgain.DNS.NDMSRecords = true
+	require.NoError(t, d.Apply(t.Context(), onAgain))
+
+	st := d.NDMSLocalDNS(t.Context())
+	require.Equal(t, "unavailable", st.State)
+	require.Equal(t, ndms.ReasonRead, st.Reason)
+	require.Empty(t, st.Records)
+	_, ok := d.lookupLocalDNS("old.home.arpa")
+	require.False(t, ok)
+}

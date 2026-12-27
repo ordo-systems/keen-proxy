@@ -134,7 +134,7 @@ KeenProxy reads static `ip host` records from the router's local, read-only NDMS
 
 KeenProxy rejects the entire poll if the JSON is invalid, any record has a missing or non-string `domain` or `address` field, or the response exceeds 4096 records or 1 MiB. Previously loaded records stay active as `stale`; no partial result replaces them.
 
-In a structurally valid response, KeenProxy skips ineligible records individually and keeps the remaining valid exact names with unicast IPv4 addresses. This excludes IPv6 and loopback addresses, wildcards, invalid names or addresses, and addresses in `198.18.0.0/15` while FakeIP is active. If the router has multiple entries for the same name, the first eligible entry wins. A manual `dns.records` entry with the same exact name overrides the imported entry.
+In a structurally valid response, KeenProxy skips ineligible records individually and keeps the remaining valid exact names with unicast IPv4 addresses. This excludes IPv6 and loopback addresses, wildcards, invalid names or addresses, and addresses in `198.18.0.0/15` while FakeIP is active. If the router has multiple entries for the same name, the first eligible entry wins. A manual `dns.records` entry with the same exact name overrides the imported entry; an imported exact name still takes precedence over a manual wildcard (`*.suffix`), following the general exact-before-wildcard rule.
 
 Manual and imported records follow the same DNS rules:
 

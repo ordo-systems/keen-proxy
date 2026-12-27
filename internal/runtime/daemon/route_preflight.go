@@ -32,9 +32,9 @@ func (d *Daemon) activeTProxyInterfacesLocked(previousPlan netfilter.Plan) []str
 // a route with next's Mark and Table, and reports whether active contains any
 // interface absent from next (meaning a post-commit prune to next is required).
 func unionTProxyRoute(active []string, next netfilter.TProxyRoute) (netfilter.TProxyRoute, bool) {
-	nextSet := make(map[string]bool, len(next.Interfaces))
-	union := make([]string, 0, len(active)+len(next.Interfaces))
-	seen := make(map[string]bool, len(active)+len(next.Interfaces))
+	nextSet := make(map[string]bool)
+	var union []string
+	seen := make(map[string]bool)
 	for _, iface := range next.Interfaces {
 		if iface = strings.TrimSpace(iface); iface != "" && !seen[iface] {
 			nextSet[iface] = true

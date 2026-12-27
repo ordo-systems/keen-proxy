@@ -4,6 +4,7 @@
 package journal
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -125,6 +126,15 @@ type Options struct {
 	// Dedup increments the last entry's Count for consecutive matching
 	// messages within DedupWindow instead of adding another entry.
 	Dedup bool
+	// FlushInterval batches disk writes in memory and flushes on a one-shot
+	// timer armed only while pending entries exist. Zero keeps writes synchronous
+	// unless FlushBytes is set.
+	FlushInterval time.Duration
+	// FlushBytes triggers an immediate batch flush once pending entries reach
+	// this approximate byte size.
+	FlushBytes int
+	// FlushOnError flushes ERROR entries immediately, rate-limited by errorFlushCooldown.
+	FlushOnError bool
 }
 
 const (
@@ -139,6 +149,7 @@ const (
 
 	dedupWindow        = 10 * time.Minute
 	persistenceBackoff = time.Minute
+	errorFlushCooldown = 30 * time.Second
 	maxSubscriberQueue = 256
 )
 
@@ -173,6 +184,12 @@ type Journal struct {
 	retryAt        time.Time // Nonzero while persistence is degraded.
 	diskID         uint64    // Highest known persisted ID, including any retained backup.
 	rescan         bool      // Reconcile restored history before appending.
+	pending        []Entry   // Eligible entries buffered in RAM awaiting batch flush.
+	pendingBytes   int64
+	flushTimer     *time.Timer // Armed only when pending is non-empty and FlushInterval > 0.
+	flushTimerGen  uint64
+	lastErrorFlush time.Time // Rate-limits immediate FlushOnError writes.
+	closed         bool
 }
 
 // New creates a journal and restores persisted history when a file is configured.
@@ -435,6 +452,10 @@ func (j *Journal) AddConnectionError(source netip.Addr, message string) {
 	j.Add(e)
 }
 
+func (j *Journal) buffered() bool {
+	return j.opt.FlushInterval > 0 || j.opt.FlushBytes > 0
+}
+
 func (j *Journal) addLocked(e Entry) (Entry, error) {
 	skip, previous := 0, j.next-1
 	if !e.connectionSource.IsValid() {
@@ -447,7 +468,12 @@ func (j *Journal) addLocked(e Entry) (Entry, error) {
 			e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
 			last.Time = e.Time
-			err := j.writeLocked(last)
+			var err error
+			if j.buffered() {
+				err = j.enqueueLocked(*last)
+			} else {
+				err = j.writeLocked(last)
+			}
 			j.publishLocked(*last)
 			return *last, err
 		}
@@ -455,6 +481,30 @@ func (j *Journal) addLocked(e Entry) (Entry, error) {
 	e.ID, e.storage = 0, pending
 	if e.connectionSource.IsValid() {
 		e.storage = memoryOnly
+	}
+	if j.buffered() {
+		var reportErr error
+		skipEnqueue := false
+		if j.rescan && j.opt.File != "" && !j.closed && e.storage == pending && e.persistAt(j.logLevel) &&
+			(j.retryAt.IsZero() || !time.Now().Before(j.retryAt)) {
+			// An unreadable backup does not make the active file unsafe to use.
+			// Keep j.rescan set until flushLocked actually persists an entry so
+			// skipped oversized records still trigger reconciliation later.
+			if _, err := j.scanHistory(false); err != nil {
+				j.clearPendingLocked()
+				reportErr = j.pauseLocked(err)
+				skipEnqueue = true
+			}
+		}
+		e = j.recordLocked(e)
+		if e.ID == 0 {
+			return e, reportErr
+		}
+		if !skipEnqueue {
+			reportErr = j.enqueueLocked(e)
+		}
+		j.publishLocked(e)
+		return e, reportErr
 	}
 	err := j.writeLocked(&e)
 	e = j.recordLocked(e)
@@ -509,7 +559,7 @@ func (e *Entry) persistAt(level string) bool {
 // writeLocked returns an error only when entering a persistence outage.
 // A zero ID marks a new entry that has not been published yet.
 func (j *Journal) writeLocked(e *Entry) error {
-	if j.opt.File == "" || e.storage != pending || !e.persistAt(j.logLevel) || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
+	if j.opt.File == "" || j.closed || e.storage != pending || !e.persistAt(j.logLevel) || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
 		return nil
 	}
 	if j.rescan {
@@ -546,6 +596,185 @@ func (j *Journal) writeLocked(e *Entry) error {
 	return nil
 }
 
+func (j *Journal) enqueueLocked(e Entry) error {
+	if j.opt.File == "" || j.closed || e.storage != pending || !e.persistAt(j.logLevel) {
+		return nil
+	}
+	now := time.Now()
+	if !j.retryAt.IsZero() && now.Before(j.retryAt) {
+		j.clearPendingLocked()
+		return nil
+	}
+	cost := entryBytes(&e)
+	if n := len(j.pending); n > 0 && j.pending[n-1].ID == e.ID {
+		j.pendingBytes -= entryBytes(&j.pending[n-1])
+		j.pending[n-1] = e
+		j.pendingBytes += cost
+	} else {
+		j.pending = append(j.pending, e)
+		j.pendingBytes += cost
+	}
+	flushNow := j.opt.FlushBytes > 0 && j.pendingBytes >= int64(j.opt.FlushBytes)
+	if !flushNow && j.opt.FlushOnError && e.Level == "ERROR" &&
+		(j.lastErrorFlush.IsZero() || !now.Before(j.lastErrorFlush.Add(errorFlushCooldown))) {
+		j.lastErrorFlush = now
+		flushNow = true
+	}
+	if flushNow {
+		_, reportErr := j.flushLocked()
+		return reportErr
+	}
+	if j.opt.FlushInterval > 0 && j.flushTimer == nil {
+		j.flushTimerGen++
+		gen := j.flushTimerGen
+		j.flushTimer = time.AfterFunc(j.opt.FlushInterval, func() {
+			j.flushFromTimer(gen)
+		})
+	}
+	return nil
+}
+
+func (j *Journal) flushFromTimer(gen uint64) {
+	j.mu.Lock()
+	if j.closed || j.flushTimerGen != gen {
+		j.mu.Unlock()
+		return
+	}
+	j.flushTimer = nil
+	_, reportErr := j.flushLocked()
+	j.mu.Unlock()
+	if reportErr != nil {
+		j.reportPersistenceFailure(reportErr)
+	}
+}
+
+func (j *Journal) stopFlushTimerLocked() {
+	j.flushTimerGen++
+	if j.flushTimer != nil {
+		j.flushTimer.Stop()
+		j.flushTimer = nil
+	}
+}
+
+func (j *Journal) clearPendingLocked() {
+	clear(j.pending)
+	j.pending = nil
+	j.pendingBytes = 0
+}
+
+func (j *Journal) setRingStorageLocked(id uint64, st entryStorage) {
+	if idx, ok := slices.BinarySearchFunc(j.ring, id, func(e Entry, target uint64) int {
+		return cmp.Compare(e.ID, target)
+	}); ok {
+		j.ring[idx].storage = st
+	}
+}
+
+type batchRecord struct {
+	id      uint64
+	jsonEnd int
+}
+
+func (j *Journal) writeBatchLocked(batch []byte, records []batchRecord) error {
+	n, err := j.file.Write(batch)
+	j.size += int64(n)
+	for _, rec := range records {
+		if n < rec.jsonEnd {
+			break
+		}
+		// A complete JSON row counts even if only its newline was lost.
+		j.diskID = max(j.diskID, rec.id)
+		j.setRingStorageLocked(rec.id, savedActive)
+	}
+	return err
+}
+
+// flushLocked writes buffered entries to disk. opErr reports any underlying I/O
+// failure to direct callers; reportErr is non-nil only when first entering a
+// persistence outage so warnings remain bounded to one per outage.
+func (j *Journal) flushLocked() (opErr, reportErr error) {
+	j.stopFlushTimerLocked()
+	if len(j.pending) == 0 || j.opt.File == "" {
+		j.clearPendingLocked()
+		return nil, nil
+	}
+	if !j.retryAt.IsZero() && time.Now().Before(j.retryAt) {
+		j.clearPendingLocked()
+		return nil, nil
+	}
+	if j.rescan {
+		// An unreadable backup does not make the active file unsafe to use.
+		if _, err := j.scanHistory(false); err != nil {
+			j.clearPendingLocked()
+			return err, j.pauseLocked(err)
+		}
+	}
+
+	var batch []byte
+	var records []batchRecord
+	wroteAny := false
+
+	for i := range j.pending {
+		e := &j.pending[i]
+		if e.ID <= j.diskID {
+			j.setRingStorageLocked(e.ID, memoryOnly)
+			continue
+		}
+		raw, err := json.Marshal(e)
+		if err != nil || int64(len(raw)) >= j.opt.MaxBytes {
+			j.setRingStorageLocked(e.ID, memoryOnly)
+			continue
+		}
+		lineLen := int64(len(raw)) + 1
+		if j.file == nil {
+			if err := j.openLocked(); err != nil {
+				j.rescan = true
+				j.clearPendingLocked()
+				return err, j.pauseLocked(err)
+			}
+		}
+		if j.size+int64(len(batch))+lineLen > j.opt.MaxBytes {
+			if len(batch) > 0 {
+				if err := j.writeBatchLocked(batch, records); err != nil {
+					j.clearPendingLocked()
+					return err, j.pauseLocked(err)
+				}
+				wroteAny = true
+				batch = batch[:0]
+				records = records[:0]
+			}
+			if j.size > j.opt.MaxBytes-lineLen {
+				if err := j.rotateLocked(); err != nil {
+					j.clearPendingLocked()
+					return err, j.pauseLocked(err)
+				}
+			}
+		}
+		batch = append(batch, raw...)
+		jsonEnd := len(batch)
+		batch = append(batch, '\n')
+		records = append(records, batchRecord{id: e.ID, jsonEnd: jsonEnd})
+	}
+
+	if len(batch) > 0 {
+		if err := j.writeBatchLocked(batch, records); err != nil {
+			j.clearPendingLocked()
+			return err, j.pauseLocked(err)
+		}
+		wroteAny = true
+	}
+
+	j.clearPendingLocked()
+	if err := j.closeFileLocked(); err != nil {
+		return err, j.pauseLocked(err)
+	}
+	if wroteAny {
+		j.rescan = false
+		j.retryAt = time.Time{}
+	}
+	return nil, nil
+}
+
 func (j *Journal) pauseLocked(err error) error {
 	_ = j.closeFileLocked()
 	first := j.retryAt.IsZero()
@@ -553,6 +782,33 @@ func (j *Journal) pauseLocked(err error) error {
 	if first {
 		return err
 	}
+	return nil
+}
+
+func (j *Journal) rotateLocked() error {
+	if err := j.closeFileLocked(); err != nil {
+		return err
+	}
+	if err := os.Rename(j.opt.File, j.opt.File+".1"); err != nil {
+		j.rescan = true
+		return err
+	}
+	// Rotation replaces the previous backup. Keep in-memory rows, but
+	// only the previous active rows can still match a disk backup row.
+	for i := range j.ring {
+		switch j.ring[i].storage {
+		case savedBackup:
+			j.ring[i].storage = memoryOnly
+		case savedActive:
+			j.ring[i].storage = savedBackup
+		}
+	}
+	f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		j.rescan = true
+		return err
+	}
+	j.file, j.size = f, 0
 	return nil
 }
 
@@ -564,29 +820,9 @@ func (j *Journal) appendLocked(raw []byte) (int, error) {
 		}
 	}
 	if j.size > j.opt.MaxBytes-int64(len(raw)) {
-		if err := j.closeFileLocked(); err != nil {
+		if err := j.rotateLocked(); err != nil {
 			return 0, err
 		}
-		if err := os.Rename(j.opt.File, j.opt.File+".1"); err != nil {
-			j.rescan = true
-			return 0, err
-		}
-		// Rotation replaces the previous backup. Keep in-memory rows, but
-		// only the previous active rows can still match a disk backup row.
-		for i := range j.ring {
-			switch j.ring[i].storage {
-			case savedBackup:
-				j.ring[i].storage = memoryOnly
-			case savedActive:
-				j.ring[i].storage = savedBackup
-			}
-		}
-		f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			j.rescan = true
-			return 0, err
-		}
-		j.file, j.size = f, 0
 	}
 	n, err := j.file.Write(raw)
 	j.size += int64(n)
@@ -933,11 +1169,27 @@ func Format(kind Kind, e Entry) string {
 	}
 }
 
-// Close releases the optional append file under the journal lock.
+// Flush writes any buffered journal entries to disk.
+func (j *Journal) Flush() error {
+	j.mu.Lock()
+	opErr, reportErr := j.flushLocked()
+	j.mu.Unlock()
+	if reportErr != nil {
+		j.reportPersistenceFailure(reportErr)
+	}
+	return opErr
+}
+
+// Close flushes buffered entries and releases the optional append file under the journal lock.
 func (j *Journal) Close() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	j.closed = true
+	_, reportErr := j.flushLocked()
 	_ = j.closeFileLocked()
+	j.mu.Unlock()
+	if reportErr != nil {
+		j.reportPersistenceFailure(reportErr)
+	}
 }
 
 func (j *Journal) closeFileLocked() error {
@@ -951,6 +1203,19 @@ func (j *Journal) closeFileLocked() error {
 
 // Set contains the daemon's route, audit, and system journals.
 type Set map[Kind]*Journal
+
+// Flush writes buffered entries for every journal in the set.
+func (s Set) Flush() error {
+	var errs []error
+	for _, j := range s {
+		if j != nil {
+			if err := j.Flush(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // SetLogLevel changes future writes without clearing live or on-disk history.
 func (s Set) SetLogLevel(level string) {
@@ -974,9 +1239,18 @@ func NewSet(dir string) Set {
 		return filepath.Join(dir, name+".jsonl")
 	}
 	set := Set{
-		Routes: New(Options{Memory: 5000, MemoryBytes: RoutesMemoryBytes, File: file("routes"), MaxBytes: 4 << 20}),
-		Audit:  New(Options{Memory: 2000, MemoryBytes: AuditMemoryBytes, File: file("audit"), MaxBytes: 1 << 20}),
-		System: New(Options{Memory: 3000, MemoryBytes: SystemMemoryBytes, File: file("system"), MaxBytes: 2 << 20, Dedup: true}),
+		Routes: New(Options{
+			Memory: 5000, MemoryBytes: RoutesMemoryBytes, File: file("routes"), MaxBytes: 4 << 20,
+			FlushInterval: 30 * time.Minute, FlushBytes: 256 << 10,
+		}),
+		Audit: New(Options{
+			Memory: 2000, MemoryBytes: AuditMemoryBytes, File: file("audit"), MaxBytes: 1 << 20,
+			FlushInterval: 10 * time.Second, FlushBytes: 16 << 10,
+		}),
+		System: New(Options{
+			Memory: 3000, MemoryBytes: SystemMemoryBytes, File: file("system"), MaxBytes: 2 << 20, Dedup: true,
+			FlushInterval: 30 * time.Minute, FlushBytes: 64 << 10, FlushOnError: true,
+		}),
 	}
 	for _, j := range set {
 		j.system = set[System]

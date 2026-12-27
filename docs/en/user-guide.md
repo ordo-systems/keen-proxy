@@ -668,7 +668,7 @@ The panel accepts YAML backup files up to 3 MiB for preview and processes only o
 
 In **Settings → System**, choose **Log level for journal files** and click **Apply**. Changing the level requires the panel token, even on a trusted network. The setting (`system.log_level` in a YAML backup) takes effect without a restart.
 
-| Level | New records written to disk |
+| Level | New records eligible for disk writes |
 |---|---|
 | `silent` | None, including errors and audit events |
 | `error` | System errors and failed audit actions |
@@ -676,13 +676,25 @@ In **Settings → System**, choose **Log level for journal files** and click **A
 | `info` (default) | Also route decisions, routine audit events and system information |
 | `debug` | Also KeenProxy debug messages. The embedded sing-box keeps its own warning threshold. |
 
-Choose `error` or `silent` to avoid writing every connection to flash. Existing files stay in place. Ordinary recent events remain in bounded memory and are available in **Logs** and exports. At every level, the extra TCP dial-failure rows with the client IP appear only in the panel, never in journal files, text log downloads, or the diagnostic ZIP. Events kept only in memory are lost on restart. The setting does not control standard error, the router's own logs or configuration saves.
+Choose `warning`, `error` or `silent` to stop saving new route decisions to flash. Existing files stay in place, and records already queued for disk writes can still be flushed. The setting does not control standard error, the router's own logs or configuration saves.
 
 The new level also applies to the audit event for the change itself. At `silent` that event stays in memory. If Apply succeeds but saving the configuration fails, the new level is already active. Until the save retry succeeds, a restart can restore the old level.
 
-After a write failure, KeenProxy pauses writes to that journal for one minute. Changing the level does not cancel the pause. The next eligible event after the pause triggers a retry. KeenProxy does not copy the backlog from memory to disk.
+KeenProxy buffers eligible records in RAM and writes them in batches. For each batch, the timer starts with the first queued record. The batch flushes when the timer expires or the buffer reaches its approximate size threshold, whichever comes first:
 
-The default directory is `/opt/var/lib/keenproxy/journal/` on Entware and `/var/lib/keenproxy/journal/` on native OpenWrt. Each file keeps one rotated backup: `routes.jsonl` (4 MiB per file), `audit.jsonl` (1 MiB) and `system.jsonl` (2 MiB).
+| File | Timer | Buffer threshold | Rotation limit per file |
+|---|---|---|---|
+| `routes.jsonl` | 30 minutes | 256 KiB | 4 MiB |
+| `audit.jsonl` | 10 seconds | 16 KiB | 1 MiB |
+| `system.jsonl` | 30 minutes | 64 KiB | 2 MiB |
+
+An eligible `ERROR` can flush the system journal immediately. This extra trigger has a 30-second cooldown; the timer and size triggers still apply. On graceful shutdown (`SIGTERM` or `SIGINT`), KeenProxy flushes pending batches without waiting for the timers. A sudden power loss or forced stop can lose recent unflushed records. Records not eligible for disk writes do not survive a restart.
+
+Recent ordinary records are available in **Logs**, text downloads and the diagnostic ZIP without waiting for a flush. Extra TCP dial-failure rows with the client IP still appear only in the panel.
+
+After a write failure, KeenProxy pauses writes to that journal for one minute and discards the unwritten batch from the disk queue rather than replaying it. Changing the level does not cancel the pause. The first eligible event after the pause starts a new batch, which retries the write at its next flush.
+
+The default directory is `/opt/var/lib/keenproxy/journal/` on Entware and `/var/lib/keenproxy/journal/` on native OpenWrt. Each file keeps one rotated backup.
 
 ### Soft memory limit
 

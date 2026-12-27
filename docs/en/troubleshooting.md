@@ -60,13 +60,15 @@ Look for `startup phase started` and `startup phase finished` in the System jour
 
 ## Journal entries disappear after a restart
 
-Check the [journal file level](user-guide.md#journal-files) first. At `warning` or `error`, routine startup messages and route decisions stay in memory only. At `silent`, no new entries survive a restart. Select `info` and apply before reproducing a startup issue.
+Check the [journal file level](user-guide.md#journal-files) first. At `warning` or `error`, routine startup messages and route decisions stay in memory only. At `silent`, no new entries are queued for writing. Select `info` and apply before reproducing a startup issue.
+
+Even at `info`, recent records may be visible in the panel but not yet in the files. If the panel is reachable, download the text logs or diagnostic ZIP before restarting to capture recent records still in RAM. A graceful stop flushes pending batches; a forced stop or power loss can lose unflushed records.
 
 If KeenProxy cannot load or validate the configuration at startup, it cannot use the level in that file. The startup error may appear in `system.jsonl` even if the invalid file specifies `silent`.
 
 Check available space and permissions for the journal directory. For each affected journal, KeenProxy reports `journal persistence paused` with the affected path once per outage in the live System journal. The panel warning does not survive a restart. It also goes to standard error, which the native OpenWrt service forwards to the system log.
 
-KeenProxy waits at least one minute after each failed attempt before trying again on the next entry or repeated message that can be saved. If rotation fails, it does not append beyond the file's size limit. Skipped entries are not replayed after recovery, but a new occurrence of a repeated message can save its current count. Entries above the size limit stay in memory only.
+After each failed attempt, KeenProxy waits at least one minute before accepting another eligible entry or repeat for disk writing. It retries the write when that new batch flushes. If rotation fails, it does not append beyond the file's size limit. Skipped entries are not replayed after recovery, but a new occurrence of a repeated message can save its current count. Entries above the size limit stay in memory only.
 
 If only the rotated backup (`.1`) cannot be read, KeenProxy keeps writing to the active file and leaves the backup in place until normal rotation. Downloads can fail while the backup is unreadable. If it becomes readable before rotation, downloads include both files, but IDs can repeat or appear out of order. When loading history after a restart, the panel only loads backup records with IDs below the first ID in the active file.
 

@@ -66,6 +66,9 @@ type Input struct {
 	NDMSMembers map[string]string
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
 	RuleSetDir string
+	// DNSRuleSetDir holds ephemeral DNS fallback rule-sets (dns-*.json).
+	// Empty defaults to RuleSetDir.
+	DNSRuleSetDir string
 	// NativeRuleSetDir holds durable binary input assets, not derived files.
 	NativeRuleSetDir string
 }
@@ -242,7 +245,11 @@ func Compile(in Input) (Output, error) {
 		return Output{}, &IngressRuleBudgetMembership{err: budgetErr, Members: members}
 	}
 
-	engineConfig, geo := singBox(c, in.RuleSetDir, in.NativeRuleSetDir, networks, classes, conflictingClients, conns, chains, subChains, direct, scope, fakeIPNames, inline)
+	dnsRuleSetDir := in.DNSRuleSetDir
+	if dnsRuleSetDir == "" {
+		dnsRuleSetDir = in.RuleSetDir
+	}
+	engineConfig, geo := singBox(c, in.RuleSetDir, dnsRuleSetDir, in.NativeRuleSetDir, networks, classes, conflictingClients, conns, chains, subChains, direct, scope, fakeIPNames, inline)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
@@ -472,7 +479,7 @@ func manualSubscriptionOrder(selected string, backups, members []string) []strin
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []policy, classes []clientSourceClass, conflictingClients []string, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, direct *directRouting, scope *compiledOpenWrtScope, fakeIPNames []string, inlineClients bool) (obj, geoCodes) {
+func singBox(c *model.Config, ruleSetDir, dnsRuleSetDir, nativeRuleSetDir string, networks []policy, classes []clientSourceClass, conflictingClients []string, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, direct *directRouting, scope *compiledOpenWrtScope, fakeIPNames []string, inlineClients bool) (obj, geoCodes) {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
 	var udpInbound obj
@@ -486,7 +493,7 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		inbounds = append(inbounds, scopedTCPInbound(&scope.plan))
 		sniffIn = append(sniffIn, tagScopedTCPIn)
 	}
-	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir, nativeRuleSetDir)
+	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir, dnsRuleSetDir, nativeRuleSetDir)
 	fakeIPActive := len(fakeIPNames) != 0
 	rules := singBoxRoutePrelude(sniffIn, fakeIPActive, scope, blockSets, direct.tags, conflictingClients)
 	clientSets, clientRules := direct.clientRouting(c.Groups, classes, ruleSetDir, groupSets, inlineClients)

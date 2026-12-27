@@ -897,7 +897,7 @@ func TestSingBoxRenderingRegression(t *testing.T) {
 		}
 		classes := []clientSourceClass{{tag: "clients-off", sources: []string{"192.0.2.12/32"}}}
 		render := func() (obj, geoCodes) {
-			return singBox(c, "fixture-sets", "fixture-native", boundNetwork, classes, []string{"192.0.2.13/32"},
+			return singBox(c, "fixture-sets", "fixture-sets", "fixture-native", boundNetwork, classes, []string{"192.0.2.13/32"},
 				conns, nil, nil, newDirectRouting(c, nil, nil), scope, []string{"scope.example"}, true)
 		}
 		got, geo := render()
@@ -948,7 +948,7 @@ func TestSingBoxRenderingRegression(t *testing.T) {
 
 	t.Run("ordinary UDP does not gain binding or endpoint options", func(t *testing.T) {
 		c := &model.Config{Intercept: model.Intercept{Mode: model.InterceptTProxy, TCPPort: 15400, UDPPort: 15401}}
-		got, _ := singBox(c, "", "", nil, nil, nil, connOut{}, nil, nil, newDirectRouting(c, nil, nil), nil, nil, false)
+		got, _ := singBox(c, "", "", "", nil, nil, nil, connOut{}, nil, nil, newDirectRouting(c, nil, nil), nil, nil, false)
 		checkJSON(t, "ordinary UDP configuration", got, `{
 			"log":{"level":"warn","timestamp":true},
 			"inbounds":[
@@ -967,7 +967,7 @@ func TestSingBoxRenderingRegression(t *testing.T) {
 		c := &model.Config{Intercept: model.Intercept{Mode: model.InterceptRedirect, TCPPort: 15400, UDPPort: 15401}}
 		classes := []clientSourceClass{{tag: "clients-off", filename: "clients-off.json"}}
 		conns := connOut{endpoints: []obj{{"type": "tailscale", "tag": "other"}}}
-		got, _ := singBox(c, "fixture-sets", "", boundNetwork, classes, nil, conns, nil, nil, newDirectRouting(c, nil, nil), nil, nil, false)
+		got, _ := singBox(c, "fixture-sets", "fixture-sets", "", boundNetwork, classes, nil, conns, nil, nil, newDirectRouting(c, nil, nil), nil, nil, false)
 		checkJSON(t, "TCP-only configuration", got, `{
 			"log":{"level":"warn","timestamp":true},
 			"inbounds":[{"type":"redirect","tag":"tcp-in","listen":"0.0.0.0","listen_port":15400}],

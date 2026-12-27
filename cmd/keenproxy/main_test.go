@@ -160,21 +160,35 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 
 	const profile = "synthetic-connection-secret"
 	const ruleSet = "synthetic-private-rule-set"
+	const dnsRuleSet = "synthetic-dns-rule-set"
+	ruleDir := filepath.Join(dir, "rule-sets")
+	dnsDir := filepath.Join(dir, "run", "dns-rule-sets")
+	dnsFile := compile.DomainTag(model.Group{Name: "Foreign", Target: model.TargetDirect, Entries: []string{"example.org"}}) + ".json"
 	out.SingBox = []byte(profile)
-	out.RuleSets = map[string][]byte{"clients.json": []byte(ruleSet)}
+	out.RuleSets = map[string][]byte{
+		"clients.json": []byte(ruleSet),
+		dnsFile:        []byte(dnsRuleSet),
+	}
 	for _, sensitive := range []bool{false, true} {
 		var got strings.Builder
-		writeDryRun(&got, out, t.TempDir(), sensitive)
+		require.NoError(t, writeDryRun(&got, out, ruleDir, dnsDir, sensitive))
 		text := got.String()
 		if sensitive {
 			require.Contains(t, text, profile, "unexpected dry-run output (sensitive=%t)", sensitive)
 			require.Contains(t, text, ruleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
+			require.Contains(t, text, dnsRuleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
+			require.Contains(t, text, "\n# "+ruleDir+"/clients.json\n", "non-DNS rule-set header should use ruleSetDir")
+			require.Contains(t, text, "\n# "+dnsDir+"/"+dnsFile+"\n", "DNS rule-set header should use dnsRuleSetDir")
 		} else {
 			require.NotContains(t, text, profile, "unexpected dry-run output (sensitive=%t)", sensitive)
 			require.NotContains(t, text, ruleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
+			require.NotContains(t, text, dnsRuleSet, "unexpected dry-run output (sensitive=%t)", sensitive)
 		}
 		require.Contains(t, text, "# jumps\niptables", "unexpected dry-run output (sensitive=%t)", sensitive)
 	}
+	var fallback strings.Builder
+	require.NoError(t, writeDryRun(&fallback, out, ruleDir, "", true))
+	require.Contains(t, fallback.String(), "\n# "+ruleDir+"/"+dnsFile+"\n", "empty dnsRuleSetDir should fall back to ruleSetDir")
 }
 
 func TestNFTCLIReadOnlyModesRejectLegacyConfig(t *testing.T) {
@@ -215,7 +229,7 @@ func TestNativeDryRunEmitsRawBatchToEOF(t *testing.T) {
 		func(*model.Config) (topology.Topology, error) { return topology.Topology{}, nil })
 	require.NoError(t, err)
 	var got strings.Builder
-	require.NoError(t, writeDryRun(&got, out, dir, false))
+	require.NoError(t, writeDryRun(&got, out, dir, "", false))
 	before, batch, found := strings.Cut(got.String(), "# nft -f -\n")
 	require.True(t, found, "invalid native dry-run framing:\n%s", got.String())
 	require.Empty(t, before, "invalid native dry-run framing:\n%s", got.String())

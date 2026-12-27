@@ -102,7 +102,8 @@ make build-router-lite
 | Бинарник | `/opt/bin/keenproxy` | `/usr/bin/keenproxy` |
 | Конфигурация | `/opt/etc/keenproxy/config.yaml` | `/etc/keenproxy/config.yaml` |
 | Токен при первой установке | `/opt/etc/keenproxy/token` | `/etc/keenproxy/token` |
-| Наборы правил и рабочие данные | `/opt/var/lib/keenproxy/` | `/var/lib/keenproxy/` |
+| Журналы, остальные наборы правил и рабочие данные | `/opt/var/lib/keenproxy/` | `/var/lib/keenproxy/` |
+| Временные наборы правил для маршрутизации по IP из DNS-ответов | `/var/run/keenproxy/dns-rule-sets` | `/var/run/keenproxy/dns-rule-sets` |
 | Служба | `/opt/etc/init.d/S99keenproxy` | `/etc/init.d/keenproxy` (procd) |
 | Версия и настройки обновления | `/opt/share/keenproxy/` и `/opt/var/lib/keenproxy/updates/` | `/usr/share/keenproxy/` |
 

@@ -110,7 +110,8 @@ start_service() {
         -rule-sets "$keenproxy_root/var/lib/keenproxy/rule-sets" \
         -iptables "$keenproxy_root/usr/sbin/iptables" \
         -iptables-restore "$keenproxy_root/usr/sbin/iptables-restore"
-    set -- "KEENPROXY_STARTUP_STATE_FILE=$keenproxy_startup_state"
+    set -- "KEENPROXY_STARTUP_STATE_FILE=$keenproxy_startup_state" \
+        "KEENPROXY_DNS_RULE_SETS=$keenproxy_state/dns-rule-sets"
     if [ -x "$keenproxy_root/sbin/fw4" ]; then
         set -- "$@" "KEENPROXY_FW4_EVENTS=1"
     fi

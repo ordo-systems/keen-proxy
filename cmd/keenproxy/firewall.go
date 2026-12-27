@@ -27,7 +27,7 @@ func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, ver
 		// An empty snapshot still compiles the exact expected DNS rules.
 		arpPath = ""
 	}
-	out, err := compileDryRun(cfg, configPath, arpPath, ruleSetDir, func(_ error, reason string) (compile.Output, error) {
+	out, err := compileDryRun(cfg, configPath, arpPath, ruleSetDir, "", func(_ error, reason string) (compile.Output, error) {
 		return compile.Output{}, errors.New(reason)
 	}, readTopology)
 	if err != nil {

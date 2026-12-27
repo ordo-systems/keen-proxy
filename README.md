@@ -110,7 +110,8 @@ The managed installation paths are:
 | Binary | `/opt/bin/keenproxy` | `/usr/bin/keenproxy` |
 | Configuration | `/opt/etc/keenproxy/config.yaml` | `/etc/keenproxy/config.yaml` |
 | API token on a clean install | `/opt/etc/keenproxy/token` | `/etc/keenproxy/token` |
-| Rule sets and derived state | `/opt/var/lib/keenproxy/` | `/var/lib/keenproxy/` |
+| Journals, other rule sets and derived state | `/opt/var/lib/keenproxy/` | `/var/lib/keenproxy/` |
+| Volatile DNS fallback rule sets | `/var/run/keenproxy/dns-rule-sets` | `/var/run/keenproxy/dns-rule-sets` |
 | Service | `/opt/etc/init.d/S99keenproxy` | `/etc/init.d/keenproxy` (procd) |
 | Release record and updater settings | `/opt/share/keenproxy/` and `/opt/var/lib/keenproxy/updates/` | `/usr/share/keenproxy/` |
 

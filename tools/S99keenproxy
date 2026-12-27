@@ -104,6 +104,7 @@ start() {
     (
         trap '' HUP
         export KEENPROXY_STARTUP_STATE_FILE="$startup_state"
+        export KEENPROXY_DNS_RULE_SETS="$state/dns-rule-sets"
         exec "$binary" -config "$prefix/etc/keenproxy/config.yaml" \
             -rule-sets "$prefix/var/lib/keenproxy/rule-sets" \
             -iptables "$prefix/sbin/iptables" -iptables-restore "$prefix/sbin/iptables-restore"

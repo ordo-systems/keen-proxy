@@ -10,7 +10,9 @@ Use Logs to see which route KeenProxy chose, whether an Apply or firewall recove
 - **Audit** shows actions such as Apply and firewall recovery. Start here if a problem began right after a change.
 - **System** shows daemon and engine messages. **Hide remote QUIC stream cancellations with code 0** defaults to on. Untick it to see those entries; they are still included in exports, and code 0 does not prove a transfer succeeded.
 
-After refreshing router status, the panel displays timestamps in the router's time zone (falling back to the browser's local time if no usable zone is available; recorded event times do not change). What gets written to disk is controlled by **Log level for journal files** (`system.log_level`) in [Settings → System](settings.html): `info` (default) writes routing, audit, and system events to rotated files (`routes.jsonl`, `audit.jsonl`, `system.jsonl`), while `error` or `silent` reduces or stops disk writes and keeps recent ordinary events in memory only (lost on restart).
+After refreshing router status, the panel displays timestamps in the router's time zone (falling back to the browser's local time if no usable zone is available; recorded event times do not change).
+
+**Log level for journal files** (`system.log_level`) in [Settings → System](settings.html) controls which new records are queued for disk. At `info` (default), KeenProxy writes routing, audit and system records to rotated files (`routes.jsonl`, `audit.jsonl`, `system.jsonl`) in batches. Recent records are available in the panel and exports before the batch is written. A graceful stop flushes pending batches, but an abrupt stop can lose unflushed records. Records excluded by the log level stay in memory only.
 
 If a device marked **Not included** appears in **Routing**, check **Protocol** and **Connection**: `DNS` with **Block** means KeenProxy blocked an intercepted DNS query (DNS interception is separate from device participation), whereas **TCP** or **UDP** with a tunnel or block decision means application traffic was intercepted (compare the IP and timestamp with the policy active at that time, then retest with a fresh connection).
 

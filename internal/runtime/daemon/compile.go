@@ -37,6 +37,7 @@ func (d *Daemon) compileRuntimeConfigLocked(cfg *model.Config, topo topology.Top
 func (d *Daemon) compileWithTopologyLocked(cfg *model.Config, topo topology.Topology, routing ndmsRouting, acceptedScope *netfilter.OpenWrtScopePlan, guard compile.ScopeGuard) (compile.Output, error) {
 	return compile.Compile(compile.Input{
 		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
+		DNSRuleSetDir:     d.dnsRuleSetDir(),
 		NativeRuleSetDir:  d.nativeSRSDir,
 		NDMSMembers:       routing.members,
 		ProtectedPrefixes: topo.ProtectedPrefixes, IngressInterfaces: topo.Ingress.Interfaces,
@@ -146,15 +147,24 @@ func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
 // pruneRuleSetFiles works relative to a pinned directory and only unlinks
 // regular, recognized children. Unlink cannot delete a directory.
 func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
-	path := d.opt.RuleSetDir
+	d.pruneRuleSetFilesIn(d.opt.RuleSetDir, remove)
+}
+
+func (d *Daemon) pruneRuleSetFilesIn(path string, remove func(dirFD int, name string) bool) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) && d.log != nil {
+			d.log.Warn("failed to scan rule-set directory", "dir", path, "err", err)
+		}
 		return
 	}
 	dir := os.NewFile(uintptr(fd), path)
 	defer dir.Close()
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) && d.log != nil {
+			d.log.Warn("failed to scan rule-set directory", "dir", path, "err", err)
+		}
 		return
 	}
 	for _, entry := range entries {
@@ -163,7 +173,9 @@ func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
 			continue
 		}
 		if err := unix.Unlinkat(fd, name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
-			d.log.Warn("remove stale rule set", "file", name, "err", err)
+			if d.log != nil {
+				d.log.Warn("remove stale rule set", "file", name, "err", err)
+			}
 		}
 	}
 }

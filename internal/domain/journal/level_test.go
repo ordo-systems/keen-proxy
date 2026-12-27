@@ -131,6 +131,7 @@ func TestLogLevelSwitchDoesNotReplaySilentRepeats(t *testing.T) {
 	require.Equal(t, 1, strings.Count(string(raw), "\n"), "silent wrote to an open file: %s", raw)
 	set.SetLogLevel("error")
 	j.Add(e)
+	j.Flush()
 	raw, err = os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, 2, strings.Count(string(raw), "\n"), "new error lost or silent repeats persisted: %s", raw)

@@ -250,9 +250,8 @@ assert ss["client"].startswith("192.168.77.10:"), ss
 ' || { echo "$ROUTES" | head -c 3000; fail "routing journal"; }
 AUDIT=$(curl -s -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/journal/audit")
 echo "$AUDIT" | grep -q 'Start keenProxy' || { echo "$AUDIT"; fail "startup audit record is missing"; }
-[ -s /tmp/journal/routes.jsonl ] && [ -s /tmp/journal/audit.jsonl ] || { ls -la /tmp/journal; fail "journals are not written to disk"; }
 curl -s -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/journal/routes/export?since=1h" | grep -q 'steam.test.*Steam direct' || fail "journal export"
-ok "journal: Steam direct and country routes, startup audit, files and export"
+ok "journal: Steam direct and country routes, startup audit and export"
 
 # --- Two live TCP flows sharing the same client IP and port need different REDIRECT ports.
 ip netns exec client python3 - "$$" <<'PY' || fail "same-source TCP REDIRECT"
@@ -791,6 +790,9 @@ ok "staged SRS is inert; Apply routes only the regex match through Shadowsocks; 
 # allow only fixture IPv4 egress. The durable SRS bytes must still load.
 kill -TERM "$KPID"
 wait "$KPID"
+[ -s /tmp/journal/routes.jsonl ] && [ -s /tmp/journal/audit.jsonl ] || { ls -la /tmp/journal; fail "journals were not flushed to disk on shutdown"; }
+grep -q 'Stop keenProxy' /tmp/journal/audit.jsonl || { cat /tmp/journal/audit.jsonl; fail "shutdown event was not flushed to audit journal"; }
+ok "graceful shutdown flushed route and audit journals to disk"
 rm -rf /tmp/rule-sets
 iptables -N NATIVE_SRS_OFFLINE
 iptables -A NATIVE_SRS_OFFLINE -o lo -j RETURN

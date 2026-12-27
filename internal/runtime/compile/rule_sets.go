@@ -49,7 +49,7 @@ type geoCodes struct{ countries, categories []string }
 
 // groupRuleSets shares match sets across sources. Routed tiers are explicit
 // entries and UDP ports, DNS-to-IP fallback, native binaries, then IP-database groups.
-func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
+func groupRuleSets(c *model.Config, dir, dnsDir, nativeDir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
 	decl := groupRuleSetDeclarations{localTags: make(map[string]bool)}
 	var explicit, database groupSetTier
 	for i, g := range ordinaryGroups(c) {
@@ -70,7 +70,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 		}
 	}
 
-	dns, native := decl.fallbackGroups(c, dir, nativeDir)
+	dns, native := decl.fallbackGroups(c, dnsDir, nativeDir)
 	sort.Strings(geo.countries)
 	sort.Strings(geo.categories)
 	routed = slices.Concat(explicit.routed, dns, native, database.routed)

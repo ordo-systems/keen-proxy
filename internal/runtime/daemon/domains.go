@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -140,8 +141,16 @@ func (d *Daemon) writeDNSLocked() bool {
 		d.domains.AcknowledgePromotions(view.promotions)
 		return true
 	}
+	dnsDir := d.dnsRuleSetDir()
+	if len(sets) > 0 || d.opt.DNSRuleSetDir != "" {
+		if err := os.MkdirAll(dnsDir, 0o755); err != nil {
+			d.domainError = err.Error()
+			d.domainMu.Unlock()
+			return false
+		}
+	}
 	for name, raw := range sets {
-		if err := writeFile(d.opt.RuleSetDir, name, raw, 0o644); err != nil {
+		if err := writeFile(dnsDir, name, raw, 0o644); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
 			return false
@@ -755,8 +764,17 @@ func refreshDomainNames(cfg *model.Config, records []domaincache.Record, now tim
 // Called after Apply/rollback is finished, never while the old engine still uses its files.
 func (d *Daemon) cleanDNSFilesLocked() {
 	keep := compile.DNSRuleSets(d.cfg, nil)
-	d.pruneRuleSetFiles(func(_ int, name string) bool {
+	dnsDir := d.dnsRuleSetDir()
+	d.pruneRuleSetFilesIn(dnsDir, func(_ int, name string) bool {
 		_, active := keep[name]
 		return !active && compile.IsDNSRuleSetFilename(name)
 	})
+	if dnsInfo, err := os.Stat(dnsDir); err == nil && dnsInfo.IsDir() {
+		if ruleSetInfo, err := os.Stat(d.opt.RuleSetDir); err == nil && ruleSetInfo.IsDir() && !os.SameFile(dnsInfo, ruleSetInfo) {
+			// Prune any legacy dns-*.json left in RuleSetDir from earlier releases.
+			d.pruneRuleSetFilesIn(d.opt.RuleSetDir, func(_ int, name string) bool {
+				return compile.IsDNSRuleSetFilename(name)
+			})
+		}
+	}
 }

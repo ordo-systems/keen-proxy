@@ -53,6 +53,7 @@ type Options struct {
 	InitialConfig *model.Config // optional validated startup snapshot; ownership transfers to the daemon
 	ARPPath       string        // /proc/net/arp
 	RuleSetDir    string        // local sing-box client address rule-sets
+	DNSRuleSetDir string        // ephemeral DNS fallback rule-sets (dns-*.json); defaults to RuleSetDir
 	WatchInterval time.Duration // watchdog interval for firewall and neighbor checks
 	Firewall      *netfilter.Firewall
 	Log           *slog.Logger
@@ -204,6 +205,13 @@ func defaultDaemonOptions(opt Options) Options {
 		opt.Journals = journal.NewSet("")
 	}
 	return opt
+}
+
+func (d *Daemon) dnsRuleSetDir() string {
+	if d.opt.DNSRuleSetDir != "" {
+		return d.opt.DNSRuleSetDir
+	}
+	return d.opt.RuleSetDir
 }
 
 // Run serves until ctx is canceled and reports startup or interception cleanup

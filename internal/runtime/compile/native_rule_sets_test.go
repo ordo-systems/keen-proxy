@@ -354,7 +354,7 @@ func TestGroupRuleSetsPreserveDeclarationAndRoutingOrder(t *testing.T) {
 		}
 	}
 	cfg := input()
-	sets, block, routed, geo := groupRuleSets(cfg, "json-rules", "native-assets")
+	sets, block, routed, geo := groupRuleSets(cfg, "json-rules", "json-rules", "native-assets")
 
 	source := func(tag string) obj {
 		return obj{"type": "local", "tag": tag, "format": "source", "path": "json-rules/" + tag + ".json"}
@@ -422,7 +422,7 @@ func TestGroupRuleSetsCompileOnlyEligibleCompleteUDPSelectors(t *testing.T) {
 	for _, mode := range []model.InterceptMode{model.InterceptTProxy, model.InterceptRedirect} {
 		t.Run(string(mode), func(t *testing.T) {
 			cfg.Intercept.Mode = mode
-			sets, block, routed, geo := groupRuleSets(cfg, "json-rules", "native-assets")
+			sets, block, routed, geo := groupRuleSets(cfg, "json-rules", "json-rules", "native-assets")
 			var wantSets []obj
 			var wantRouted []groupSet
 			if mode == model.InterceptTProxy {

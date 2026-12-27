@@ -207,8 +207,12 @@ func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {
 	opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl")}
 	synctest.Test(t, func(t *testing.T) {
 		j := New(opt)
+		defer j.Close()
 		active := j.Add(Entry{Message: "active entry"})
-		j.Close()
+		j.mu.Lock()
+		closeErr := j.closeFileLocked()
+		j.mu.Unlock()
+		require.NoError(t, closeErr)
 		require.NoError(t, os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600))
 		held := opt.File + ".held"
 		require.NoError(t, os.Rename(opt.File, held))
@@ -216,6 +220,11 @@ func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {
 		j.Add(Entry{Message: "cannot open active file"})
 		time.Sleep(time.Minute)
 		j.Add(Entry{Message: "cannot rescan active file"})
+		j.mu.Lock()
+		retrying, rescan := !j.retryAt.IsZero(), j.rescan
+		j.mu.Unlock()
+		require.True(t, retrying, "expected persistence outage before recovery")
+		require.True(t, rescan, "expected rescan flag set after failed reopen")
 		require.NoError(t, os.Remove(opt.File))
 		require.NoError(t, os.Rename(held, opt.File))
 		var overlap []string
@@ -425,13 +434,17 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 		systemPath := filepath.Join(dir, "system.jsonl")
 		require.NoError(t, os.Mkdir(routePath, 0o700))
 		routes.Add(Entry{Host: "example.com"})
+		routes.Flush()
 		// If the route warning went through persistence, system.jsonl now
 		// exists as a file and cannot be blocked by this directory.
 		require.NoError(t, os.Mkdir(systemPath, 0o700))
 		sys.Add(Entry{Message: "system write fails too"})
+		sys.Flush()
 		time.Sleep(time.Minute)
 		routes.Add(Entry{Host: "example.net"})
+		routes.Flush()
 		pending := sys.Add(Entry{Message: "system retry still fails"})
+		sys.Flush()
 		warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
 		require.Len(t, warnings, 2, "expected one warning for each failed journal")
 		require.Contains(t, warnings[0].Message, systemPath)
@@ -442,6 +455,7 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 		defer cancel()
 		// A busy System journal can repeat the last message throughout an outage.
 		saved := sys.Add(Entry{Message: pending.Message})
+		sys.Flush()
 		update := <-ch
 		require.Equal(t, pending.ID, saved.ID, "retry replaced the repeated System entry")
 		require.Equal(t, 2, saved.Count)
@@ -451,10 +465,10 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 		require.Len(t, entries, 1, "system warnings persisted or blocked recovery")
 		require.Equal(t, saved.ID, entries[0].ID)
 		require.Equal(t, 2, entries[0].Count)
-		sys.Close()
 		require.NoError(t, os.Remove(systemPath))
 		require.NoError(t, os.Mkdir(systemPath, 0o700))
 		sys.Add(Entry{Message: "new storage outage"})
+		sys.Flush()
 		warnings = sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
 		require.Len(t, warnings, 3, "new outage was not reported after recovery")
 		require.Contains(t, warnings[0].Message, systemPath)

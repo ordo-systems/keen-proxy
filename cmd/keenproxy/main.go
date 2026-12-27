@@ -51,6 +51,7 @@ func run() int {
 	configPath := flag.String("config", "/opt/etc/keenproxy/config.yaml", "configuration file path")
 	arpPath := flag.String("arp", "/proc/net/arp", "ARP table path")
 	ruleSetDir := flag.String("rule-sets", "/opt/var/lib/keenproxy/rule-sets", "derived rule-set directory")
+	dnsRuleSetDir := flag.String("dns-rule-sets", "", "ephemeral DNS rule-set directory (defaults to KEENPROXY_DNS_RULE_SETS or -rule-sets)")
 	watch := flag.Duration("watch", 30*time.Second, "watchdog interval for firewall and device discovery")
 	dryRun := flag.Bool("dry-run", false, "print the firewall plan without applying it")
 	checkNFT := flag.Bool("check-nft", false, "validate a native nftables plan without applying it")
@@ -100,8 +101,13 @@ func run() int {
 		return 0
 	}
 
+	effectiveDNSRuleSetDir := *dnsRuleSetDir
+	if effectiveDNSRuleSetDir == "" {
+		effectiveDNSRuleSetDir = os.Getenv("KEENPROXY_DNS_RULE_SETS")
+	}
+
 	if *dryRun {
-		if err := printDryRun(*configPath, *arpPath, *ruleSetDir, *showSensitive); err != nil {
+		if err := printDryRun(*configPath, *arpPath, *ruleSetDir, effectiveDNSRuleSetDir, *showSensitive); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -138,6 +144,9 @@ func run() int {
 	}
 	journals := journal.NewSet(journalDir)
 	defer func() {
+		if err := journals.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "keenproxy: flush journals: %v\n", err)
+		}
 		for _, j := range journals {
 			j.Close()
 		}
@@ -176,7 +185,7 @@ func run() int {
 	nativeOpenWrt := os.Getenv("KEENPROXY_FW4_EVENTS") == "1"
 	panelConfig := cfg.API
 	d := daemon.New(daemon.Options{
-		ConfigPath: *configPath, ARPPath: *arpPath, RuleSetDir: *ruleSetDir, WatchInterval: *watch,
+		ConfigPath: *configPath, ARPPath: *arpPath, RuleSetDir: *ruleSetDir, DNSRuleSetDir: effectiveDNSRuleSetDir, WatchInterval: *watch,
 		InitialConfig: cfg,
 		Firewall:      fw, Log: log, Journals: journals, SingBoxLog: singBoxLog(journals[journal.System], log),
 		NativeOpenWrt:    nativeOpenWrt,
@@ -349,16 +358,16 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 }
 
 // printDryRun compiles the candidate without enabling interception or publishing files.
-func printDryRun(configPath, arpPath, ruleSetDir string, showSensitive bool) error {
-	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, topology.ReadConfigTopology)
+func printDryRun(configPath, arpPath, ruleSetDir, dnsRuleSetDir string, showSensitive bool) error {
+	out, err := dryRunOutputWithDNSDir(configPath, arpPath, ruleSetDir, dnsRuleSetDir, showSensitive, topology.ReadConfigTopology)
 	if err != nil {
 		return err
 	}
-	return writeDryRun(os.Stdout, out, ruleSetDir, showSensitive)
+	return writeDryRun(os.Stdout, out, ruleSetDir, dnsRuleSetDir, showSensitive)
 }
 
 // writeDryRun keeps ordinary validation output free of raw connection profiles.
-func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensitive bool) error {
+func writeDryRun(w io.Writer, out compile.Output, ruleSetDir, dnsRuleSetDir string, showSensitive bool) error {
 	var batch string
 	if out.Plan.Backend == model.FirewallBackendNFTables {
 		var err error
@@ -378,8 +387,16 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 			names = append(names, name)
 		}
 		sort.Strings(names)
+		effectiveDNSDir := dnsRuleSetDir
+		if effectiveDNSDir == "" {
+			effectiveDNSDir = ruleSetDir
+		}
 		for _, name := range names {
-			fmt.Fprintf(w, "\n# %s/%s\n%s\n", ruleSetDir, name, out.RuleSets[name])
+			dir := ruleSetDir
+			if compile.IsDNSRuleSetFilename(name) {
+				dir = effectiveDNSDir
+			}
+			fmt.Fprintf(w, "\n# %s/%s\n%s\n", dir, name, out.RuleSets[name])
 		}
 	}
 	if batch != "" {
@@ -400,6 +417,10 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 // CLI. Like startup, it preserves Direct bindings while a WAN address is absent.
 // Only Apply checks current assignment. Protected destinations remain required.
 func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
+	return dryRunOutputWithDNSDir(configPath, arpPath, ruleSetDir, "", showSensitive, readTopology)
+}
+
+func dryRunOutputWithDNSDir(configPath, arpPath, ruleSetDir, dnsRuleSetDir string, showSensitive bool, readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
 	reject := func(err error, reason string) (compile.Output, error) {
 		if showSensitive {
 			return compile.Output{}, err
@@ -410,10 +431,10 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	if err != nil {
 		return reject(err, "load configuration: "+configstore.DiagnosticReason(err))
 	}
-	return compileDryRun(cfg, configPath, arpPath, ruleSetDir, reject, readTopology)
+	return compileDryRun(cfg, configPath, arpPath, ruleSetDir, dnsRuleSetDir, reject, readTopology)
 }
 
-func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, reject func(error, string) (compile.Output, error), readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
+func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir, dnsRuleSetDir string, reject func(error, string) (compile.Output, error), readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
 	if err := daemon.ValidateDNSRouterVPN(cfg, nil); err != nil {
 		return reject(err, "validate outbound VPN interface for DNS failed")
 	}
@@ -438,6 +459,7 @@ func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, re
 	}
 	out, err := compile.Compile(compile.Input{
 		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
+		DNSRuleSetDir:     dnsRuleSetDir,
 		NativeRuleSetDir:  model.NativeRuleSetDir(configPath),
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 	})

@@ -20,9 +20,7 @@ type diskSnapshot struct {
 func (j *Journal) snapshot() ([]Entry, []diskSnapshot, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	ring := slices.DeleteFunc(slices.Clone(j.ring), func(e Entry) bool {
-		return e.connectionSource.IsValid()
-	})
+	ring := mergeMemoryEntries(j.pending, j.ring)
 	if j.opt.File == "" {
 		return ring, nil, nil
 	}
@@ -55,6 +53,47 @@ func closeSnapshots(files []diskSnapshot) {
 	for _, f := range files {
 		f.Close()
 	}
+}
+
+// mergeMemoryEntries combines buffered pending entries and live ring entries
+// in ascending ID order, excluding panel-only diagnostics. When an ID exists in
+// both slices, the ring copy wins because it carries the latest deduped state.
+func mergeMemoryEntries(pending, ring []Entry) []Entry {
+	out := make([]Entry, 0, len(ring)+len(pending))
+	pi, ri := 0, 0
+	for pi < len(pending) && ri < len(ring) {
+		if pending[pi].connectionSource.IsValid() {
+			pi++
+			continue
+		}
+		if ring[ri].connectionSource.IsValid() {
+			ri++
+			continue
+		}
+		switch {
+		case pending[pi].ID < ring[ri].ID:
+			out = append(out, pending[pi])
+			pi++
+		case pending[pi].ID > ring[ri].ID:
+			out = append(out, ring[ri])
+			ri++
+		default:
+			out = append(out, ring[ri])
+			pi++
+			ri++
+		}
+	}
+	for ; pi < len(pending); pi++ {
+		if !pending[pi].connectionSource.IsValid() {
+			out = append(out, pending[pi])
+		}
+	}
+	for ; ri < len(ring); ri++ {
+		if !ring[ri].connectionSource.IsValid() {
+			out = append(out, ring[ri])
+		}
+	}
+	return out
 }
 
 // Visit reads exportable history without holding the journal lock during

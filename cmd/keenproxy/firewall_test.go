@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -96,6 +97,30 @@ esac
 	t.Run("preflight uses current neighbor", func(t *testing.T) {
 		write(t, inventoryPath, inventory, 0o600)
 		require.NoError(t, inspectNFT(t.Context(), path, currentARP, rules, false, readTopology), "check-nft did not dry-run the current ARP plan")
+		assertAbsent(t, rules)
+	})
+
+	t.Run("preflight without eligible ingress inspects only legacy rules", func(t *testing.T) {
+		tproxyPath, bin := filepath.Join(dir, "tproxy.yaml"), t.TempDir()
+		write(t, tproxyPath, config+"intercept: {mode: tproxy}\n", 0o600)
+		write(t, filepath.Join(bin, "nft"), `#!/bin/sh
+case "$*" in
+  '-j -a list tables') exec /bin/cat "$NFT_TEST_INVENTORY" ;;
+  '-c -f -') exec /bin/cat >/dev/null ;;
+  *) exit 99 ;;
+esac
+`, 0o700)
+		write(t, inventoryPath, inventory, 0o600)
+		t.Setenv("PATH", bin)
+		noIngress := func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}, nil
+		}
+		err := inspectNFT(t.Context(), tproxyPath, currentARP, rules, false, noIngress)
+		if runtime.GOOS == "linux" {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "preflight TPROXY policy routing: ip rule/route are only available on Linux")
+		}
 		assertAbsent(t, rules)
 	})
 

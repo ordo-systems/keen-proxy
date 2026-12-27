@@ -24,7 +24,7 @@ func TestScopedDirectCarrierNeedsExplicitWANConflict(t *testing.T) {
 	lan := model.LAN{Interface: "br-work", WAN: "provider-port"}
 	read := func() Topology {
 		t.Helper()
-		got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "provider-alt")
+		got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "provider-alt")
 		require.NoError(t, err)
 		return got
 	}

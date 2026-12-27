@@ -807,9 +807,9 @@ func TestNativeWatchdogRecordsLocalTimeoutButIgnoresParentCancellation(t *testin
 func TestPartialTProxyRouteReleaseIsRetriedBeforeReacquire(t *testing.T) {
 	d, _ := eventDaemon(t, time.Hour)
 	d.cfg.Intercept.Mode = model.InterceptTProxy
-	d.plan = netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000}
+	d.plan = netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000, Interfaces: d.cfg.LAN.IngressInterfaces()}
 	d.cfg.Intercept.FWMark = 0x2000
-	want := netfilter.TProxyRoute{Mark: 0x2000, Table: d.cfg.Intercept.RouteTable}
+	want := netfilter.TProxyRoute{Mark: 0x2000, Table: d.cfg.Intercept.RouteTable, Interfaces: d.cfg.LAN.IngressInterfaces()}
 	hasRule, hasRoute := true, true
 	failure := errors.New("synthetic route deletion failed after rule deletion")
 	releaseCalls := 0
@@ -823,7 +823,7 @@ func TestPartialTProxyRouteReleaseIsRetriedBeforeReacquire(t *testing.T) {
 		return nil
 	}
 	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
-		return route == want && hasRule && hasRoute, nil
+		return route.Equal(want) && hasRule && hasRoute, nil
 	}
 	d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
 		require.Equal(t, want, route, "acquired route before old lease was released: rule=%t route=%t", hasRule, hasRoute)

@@ -111,7 +111,7 @@ func TestTopologyLANDefaultRejectsIndirectRouteShape(t *testing.T) {
 
 func readLANVetoSnapshot(t *testing.T, links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error) Topology {
 	t.Helper()
-	got, err := FromSnapshot(links, routes, addrs, addrErr, wanroles.View{}, model.LAN{Interface: lanVetoHome}, nil, true, true, "")
+	got, err := FromSnapshot(links, routes, addrs, addrErr, wanroles.View{}, model.LAN{Interface: lanVetoHome}, nil, true, true, false, "")
 	require.NoError(t, err)
 	return got
 }

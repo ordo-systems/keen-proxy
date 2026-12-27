@@ -44,7 +44,11 @@ type daemonHooks struct {
 	acquireTProxyRoute   func(netfilter.TProxyRoute) (func() error, error)
 	checkTProxyRoute     func(netfilter.TProxyRoute) (bool, error)
 	preflightTProxyRoute func(netfilter.TProxyRoute) error
-	readLabels           func(context.Context) map[string]string
+	reconcileTProxyRoute func(*netfilter.TProxyRouteLease, netfilter.TProxyRoute) error
+	// retireLegacyTProxyRoute removes an older release's unscoped rule when
+	// there is no ingress to acquire a route for.
+	retireLegacyTProxyRoute func(netfilter.TProxyRoute) error
+	readLabels              func(context.Context) map[string]string
 }
 
 // domainRuntime holds domain-observation caching, background resolution and
@@ -53,29 +57,36 @@ type daemonHooks struct {
 // Lock ownership:
 //   - domains, domainSlots, domainWake, and domainUrgent are immutable after New
 //     (domains is internally synchronized).
-//   - domainGeneration, domainPublished, domainFirstQueued, domainFallback, and
-//     fakeIP are lock-free atomics (configuration-derived snapshots are written under Daemon.mu).
-//   - domainMu protects domainError, domainWritten, and domainFingerprint.
+//   - domainGeneration, domainPublished, domainFirstQueued, domainFallback,
+//     domainIndex, and fakeIP are lock-free atomics (configuration-derived
+//     snapshots are written under Daemon.mu, except domainIndex which is
+//     lazily cached per immutable *model.Config pointer).
+//   - domainMu protects domainError, domainWritten, domainFingerprint,
+//     domainPublishedCfg, domainPublishedLocal, and domainCleanedCfg.
 //     Lock order: Daemon.mu -> domainMu (leaf lock).
 //   - domainUrgentMu protects domainUrgentAt.
 //     Lock order: Daemon.mu -> domainUrgentMu (leaf lock; never nested with domainMu).
 type domainRuntime struct {
-	domainGeneration  atomic.Pointer[domainGeneration]
-	domains           *domaincache.Cache
-	domainSlots       chan struct{}
-	domainWake        chan struct{}
-	domainUrgent      chan struct{}
-	domainUrgentMu    sync.Mutex
-	domainUrgentAt    time.Time     // earliest requested write deadline; zero means no deadline
-	domainPublished   atomic.Uint64 // cache revision last written to the rule files
-	domainMu          sync.Mutex
-	domainError       string
-	domainWritten     time.Time
-	domainFingerprint []byte
-	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
-	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
-	localDNS          atomic.Pointer[model.LocalDNS]
-	fakeIP            atomic.Pointer[fakeIPState]
+	domainGeneration     atomic.Pointer[domainGeneration]
+	domains              *domaincache.Cache
+	domainSlots          chan struct{}
+	domainWake           chan struct{}
+	domainUrgent         chan struct{}
+	domainUrgentMu       sync.Mutex
+	domainUrgentAt       time.Time     // earliest requested write deadline; zero means no deadline
+	domainPublished      atomic.Uint64 // cache revision last written to the rule files
+	domainMu             sync.Mutex
+	domainError          string
+	domainWritten        time.Time
+	domainFingerprint    []byte
+	domainPublishedCfg   *model.Config   // config pointer last published to rule files
+	domainPublishedLocal *model.LocalDNS // localDNS pointer last published to rule files
+	domainCleanedCfg     *model.Config   // config pointer last pruned of stale dns-*.json files
+	domainFirstQueued    atomic.Bool     // one first-answer wake until the next publication attempt
+	domainFallback       atomic.Pointer[compile.DNSFallbackMatcher]
+	domainIndex          atomic.Pointer[domainConfigIndex]
+	localDNS             atomic.Pointer[model.LocalDNS]
+	fakeIP               atomic.Pointer[fakeIPState]
 }
 
 // featureRuntime holds the DNS filter-list manager and DNS audit/fallback status.

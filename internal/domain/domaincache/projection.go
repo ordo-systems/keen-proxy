@@ -44,7 +44,12 @@ func pruneRecord(r *Record, now time.Time) (changed bool, promoted time.Time) {
 }
 
 func (c *Cache) pruneLocked(now time.Time) {
+	if c.nextExpiryKnown && (!c.hasExpiring || now.Before(c.nextExpiry)) {
+		return
+	}
 	var promoted time.Time
+	c.nextExpiry = time.Time{}
+	c.hasExpiring = false
 	for name, r := range c.records {
 		changed, at := pruneRecord(&r, now)
 		if changed {
@@ -53,9 +58,26 @@ func (c *Cache) pruneLocked(now time.Time) {
 		if !at.IsZero() && (promoted.IsZero() || at.Before(promoted)) {
 			promoted = at
 		}
+		c.noteRecordExpiryLocked(r)
 		c.records[name] = r
 	}
+	c.nextExpiryKnown = true
 	c.recordPromotionsLocked(promoted)
+}
+
+func (c *Cache) noteRecordExpiryLocked(r Record) {
+	for _, a := range r.Addresses {
+		if !c.hasExpiring || a.ExpiresAt.Before(c.nextExpiry) {
+			c.nextExpiry = a.ExpiresAt
+			c.hasExpiring = true
+		}
+	}
+	for _, a := range r.overflow {
+		if !c.hasExpiring || a.ExpiresAt.Before(c.nextExpiry) {
+			c.nextExpiry = a.ExpiresAt
+			c.hasExpiring = true
+		}
+	}
 }
 
 // recordPromotionsLocked remembers one unacknowledged promotion batch. The
@@ -199,6 +221,69 @@ type Deadlines struct {
 	PromotionDeadline time.Time
 	OpeningAt         time.Time
 	OpeningUntil      time.Time
+}
+
+// PublicationState prunes expired addresses and returns the current routable
+// revision and reserve-promotion sequence without copying or sorting records.
+func (c *Cache) PublicationState() (revision, promotions uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(c.now())
+	return c.revision, c.promotions
+}
+
+// ScheduleEntry carries the per-record scheduling metadata needed by the
+// background refresh scheduler without copying address slices or sorting records.
+type ScheduleEntry struct {
+	ObservedAt          time.Time
+	AttemptedAt         time.Time
+	Error               string
+	HadAddresses        bool
+	RenewAt             time.Time
+	AnswerExpiresAt     time.Time
+	ConsecutiveFailures int
+}
+
+// ScheduleEntry extracts the scheduling metadata from a full Record.
+func (r Record) ScheduleEntry() ScheduleEntry {
+	return ScheduleEntry{
+		ObservedAt:          r.ObservedAt,
+		AttemptedAt:         r.AttemptedAt,
+		Error:               r.Error,
+		HadAddresses:        r.HadAddresses,
+		RenewAt:             r.RenewAt,
+		AnswerExpiresAt:     r.AnswerExpiresAt,
+		ConsecutiveFailures: r.ConsecutiveFailures,
+	}
+}
+
+// ScheduleMetadata returns scheduling metadata and publication deadlines for
+// records accepted by match under one lock. A nil match accepts every name.
+// Records and address slices are never copied, and match must not call back
+// into the cache.
+func (c *Cache) ScheduleMetadata(match func(name string) bool) (map[string]ScheduleEntry, Deadlines) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.pruneLocked(now)
+	var deadlines Deadlines
+	for _, p := range c.promotionLog {
+		deadlines.PromotionDeadline = earlierDeadline(deadlines.PromotionDeadline, p.at)
+	}
+	entries := make(map[string]ScheduleEntry, len(c.records))
+	for name, r := range c.records {
+		if match != nil && !match(name) {
+			continue
+		}
+		entries[name] = r.ScheduleEntry()
+		at, until := recordOpening(r, now)
+		if at.IsZero() {
+			continue
+		}
+		deadlines.OpeningAt = earlierDeadline(deadlines.OpeningAt, at)
+		deadlines.OpeningUntil = earlierDeadline(deadlines.OpeningUntil, until)
+	}
+	return entries, deadlines
 }
 
 // DeadlineMetadata reads Deadlines for names accepted by match under one lock

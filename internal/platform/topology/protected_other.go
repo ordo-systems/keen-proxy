@@ -38,6 +38,10 @@ func readFakeIPTopology(lan model.LAN) (Topology, error) {
 	return ReadTopology(lan)
 }
 
+func readLegacyTopology(lan model.LAN, _ bool) (Topology, error) {
+	return ReadTopology(lan)
+}
+
 func readNativeTopology(lan model.LAN) (Topology, error) {
 	return ReadTopology(lan)
 }

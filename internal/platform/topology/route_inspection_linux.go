@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -24,9 +25,15 @@ type RouteOps interface {
 // RouteInspection models the kernel state after releasing a known lease,
 // without changing the state or treating foreign objects as part of the lease.
 type RouteInspection struct {
-	Ops         RouteOps
-	RetireRule  *netlink.Rule
+	Ops RouteOps
+	// RetireRules each project out at most one matching live rule.
+	RetireRules []*netlink.Rule
 	RetireRoute *netlink.Route
+	// AllowLegacyUnscoped tolerates the rule older releases installed without
+	// an ingress interface, for callers that remove it before adding scoped
+	// rules. Readiness checks must leave it unset: that rule still captures
+	// router-originated traffic.
+	AllowLegacyUnscoped bool
 }
 
 // Routes lists IPv4 routes in table after projecting any retiring local default
@@ -45,12 +52,15 @@ func (v *RouteInspection) Routes(table int) ([]netlink.Route, error) {
 }
 
 // ExistingPolicyRule checks whether want already exists in the IPv4 rule table
-// without a shadowing earlier rule or conflicting equal-priority entry.
+// without a shadowing earlier rule or conflicting equal-priority entry. Each
+// call projects RetireRules onto a fresh dump.
 func (v *RouteInspection) ExistingPolicyRule(want *netlink.Rule) (bool, error) {
+	pass := *v
+	pass.RetireRules = slices.Clone(v.RetireRules)
 	var found bool
 	var ruleErr error
-	err := v.Ops.DumpIPv4Rules(func(data []byte) bool {
-		matched, err := v.MatchingPolicyRule(data, want)
+	err := pass.Ops.DumpIPv4Rules(func(data []byte) bool {
+		matched, err := pass.MatchingPolicyRule(data, want)
 		if err != nil {
 			ruleErr = err
 			return false
@@ -64,6 +74,43 @@ func (v *RouteInspection) ExistingPolicyRule(want *netlink.Rule) (bool, error) {
 	return found && ruleErr == nil, ruleErr
 }
 
+// RemovableUnscopedRules counts copies of the legacy unscoped rule. A delete
+// request without an interface removes the first rule matching its other
+// selectors. If any other such rule exists, in either order, a concurrent
+// change could redirect the deletion to it, so that combination is an error.
+func (v *RouteInspection) RemovableUnscopedRules(legacy *netlink.Rule) (int, error) {
+	pass := *v
+	pass.RetireRules = slices.Clone(v.RetireRules)
+	var count int
+	var other bool
+	var ruleErr error
+	err := pass.Ops.DumpIPv4Rules(func(data []byte) bool {
+		hdr, attrs, err := decodePolicyRule(data, legacy.Family)
+		if err != nil {
+			ruleErr = err
+			return false
+		}
+		if hdr == nil || attrs.priority != uint32(legacy.Priority) || pass.retire(hdr, &attrs) {
+			return true
+		}
+		switch {
+		case !attrs.sameLookup(hdr, legacy):
+		case !attrs.exact(hdr, legacy):
+			other = true
+		default:
+			count++
+		}
+		return true
+	})
+	if err := errors.Join(err, ruleErr); err != nil {
+		return 0, err
+	}
+	if count != 0 && other {
+		return 0, errors.New("cannot safely remove the unscoped policy rule: another rule has the same mark and table")
+	}
+	return count, nil
+}
+
 // ErrInvalidPolicyRule reports a malformed policy rule message in a netlink dump.
 var ErrInvalidPolicyRule = errors.New("invalid policy rule in netlink dump")
 
@@ -72,6 +119,7 @@ const disabledPolicyRuleSuppressor = ^uint32(0)
 type policyRuleAttrs struct {
 	table, priority, mark, mask        uint32
 	suppressPrefixlen, suppressIfgroup uint32
+	iifName                            string
 	maskSet, extra                     bool
 }
 
@@ -108,6 +156,12 @@ func decodePolicyRuleAttrs(attrs []byte, headerTable uint8) (policyRuleAttrs, er
 			field = &rule.suppressPrefixlen
 		case unix.FRA_SUPPRESS_IFGROUP:
 			field = &rule.suppressIfgroup
+		case unix.FRA_IIFNAME:
+			rule.iifName = strings.TrimSuffix(string(value), "\x00")
+			if rule.iifName == "" {
+				return policyRuleAttrs{}, ErrInvalidPolicyRule
+			}
+			continue
 		case unix.FRA_PROTOCOL, unix.FRA_PAD:
 			continue // Provenance and padding do not affect the lookup.
 		default:
@@ -122,29 +176,40 @@ func decodePolicyRuleAttrs(attrs []byte, headerTable uint8) (policyRuleAttrs, er
 	return rule, nil
 }
 
-// MatchingPolicyRule classifies one raw netlink policy rule message against want.
-func (v *RouteInspection) MatchingPolicyRule(data []byte, want *netlink.Rule) (bool, error) {
+// decodePolicyRule decodes one netlink rule message. The header is nil for a
+// rule of another address family, whose attributes are not inspected.
+func decodePolicyRule(data []byte, family int) (*nl.RtMsg, policyRuleAttrs, error) {
 	if len(data) < unix.SizeofRtMsg {
-		return false, ErrInvalidPolicyRule
+		return nil, policyRuleAttrs{}, ErrInvalidPolicyRule
 	}
 	// fib_rule_hdr shares the rtmsg layout; its action occupies rtmsg.Type.
 	hdr := nl.DeserializeRtMsg(data)
-	if int(hdr.Family) != want.Family {
-		return false, nil
+	if int(hdr.Family) != family {
+		return nil, policyRuleAttrs{}, nil
 	}
 	attrs, err := decodePolicyRuleAttrs(data[unix.SizeofRtMsg:], hdr.Table)
 	if err != nil {
+		return nil, policyRuleAttrs{}, err
+	}
+	if !attrs.maskSet && attrs.mark != 0 {
+		attrs.mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
+	}
+	return hdr, attrs, nil
+}
+
+// MatchingPolicyRule classifies one raw netlink policy rule message against
+// want. A projected retirement is consumed from RetireRules.
+func (v *RouteInspection) MatchingPolicyRule(data []byte, want *netlink.Rule) (bool, error) {
+	hdr, attrs, err := decodePolicyRule(data, want.Family)
+	if err != nil || hdr == nil {
 		return false, err
 	}
 	priority := uint32(want.Priority)
 	if attrs.priority > priority {
 		return false, nil
 	}
-	if !attrs.maskSet && attrs.mark != 0 {
-		attrs.mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
-	}
 	if attrs.priority < priority {
-		return false, v.checkEarlierRuleShadow(hdr, &attrs, want.Mark)
+		return false, v.checkEarlierRuleShadow(hdr, &attrs, want)
 	}
 	return v.matchEqualPriorityPolicyRule(hdr, &attrs, want)
 }
@@ -152,22 +217,48 @@ func (v *RouteInspection) MatchingPolicyRule(data []byte, want *netlink.Rule) (b
 // markSelectors derives the inputs shared by earlier and equal-priority checks.
 func (attrs *policyRuleAttrs) markSelectors(hdr *nl.RtMsg, mark uint32) (inverted, plainSelectors bool, markDiff uint32) {
 	inverted = hdr.Flags&unix.FIB_RULE_INVERT != 0
-	plainSelectors = !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 &&
-		hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) == 0
+	ignored := uint32(unix.FIB_RULE_PERMANENT | unix.FIB_RULE_INVERT)
+	if attrs.iifName != "" {
+		// The interface is currently absent; the rule applies again once it returns.
+		ignored |= unix.FIB_RULE_IIF_DETACHED
+	}
+	plainSelectors = !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 && hdr.Flags&^ignored == 0
 	markDiff = (attrs.mark ^ mark) & attrs.mask
 	return inverted, plainSelectors, markDiff
 }
 
+// sameLookup compares the fields a delete request always carries.
+func (attrs *policyRuleAttrs) sameLookup(hdr *nl.RtMsg, rule *netlink.Rule) bool {
+	return hdr.Type == rule.Type && attrs.table == uint32(rule.Table) && attrs.mark == rule.Mark && attrs.mask == *rule.Mask
+}
+
+// exact reports whether the dumped rule has the selectors and action of rule and nothing else.
+func (attrs *policyRuleAttrs) exact(hdr *nl.RtMsg, rule *netlink.Rule) bool {
+	inverted, plainSelectors, _ := attrs.markSelectors(hdr, rule.Mark)
+	return attrs.sameLookup(hdr, rule) && attrs.iifName == rule.IifName && plainSelectors && !inverted &&
+		attrs.suppressPrefixlen == disabledPolicyRuleSuppressor && attrs.suppressIfgroup == disabledPolicyRuleSuppressor
+}
+
+// retire consumes one projected rule: a release deletes only one live rule
+// for each rule it owns, never duplicates.
+func (v *RouteInspection) retire(hdr *nl.RtMsg, attrs *policyRuleAttrs) bool {
+	i := slices.IndexFunc(v.RetireRules, func(rule *netlink.Rule) bool { return attrs.exact(hdr, rule) })
+	if i < 0 {
+		return false
+	}
+	v.RetireRules = slices.Delete(v.RetireRules, i, i+1)
+	return true
+}
+
 // matchEqualPriorityPolicyRule projects retirement before checking compatibility.
 func (v *RouteInspection) matchEqualPriorityPolicyRule(hdr *nl.RtMsg, attrs *policyRuleAttrs, want *netlink.Rule) (bool, error) {
-	inverted, plainSelectors, markDiff := attrs.markSelectors(hdr, want.Mark)
-	exact := func(rule *netlink.Rule) bool {
-		return hdr.Type == rule.Type && attrs.table == uint32(rule.Table) && attrs.mark == rule.Mark && attrs.mask == *rule.Mask &&
-			plainSelectors && !inverted &&
-			attrs.suppressPrefixlen == disabledPolicyRuleSuppressor && attrs.suppressIfgroup == disabledPolicyRuleSuppressor
+	if v.retire(hdr, attrs) {
+		return false, nil
 	}
-	if v.RetireRule != nil && exact(v.RetireRule) {
-		v.RetireRule = nil // Release deletes only one rule, not duplicates.
+	inverted, _, markDiff := attrs.markSelectors(hdr, want.Mark)
+	// Rules for different ingress interfaces match different packets, and a
+	// delete request naming one interface cannot remove the other's rule.
+	if !inverted && want.IifName != "" && attrs.iifName != "" && attrs.iifName != want.IifName {
 		return false, nil
 	}
 	// A different mask can still match a socket mark we produce. Inverted
@@ -175,19 +266,28 @@ func (v *RouteInspection) matchEqualPriorityPolicyRule(hdr *nl.RtMsg, attrs *pol
 	if !inverted && markDiff&*want.Mask != 0 {
 		return false, nil
 	}
-	if !exact(want) {
+	if v.AllowLegacyUnscoped && want.IifName != "" {
+		legacy := *want
+		legacy.IifName = ""
+		if attrs.exact(hdr, &legacy) {
+			return false, nil
+		}
+	}
+	if !attrs.exact(hdr, want) {
 		// A delete on older kernels can also match a rule with extra selectors.
 		return false, errors.New("conflicting policy rule already exists")
 	}
 	return true, nil
 }
 
-// checkEarlierRuleShadow reports whether an earlier rule matches the mark without
-// other selectors and blocks TPROXY.
-func (v *RouteInspection) checkEarlierRuleShadow(hdr *nl.RtMsg, attrs *policyRuleAttrs, mark uint32) error {
+// checkEarlierRuleShadow reports whether an earlier rule selects the packets of
+// want by mark and ingress alone and blocks TPROXY.
+func (v *RouteInspection) checkEarlierRuleShadow(hdr *nl.RtMsg, attrs *policyRuleAttrs, want *netlink.Rule) error {
+	mark := want.Mark
 	inverted, plainSelectors, markDiff := attrs.markSelectors(hdr, mark)
-	markMatches := markDiff == 0
-	if !plainSelectors || markMatches == inverted {
+	// Inversion applies to the combined mark and interface selectors.
+	matches := markDiff == 0 && (attrs.iifName == "" || attrs.iifName == want.IifName)
+	if !plainSelectors || matches == inverted {
 		return nil
 	}
 	switch hdr.Type {

@@ -34,15 +34,24 @@ func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, ver
 		return err
 	}
 	fw := netfilter.NewFirewall()
-	route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
+	route := netfilter.TProxyRoute{
+		Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable, Interfaces: out.Plan.Interfaces,
+	}
 	if !verify {
 		if err := fw.PreflightNFT(ctx, out.Plan); err != nil {
 			return err
 		}
-		if cfg.Intercept.Mode == model.InterceptTProxy {
-			if err := route.Preflight(nil); err != nil {
-				return fmt.Errorf("preflight TPROXY policy routing: %w", err)
-			}
+		if cfg.Intercept.Mode != model.InterceptTProxy {
+			return nil
+		}
+		// Without eligible ingress the daemon installs no policy route and only
+		// retires the rule of an older release.
+		preflight := route.Preflight
+		if len(route.Interfaces) == 0 {
+			preflight = route.PreflightLegacyRetirement
+		}
+		if err := preflight(nil); err != nil {
+			return fmt.Errorf("preflight TPROXY policy routing: %w", err)
 		}
 		return nil
 	}

@@ -36,7 +36,7 @@ func TestTopologyLANDefaultRequiresStandaloneBridge(t *testing.T) {
 			link.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
 			link.Attrs().ParentIndex = tt.parent
 			links := []netlink.Link{link, testLink("bridge", 3, "br-master", 0), testLink("device", 4, "carrier", 0)}
-			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, false, "")
 			require.NoError(t, err)
 			if tt.wantAllowed {
 				assert.NotEmpty(t, got.LANConfirmationCandidates[name], "want expert eligibility and legacy ingress for the standalone bridge, got %+v", got)

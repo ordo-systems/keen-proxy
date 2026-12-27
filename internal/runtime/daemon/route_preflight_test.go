@@ -63,7 +63,7 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	next.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(freeTCPPort(t)))
 	next.Intercept.FWMark, next.Intercept.RouteTable = 0x4000, 121
 	next.Intercept.UDPPort = freeTCPPort(t)
-	want := netfilter.TProxyRoute{Mark: 0x4000, Table: 121}
+	want := netfilter.TProxyRoute{Mark: 0x4000, Table: 121, Interfaces: []string{"br-lan"}}
 	checks, acquisitions, saves := 0, 0, 0
 	d.preflightTProxyRoute = func(route netfilter.TProxyRoute) error {
 		checks++

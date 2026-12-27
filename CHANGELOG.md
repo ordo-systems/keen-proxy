@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Loopback as the TPROXY LAN interface ([#315](https://github.com/ordo-systems/keen-proxy/issues/315), [#318](https://github.com/ordo-systems/keen-proxy/pull/318)):** `lan.interface: lo` is no longer allowed with `intercept.mode: tproxy`. A saved configuration with this combination still loads and the panel stays available, but `lo` is skipped, so nothing is intercepted. **Apply** rejects the combination with an error for `lan.interface` until you select a real LAN interface or switch to `redirect`. Using `lo` as the only LAN interface in `redirect` mode is unchanged. See UDP TPROXY policy routing in the [English](docs/en/getting-started.md) and [Russian](docs/ru/getting-started.md) guides.
+
 ### Features
 
 * **dns:** add [local DNS records](docs/en/routing.md#dns-records) (`dns.records`) that answer exact names and `*.suffix` wildcards with an IPv4 address before blocklists and upstream servers ([#316](https://github.com/ordo-systems/keen-proxy/issues/316)). Earlier versions reject a configuration with this field; remove the records and apply before rolling back.

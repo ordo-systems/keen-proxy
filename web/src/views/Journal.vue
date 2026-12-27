@@ -32,6 +32,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
+import { copyToClipboard } from '../utils/clipboard'
 import { clientFilterLabel, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../domain/journal'
 import { firewallJournalEntry } from '../domain/firewallJournal'
 import { journalTime, routerTimestamp } from '../composables/useRouterTimestamp'
@@ -286,10 +287,9 @@ function line(e: JournalEntry) {
   }
 }
 async function copy(e: JournalEntry) {
-  try {
-    await navigator.clipboard.writeText(line(e))
+  if (await copyToClipboard(line(e))) {
     message.success(t('journal.copied'))
-  } catch {
+  } else {
     message.error(t('journal.noClipboard'))
   }
 }

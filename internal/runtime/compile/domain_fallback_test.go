@@ -24,6 +24,28 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
+func TestDNSRuleSetFilenamesMatchesDNSRuleSets(t *testing.T) {
+	cfg, err := model.Parse([]byte(`
+intercept: {mode: tproxy}
+groups:
+  - {name: Routed, target: direct, entries: [example.com]}
+  - {name: Blocked, target: block, entries: [blocked.example]}
+  - {name: UDP, target: direct, udp_ports: [3478]}
+  - {name: Geo, target: direct, countries: [us]}
+networks:
+  - {name: Home, cidr: 192.0.2.0/24, mode: split}
+`))
+	require.NoError(t, err)
+	got := DNSRuleSetFilenames(cfg)
+	sets := DNSRuleSets(cfg, nil)
+	want := make(map[string]bool, len(sets))
+	for name := range sets {
+		want[name] = true
+	}
+	require.Equal(t, want, got)
+	require.Len(t, got, 1)
+}
+
 func TestDNSFallbackOnlyWithoutDomain(t *testing.T) {
 	item, err := rule.NewDomainRegexItem([]string{".+"})
 	require.NoError(t, err)

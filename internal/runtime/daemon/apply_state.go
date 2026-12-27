@@ -40,6 +40,13 @@ func (a *applyRuntime) takeStartupTopologyLocked() (topology.Topology, bool) {
 	return topo, true
 }
 
+// pendingStartupTopologyLocked returns the startup topology snapshot without
+// consuming it, or nil if none is waiting for first activation.
+// Caller must hold Daemon.mu.
+func (a *applyRuntime) pendingStartupTopologyLocked() *topology.Topology {
+	return a.startupTopology
+}
+
 // startingInterceptionLocked reports whether initial startup activation is
 // currently in progress.
 // Caller must hold Daemon.mu.

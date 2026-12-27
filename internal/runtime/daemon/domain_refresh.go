@@ -27,6 +27,9 @@ func (d *Daemon) resetDomainGeneration() {
 	if old != nil {
 		old.cancel()
 	}
+	if d.domains != nil {
+		d.domains.ResetBackoff()
+	}
 }
 
 // domainQueryContext cancels obsolete queries and pins every dial to the

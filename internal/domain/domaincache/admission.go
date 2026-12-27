@@ -18,6 +18,9 @@ func (c *Cache) put(r Record) {
 		}
 	}
 	c.records[r.Name] = r
+	if c.nextExpiryKnown {
+		c.noteRecordExpiryLocked(r)
+	}
 }
 
 // Reserve admits one background lookup. A known name needs no capacity. An
@@ -269,6 +272,11 @@ func (c *Cache) removeRecordLocked(name string) {
 		c.revision++
 	}
 	delete(c.records, name)
+	if len(c.records) == 0 {
+		c.nextExpiry = time.Time{}
+		c.hasExpiring = false
+		c.nextExpiryKnown = true
+	}
 	id, promised := c.victims[name]
 	if !promised {
 		return

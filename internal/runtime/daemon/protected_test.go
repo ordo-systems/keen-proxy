@@ -301,6 +301,8 @@ func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
 	d.opt.ARPPath = oversizedIngressARP(t)
 	d.readTopology = func(*model.Config) (topology.Topology, error) { return topology.Topology{}, nil }
 	d.plan.Interfaces = d.cfg.LAN.IngressInterfaces()
+	d.route = tproxyRouteFor(d.cfg, d.plan.Interfaces)
+	d.route.Mark = d.plan.FWMark
 	accepted := d.plan.Render()
 
 	d.watch(t.Context())
@@ -348,13 +350,16 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 		legacy, nft      = model.FirewallBackendIPTables, model.FirewallBackendNFTables
 	)
 	rejected, cleanupRejected := errors.New("private commit failure"), errors.New("private cleanup failure")
-	oldRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 101}
-	newRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 102}
+	oldRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan"}}
+	newRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 102, Interfaces: []string{"br-lan"}}
 	for _, tt := range []struct {
 		name                string
 		oldBackend, backend string
 		oldMode, mode       model.InterceptMode
 		initialLease        bool
+		ingress             []string // additional eligible interfaces
+		staleIngress        bool     // the initial lease also covers br-guest
+		reconcilable        bool     // the initial lease exposes its ownership
 		table               int
 		starting, blocked   bool
 		canceled            bool
@@ -388,6 +393,25 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			wantOps: "check-route write verify", wantState: "owned ready", published: true, wantLease: oldRoute},
 		{name: "native routing table change detaches before replacing its lease", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, table: 102,
 			wantOps: "remove release acquire check-route write verify", wantState: "owned ready", published: true, wantLease: newRoute},
+		{name: "native exclusion of an ingress detaches before replacing its lease", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, staleIngress: true,
+			wantOps: "remove release acquire check-route write verify", wantState: "owned ready", published: true, wantLease: oldRoute},
+		{name: "legacy exclusion of an ingress replaces its lease", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, staleIngress: true,
+			wantOps: "release acquire write", wantState: "owned ready", published: true, wantLease: oldRoute},
+		{name: "legacy ingress change replaces its lease", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, ingress: []string{"br-work"},
+			wantOps: "release acquire write", wantState: "owned ready", published: true,
+			wantLease: netfilter.TProxyRoute{Mark: 0x2000, Table: 101, Interfaces: []string{"br-lan", "br-work"}}},
+		{name: "native exclusion of an ingress reconciles without detaching", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
+			wantOps: "reconcile check-route write verify", wantState: "owned ready", published: true, wantLease: oldRoute},
+		{name: "legacy exclusion of an ingress reconciles without releasing", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, staleIngress: true, reconcilable: true,
+			wantOps: "reconcile write", wantState: "owned ready", published: true, wantLease: oldRoute},
+		{name: "reconcilable lease is still replaced for another table", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, initialLease: true, reconcilable: true, table: 102,
+			wantOps: "remove release acquire check-route write verify", wantState: "owned ready", published: true, wantLease: newRoute},
+		{name: "failed legacy rule retirement does not publish candidate", backend: legacy, mode: tproxy, noIngress: true,
+			fail: "retire", cause: rejected, sentinel: errPolicyRouteAcquisition, reason: "acquire TPROXY policy route", wantOps: "retire"},
+		{name: "legacy loss of all ingress releases its lease", oldBackend: legacy, oldMode: tproxy, backend: legacy, mode: tproxy, initialLease: true, noIngress: true,
+			wantOps: "release retire retire write", wantState: "owned ready", published: true},
+		{name: "legacy tproxy without ingress acquires nothing", backend: legacy, mode: tproxy, noIngress: true,
+			wantOps: "retire retire write", wantState: "owned ready", published: true},
 		{name: "native refresh without owned lease does not detach", oldBackend: nft, oldMode: tproxy, backend: nft, mode: tproxy, table: 102,
 			wantOps: "acquire check-route write verify", wantState: "owned ready", published: true, wantLease: newRoute},
 		{name: "failed early release preserves the lease for rollback", oldBackend: nft, oldMode: tproxy, backend: legacy, mode: redirect, initialLease: true,
@@ -445,10 +469,13 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			if table == 0 {
 				table = oldRoute.Table
 			}
-			cfg := &model.Config{Intercept: model.Intercept{Mode: tt.mode, FWMark: mark, RouteTable: table}}
+			cfg := &model.Config{
+				LAN:       model.LAN{Interface: "br-lan", AdditionalInterfaces: append([]string{"br-guest"}, tt.ingress...)}, // br-guest is excluded as WAN
+				Intercept: model.Intercept{Mode: tt.mode, FWMark: mark, RouteTable: table},
+			}
 			prior := netfilter.Plan{Backend: tt.oldBackend, Mode: tt.oldMode, DNSPort: 5353}
 			next := netfilter.Plan{Backend: tt.backend, Mode: tt.mode, FWMark: mark, UDPPort: 19081, TCPPort: 19080,
-				DNSPort: 1053, Interfaces: []string{"br-lan"}, FakeIP: tt.fakeIP}
+				DNSPort: 1053, Interfaces: append([]string{"br-lan"}, tt.ingress...), FakeIP: tt.fakeIP}
 			if tt.noIngress {
 				next.Interfaces = nil
 			}
@@ -508,10 +535,29 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 				return nil
 			}
 			if tt.initialLease {
-				d.route, d.routeRelease, held = oldRoute, release, oldRoute
+				held = oldRoute
+				if tt.staleIngress {
+					held.Interfaces = []string{"br-lan", "br-guest"}
+				}
+				d.route, d.routeRelease = held, release
+				if tt.reconcilable {
+					d.routeLease = &netfilter.TProxyRouteLease{}
+				}
+			}
+			d.reconcileTProxyRoute = func(lease *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				assert.Same(t, d.routeLease, lease)
+				if err := operation("reconcile"); err != nil {
+					return err
+				}
+				held = route
+				return nil
+			}
+			d.retireLegacyTProxyRoute = func(route netfilter.TProxyRoute) error {
+				assert.Equal(t, netfilter.TProxyRoute{Mark: mark, Table: table}, route, "retired route")
+				return operation("retire")
 			}
 			d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
-				assert.Equal(t, netfilter.TProxyRoute{Mark: mark, Table: table}, route, "acquire route with existing lease %v", held)
+				assert.Equal(t, netfilter.TProxyRoute{Mark: mark, Table: table, Interfaces: append([]string{"br-lan"}, tt.ingress...)}, route, "acquire route with existing lease %v", held)
 				assert.Equal(t, netfilter.TProxyRoute{}, held, "acquire route %v with existing lease", route)
 				if err := operation("acquire"); err != nil {
 					return nil, err
@@ -523,7 +569,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 				if err := operation("check-route"); err != nil {
 					return false, err
 				}
-				return held == route, nil
+				return held.Equal(route), nil
 			}
 			tableInstalled := tt.oldBackend == nft
 			absentJump := &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
@@ -691,7 +737,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			}
 			assert.Equal(t, tt.wantOps, strings.Join(ops, " "), "operations")
 			assert.Equal(t, tt.wantLease, held, "route ownership kernel")
-			if tt.wantLease != (netfilter.TProxyRoute{}) {
+			if !tt.wantLease.Equal(netfilter.TProxyRoute{}) {
 				assert.NotNil(t, d.routeRelease, "route ownership held")
 				assert.Equal(t, tt.wantLease, d.route, "route ownership daemon")
 			} else {
@@ -723,7 +769,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			assert.Equal(t, tt.lastError, d.firewallRun.lastError, "firewall diagnostic")
 			var wantPhases []string
 			for _, op := range strings.Fields(tt.wantOps) {
-				if op == "acquire" {
+				if op == "acquire" || op == "reconcile" {
 					wantPhases = append(wantPhases, "TPROXY policy route", "TPROXY policy route")
 				}
 			}
@@ -828,7 +874,7 @@ func TestProtectedApplyReleasesNativeRouteOnlyAfterCommit(t *testing.T) {
 			failure := errors.New("synthetic native transition failure")
 			var events []string
 			var releases int
-			d.route = netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
+			d.route = tproxyRouteFor(cfg, cfg.LAN.IngressInterfaces())
 			d.routeReleasePending = true
 			d.routeRelease = func() error {
 				events = append(events, "release")

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -472,11 +474,12 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 	inspectionErr := errors.New("synthetic route inspection failed")
 	releaseErr := errors.New("synthetic owned route release failed")
 	acquisitionErr := errors.New("synthetic route acquisition failed")
-	wantRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 172}
-	oldRoute := netfilter.TProxyRoute{Mark: 0x4000, Table: 171}
+	wantRoute := netfilter.TProxyRoute{Mark: 0x2000, Table: 172, Interfaces: []string{"br-lan"}}
+	oldRoute := netfilter.TProxyRoute{Mark: 0x4000, Table: 171, Interfaces: []string{"br-lan"}}
 	tests := []struct {
 		name                             string
 		legacy, redirect, missingConfig  bool
+		noIngress, staleIngress          bool
 		owned, pending, ready            bool
 		checkErr, releaseErr, acquireErr error
 		wantErr                          error
@@ -484,7 +487,18 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 		wantOwner                        string
 		wantPending                      bool
 	}{
-		{name: "legacy_idle", legacy: true, missingConfig: true},
+		{name: "legacy_idle", legacy: true, missingConfig: true, noIngress: true},
+		{name: "native_idle", noIngress: true, wantCalls: []string{"retire legacy"}},
+		{name: "legacy_without_ingress_releases_lease", legacy: true, noIngress: true, owned: true, wantCalls: []string{old, "retire legacy"}},
+		{name: "native_without_ingress_releases_lease", noIngress: true, owned: true, wantCalls: []string{old, "retire legacy"}},
+		{name: "failed_release_without_ingress_stays_pending", noIngress: true, owned: true, releaseErr: releaseErr,
+			wantErr: releaseErr, wantCalls: []string{old}, wantOwner: old, wantPending: true},
+		{name: "legacy_keeps_matching_lease_without_inspection", legacy: true, owned: true, ready: true, wantOwner: old},
+		{name: "legacy_acquires_missing_lease", legacy: true, wantCalls: []string{"acquire"}, wantOwner: replacement},
+		{name: "legacy_replaces_lease_with_ineligible_ingress", legacy: true, owned: true, ready: true, staleIngress: true,
+			wantCalls: []string{"inspect", old, "acquire"}, wantOwner: replacement},
+		{name: "native_replaces_lease_with_ineligible_ingress", owned: true, ready: true, staleIngress: true,
+			wantCalls: []string{"inspect", old, "acquire"}, wantOwner: replacement},
 		{name: "redirect_skips_even_pending", redirect: true, missingConfig: true,
 			owned: true, pending: true, wantOwner: old, wantPending: true},
 		{name: "configuration_required", missingConfig: true},
@@ -494,7 +508,7 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 			wantCalls: []string{"inspect"}, wantOwner: old},
 		{name: "readiness_does_not_hide_inspection_error", pending: true, owned: true, ready: true, checkErr: inspectionErr,
 			wantErr: inspectionErr, wantCalls: []string{"inspect"}, wantOwner: old},
-		{name: "first_acquisition", wantCalls: []string{"inspect", "acquire"}, wantOwner: replacement},
+		{name: "first_acquisition", wantCalls: []string{"acquire"}, wantOwner: replacement},
 		{name: "failed_release_stops_acquisition", owned: true, releaseErr: releaseErr,
 			wantErr: releaseErr, wantCalls: []string{"inspect", old}, wantOwner: old, wantPending: true},
 		{name: "failed_acquisition_owns_neither_lease", pending: true, owned: true, acquireErr: acquisitionErr,
@@ -506,18 +520,24 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := Daemon{
 				interceptionRuntime: interceptionRuntime{
-					plan:                netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000},
+					plan:                netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000, Interfaces: []string{"br-lan"}},
 					routeReleasePending: tt.pending,
 				},
 			}
 			if !tt.missingConfig {
-				d.cfg = &model.Config{Intercept: model.Intercept{FWMark: 0x8000, RouteTable: 172}}
+				d.cfg = &model.Config{
+					LAN:       model.LAN{Interface: "br-lan", AdditionalInterfaces: []string{"br-wan"}},
+					Intercept: model.Intercept{FWMark: 0x8000, RouteTable: 172},
+				}
 			}
 			if tt.legacy {
 				d.plan.Backend = model.FirewallBackendIPTables
 			}
 			if tt.redirect {
 				d.plan.Mode = model.InterceptRedirect
+			}
+			if tt.noIngress {
+				d.plan.Interfaces = nil
 			}
 
 			var calls []string
@@ -526,6 +546,9 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 				d.route = oldRoute
 				if tt.ready {
 					d.route = wantRoute
+				}
+				if tt.staleIngress {
+					d.route.Interfaces = []string{"br-lan", "br-wan"}
 				}
 				d.routeRelease = func() error {
 					calls = append(calls, old)
@@ -549,6 +572,12 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 					calls = append(calls, replacement)
 					return nil
 				}, tt.acquireErr
+			}
+
+			d.retireLegacyTProxyRoute = func(route netfilter.TProxyRoute) error {
+				calls = append(calls, "retire legacy")
+				assert.Equal(t, netfilter.TProxyRoute{Mark: wantRoute.Mark, Table: wantRoute.Table}, route, "retired route")
+				return nil
 			}
 
 			err := d.ensureTProxyRouteLocked()
@@ -583,6 +612,106 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 				assert.Nil(t, d.routeRelease, "cleanup of %q: lease retained", tt.wantOwner)
 				assert.False(t, d.routeReleasePending, "cleanup of %q: pending", tt.wantOwner)
 			}
+		})
+	}
+}
+
+func TestApplyRejectsLoopbackTProxyBeforeActivation(t *testing.T) {
+	holdMemoryLimit(t)
+	for _, savedMode := range []model.InterceptMode{model.InterceptRedirect, model.InterceptTProxy} {
+		t.Run("saved "+string(savedMode), func(t *testing.T) {
+			saved := quietConfig(t)
+			saved.LAN.Interface, saved.Intercept.Mode = "lo", savedMode
+			runner := &recoveryFirewall{}
+			d := newMemoryDaemon(t, writeSavedConfig(t, saved), runner)
+			t.Cleanup(d.shutdown)
+			saved.Revision = d.nextRevisionLocked()
+			d.cfg = saved
+			d.live.Store(saved)
+			d.readTopology = func(*model.Config) (topology.Topology, error) {
+				assert.Fail(t, "rejected draft reached topology discovery")
+				return topology.Topology{}, nil
+			}
+			draft := d.Config()
+			draft.Intercept.Mode = model.InterceptTProxy
+			require.ErrorContains(t, d.Apply(t.Context(), draft), "lan.interface: loopback cannot be used with intercept.mode tproxy")
+			require.Zero(t, runner.attempts)
+			require.Equal(t, savedMode, d.Config().Intercept.Mode)
+			require.Equal(t, saved.Revision, d.Config().Revision)
+		})
+	}
+}
+
+// Models one kernel shared by strict readiness, migration and acquisition.
+func TestTProxyWithoutIngressRetiresLegacyRouteAndRecovers(t *testing.T) {
+	for _, backend := range []string{model.FirewallBackendIPTables, model.FirewallBackendNFTables} {
+		for _, reappears := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s legacy rule reappears %t", backend, reappears), func(t *testing.T) {
+				d, _ := eventDaemon(t, time.Hour)
+				d.routeRelease = nil
+				d.cfg.Firewall.Backend, d.cfg.Intercept.Mode = backend, model.InterceptTProxy
+				legacy := true
+				var scoped []string
+				d.checkTProxyRoute = func(netfilter.TProxyRoute) (bool, error) {
+					if legacy {
+						return false, errors.New("conflicting policy rule already exists")
+					}
+					return len(scoped) != 0, nil
+				}
+				d.retireLegacyTProxyRoute = func(route netfilter.TProxyRoute) error {
+					assert.Equal(t, d.cfg.Intercept.FWMark, route.Mark)
+					assert.Equal(t, d.cfg.Intercept.RouteTable, route.Table)
+					legacy = false
+					return nil
+				}
+				d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
+					legacy, scoped = false, route.Interfaces
+					return func() error { scoped = nil; return nil }, nil
+				}
+				ensure := func(ingress ...string) {
+					t.Helper()
+					d.plan.Interfaces = ingress
+					require.NoError(t, d.ensureTProxyRouteLocked())
+				}
+				d.plan = netfilter.Plan{Backend: backend, Mode: model.InterceptTProxy, FWMark: d.cfg.Intercept.FWMark}
+				ensure()
+				require.False(t, legacy, "activation kept the unscoped rule")
+				require.Empty(t, scoped)
+
+				legacy = reappears
+				ensure("br-lan")
+				require.False(t, legacy, "recovery kept the unscoped rule")
+				require.Equal(t, []string{"br-lan"}, scoped)
+				require.NotNil(t, d.routeRelease)
+				require.True(t, d.nativeRouteHealthyLocked())
+			})
+		}
+	}
+}
+
+func TestFailedRouteReconciliationIsNotMistakenForThePreviousIngress(t *testing.T) {
+	failure := errors.New("synthetic partial reconciliation")
+	for _, backend := range []string{model.FirewallBackendIPTables, model.FirewallBackendNFTables} {
+		t.Run(backend, func(t *testing.T) {
+			d := Daemon{cfg: &model.Config{Intercept: model.Intercept{RouteTable: 120}}}
+			d.plan = netfilter.Plan{Backend: backend, Mode: model.InterceptTProxy, FWMark: 0x2000, Interfaces: []string{"br0"}}
+			previous := d.plannedTProxyRouteLocked()
+			d.route, d.routeLease = previous, &netfilter.TProxyRouteLease{}
+			d.routeRelease = func() error { assert.Fail(t, "released a reconcilable lease"); return nil }
+			var targets [][]string
+			result := failure
+			d.reconcileTProxyRoute = func(lease *netfilter.TProxyRouteLease, route netfilter.TProxyRoute) error {
+				assert.Same(t, d.routeLease, lease)
+				targets = append(targets, route.Interfaces)
+				return result
+			}
+
+			d.plan.Interfaces = []string{"br0", "br2"}
+			require.ErrorIs(t, d.ensureTProxyRouteLocked(), failure)
+			d.plan.Interfaces, result = previous.Interfaces, nil
+			require.NoError(t, d.ensureTProxyRouteLocked(), "rollback")
+			require.Equal(t, [][]string{{"br0", "br2"}, {"br0"}}, targets, "rollback trusted a partly changed lease")
+			require.Equal(t, previous, d.route)
 		})
 	}
 }

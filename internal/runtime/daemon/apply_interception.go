@@ -14,15 +14,21 @@ import (
 // commitProtectedInterceptionLocked changes the route and firewall only after
 // the candidate core and DNS dependencies are ready.
 func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, plan netfilter.Plan, timing startupTiming) error {
-	newRoute := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
-	wantRoute := cfg.Intercept.Mode == model.InterceptTProxy
+	newRoute := tproxyRouteFor(cfg, plan.Interfaces)
+	tproxy := cfg.Intercept.Mode == model.InterceptTProxy
+	wantRoute := tproxy && len(plan.Interfaces) != 0
 	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
 	if err := d.detachPreviousProtectedFirewallLocked(ctx, plan, newRoute, wantRoute); err != nil {
 		return err
 	}
-	releaseAfterCommit := oldNFT && newNFT && !wantRoute
+	releaseAfterCommit := oldNFT && newNFT && !tproxy
 	if err := d.prepareProtectedPolicyRouteLocked(newRoute, wantRoute, releaseAfterCommit, timing); err != nil {
 		return err
+	}
+	if tproxy && !wantRoute {
+		if err := d.retireLegacyTProxyRoute(newRoute); err != nil {
+			return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
+		}
 	}
 
 	d.plan = plan
@@ -41,23 +47,26 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	return nil
 }
 
-// prepareProtectedPolicyRouteLocked reuses a matching lease or replaces it
-// before publishing the candidate plan. An atomic native downgrade keeps its
+// prepareProtectedPolicyRouteLocked reuses a matching lease, updates its ingress,
+// or replaces it before publishing the candidate plan. An atomic native downgrade keeps its
 // old lease until the replacement firewall has been verified.
 func (d *Daemon) prepareProtectedPolicyRouteLocked(route netfilter.TProxyRoute, wantRoute, releaseAfterCommit bool, timing startupTiming) error {
-	if releaseAfterCommit || (wantRoute && d.routeRelease != nil && d.route == route) {
+	if releaseAfterCommit || (wantRoute && d.routeRelease != nil && d.route.Equal(route)) {
 		return nil
 	}
-	if err := d.releasePreviousProtectedRouteLocked(); err != nil || !wantRoute {
-		return err
+	update := d.reconcileRouteLocked
+	if !wantRoute || !d.canReconcileRouteLocked(route) {
+		if err := d.releasePreviousProtectedRouteLocked(); err != nil || !wantRoute {
+			return err
+		}
+		update = d.acquireRouteLocked
 	}
 	phase := timing.begin("TPROXY policy route")
-	release, err := d.acquireTProxyRoute(route)
+	err := update(route)
 	timing.end("TPROXY policy route", phase, err == nil)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 	}
-	d.route, d.routeRelease = route, release
 	return nil
 }
 
@@ -79,7 +88,8 @@ func (d *Daemon) detachPreviousProtectedFirewallLocked(ctx context.Context, plan
 }
 
 // protectedFirewallNeedsDetachLocked preserves atomic native updates unless
-// they must retire the old hooks before replacing a live policy route.
+// they must retire the old hooks before replacing a live policy route. An
+// ingress-only change keeps the shared route, so the hooks can stay.
 func (d *Daemon) protectedFirewallNeedsDetachLocked(plan netfilter.Plan, route netfilter.TProxyRoute, wantRoute bool) bool {
 	if d.plan.Mode == "" {
 		return false
@@ -88,7 +98,7 @@ func (d *Daemon) protectedFirewallNeedsDetachLocked(plan netfilter.Plan, route n
 	case isNativeNFT(d.plan) != isNativeNFT(plan):
 		return true // A backend switch cannot have both sets of hooks installed.
 	case isNativeNFT(plan):
-		return wantRoute && d.routeRelease != nil && route != d.route
+		return wantRoute && d.routeRelease != nil && !route.Equal(d.route) && !d.canReconcileRouteLocked(route)
 	default:
 		return d.plan.Mode != plan.Mode
 	}

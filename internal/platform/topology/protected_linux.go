@@ -17,8 +17,10 @@ import (
 )
 
 // FromSnapshot computes a consistent Topology decision from a single netlink
-// snapshot of links, routes, addresses, and firmware WAN roles.
-func FromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
+// snapshot of links, routes, addresses, and firmware WAN roles. The legacy
+// single-ingress exception for "lo" does not apply with tproxy: a policy rule
+// for lo would also capture connections opened by the router itself.
+func FromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy, tproxy bool, scopeCarrier string) (Topology, error) {
 	manual := manualUplinks(links, lan)
 	carrierReason := manualCarrierConflict(links, manual, scopeCarrier)
 	protectLinkFamilies(links, manual)
@@ -65,7 +67,7 @@ func FromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]
 			legacyOnLink = false
 		}
 	}
-	ingress := SelectIngress(links, addrs, addrErr, lan, protected, legacy && singleIngress)
+	ingress := SelectIngress(links, addrs, addrErr, lan, protected, legacy && singleIngress && !tproxy)
 	if legacyOnLink && slices.Contains(ingress.Interfaces, lan.Interface) {
 		ingress.LegacyInterface = lan.Interface
 	}

@@ -17,28 +17,32 @@ import (
 // ReadTopology resolves eligible ingress against a fresh link and route view.
 // Policy defaults protect ingress but do not grant destination exceptions.
 func ReadTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, true, "")
+	return readLegacyTopology(lan, false)
+}
+
+func readLegacyTopology(lan model.LAN, tproxy bool) (Topology, error) {
+	return readTopology(lan, nil, false, true, tproxy, "")
 }
 
 // ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
 // even on installations with only one configured LAN interface.
 func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
-	return readTopology(lan, scope, false, false, "")
+	return readTopology(lan, scope, false, false, false, "")
 }
 
 func readScopedConfigTopology(cfg *model.Config) (Topology, error) {
-	return readTopology(cfg.LAN, cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
+	return readTopology(cfg.LAN, cfg.OpenWrtScope, false, false, cfg.Intercept.Mode == model.InterceptTProxy, scopedDirectCarrier(cfg))
 }
 
 func readFakeIPTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, true, true, "")
+	return readTopology(lan, nil, true, true, true, "") // FakeIP requires TPROXY.
 }
 
 func readNativeTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, false, "")
+	return readTopology(lan, nil, false, false, false, "")
 }
 
-func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
+func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy, tproxy bool, scopeCarrier string) (Topology, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return Topology{}, err
@@ -71,7 +75,7 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy
 	if err != nil {
 		return Topology{}, err
 	}
-	return FromSnapshot(links, routes, addrs, nil, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
+	return FromSnapshot(links, routes, addrs, nil, roles, lan, scope, trackPrimary, legacy, tproxy, scopeCarrier)
 }
 
 // ReadTopologyRoutes keeps IPv4 destination routes and includes unicast

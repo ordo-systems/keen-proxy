@@ -29,6 +29,9 @@ func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner
 	d.cfg = &model.Config{}
 	d.cfg.Defaults()
 	d.plan = netfilter.Plan{Mode: model.InterceptTProxy, Interfaces: d.cfg.LAN.IngressInterfaces()}
+	d.route = tproxyRouteFor(d.cfg, d.plan.Interfaces)
+	d.route.Mark = d.plan.FWMark
+	d.routeRelease = func() error { return nil }
 	d.planOn = true
 	return d, runner
 }

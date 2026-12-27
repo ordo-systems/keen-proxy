@@ -91,32 +91,71 @@ func (d *Daemon) detachResidualLegacyLocked(ctx context.Context) error {
 	return d.opt.Firewall.CheckNFTLegacyJumps(ctx)
 }
 
+// ensureTProxyRouteLocked reconciles the policy route with the ingress of the
+// current TPROXY plan, which can change without Apply when topology changes.
 func (d *Daemon) ensureTProxyRouteLocked() error {
-	if (!isNativeNFT(d.plan) && !d.routeReleasePending) || d.plan.Mode != model.InterceptTProxy {
+	if d.plan.Mode != model.InterceptTProxy {
 		return nil
+	}
+	if len(d.plan.Interfaces) == 0 {
+		return d.clearTProxyRouteLocked()
 	}
 	if d.cfg == nil {
 		return errors.New("no configuration for the TPROXY route")
 	}
-	route := netfilter.TProxyRoute{Mark: d.plan.FWMark, Table: d.cfg.Intercept.RouteTable}
-	ready, err := d.checkTProxyRoute(route)
-	if err != nil || ready {
-		if ready {
-			// The prior plan can reuse its existing, still functional lease.
-			d.routeReleasePending = false
-		}
-		return err
-	}
+	route := d.plannedTProxyRouteLocked()
 	if d.routeRelease != nil {
+		if kept, err := d.keepRouteLeaseLocked(route); kept || err != nil {
+			return err
+		}
 		// Only release objects we own before acquiring a new lease. This avoids
 		// stacking releases during repeated fw4 or administrator changes.
 		if err := d.removeRouteLocked(); err != nil {
 			return err
 		}
 	}
-	release, err := d.acquireTProxyRoute(route)
-	if err == nil {
-		d.route, d.routeRelease = route, release
+	// Acquisition inspects the kernel itself. A strict readiness check here
+	// would reject the legacy rule that acquisition is able to replace.
+	return d.acquireRouteLocked(route)
+}
+
+func (d *Daemon) plannedTProxyRouteLocked() netfilter.TProxyRoute {
+	route := tproxyRouteFor(d.cfg, d.plan.Interfaces)
+	route.Mark = d.plan.FWMark // The installed plan can outlive its configuration.
+	return route
+}
+
+// clearTProxyRouteLocked leaves no KeenProxy policy rule for a plan without
+// ingress, including the unscoped one left by an older release.
+func (d *Daemon) clearTProxyRouteLocked() error {
+	if err := d.removeRouteLocked(); err != nil || d.cfg == nil {
+		return err
 	}
-	return err
+	return d.retireLegacyTProxyRoute(d.plannedTProxyRouteLocked())
+}
+
+// keepRouteLeaseLocked reports whether the current lease now provides route,
+// updating it in place where possible. Only the native backend also inspects
+// an unchanged lease for external drift.
+func (d *Daemon) keepRouteLeaseLocked(route netfilter.TProxyRoute) (bool, error) {
+	matches, reconcilable := d.route.Equal(route), d.canReconcileRouteLocked(route)
+	if matches && !d.routeReleasePending && !isNativeNFT(d.plan) {
+		return true, nil
+	}
+	if matches || !reconcilable {
+		ready, err := d.checkTProxyRoute(route)
+		// A lease for other ingress can satisfy this route and still own rules for
+		// interfaces that are no longer eligible, so readiness alone is not enough.
+		if ready && matches {
+			d.routeReleasePending = false
+			return true, err
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	if !reconcilable {
+		return false, nil
+	}
+	return true, d.reconcileRouteLocked(route)
 }

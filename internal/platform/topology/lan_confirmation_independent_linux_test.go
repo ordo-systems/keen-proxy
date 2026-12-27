@@ -36,7 +36,7 @@ func TestLANConfirmationOffersIndependentCandidates(t *testing.T) {
 	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}, StrictIngress: true}
 	candidates := func(scope *model.OpenWrtScope) map[string]string {
 		t.Helper()
-		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, scope, false, false, false, "")
 		require.NoError(t, err)
 		return got.LANConfirmationCandidates
 	}

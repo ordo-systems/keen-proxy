@@ -297,6 +297,7 @@ func TestFirewallPlanScopeTransactions(t *testing.T) {
 			d, _ := eventDaemon(t, time.Hour)
 			d.planOn, d.planPending, d.ingressInstalled = false, true, true
 			d.plan.ScopeGuardOnly, d.plan.DNSPort, d.plan.FWMark = tt.guard, 15353, 0x100
+			d.route.Mark = d.plan.FWMark
 			if tt.scoped {
 				d.plan.OpenWrtScope = &netfilter.OpenWrtScopePlan{
 					Ingress: "candidate", DNSListen: netip.MustParseAddrPort("192.0.2.5:15354"),
@@ -387,13 +388,17 @@ func TestFirewallPlanNativeRoutePrecedesRuleWrites(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			cause := errors.New("synthetic policy route failure")
-			inspections := 0
+			releases := 0
+			d.routeRelease = func() error {
+				releases++
+				return cause
+			}
 			d.checkTProxyRoute = func(netfilter.TProxyRoute) (bool, error) {
-				inspections++
+				assert.Fail(t, "inspected a route for a plan without ingress")
 				return false, cause
 			}
 			d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
-				assert.Fail(t, "acquired a lease without a successful inspection")
+				assert.Fail(t, "acquired a lease for a plan without ingress")
 				return nil, cause
 			}
 			want := 1
@@ -408,8 +413,8 @@ func TestFirewallPlanNativeRoutePrecedesRuleWrites(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, errPolicyRouteAcquisition, "wrong install cause: %v", err)
 			}
-			require.Equal(t, want, inspections, "route was not checked before rule writes: inspections=%d checks=%d commits=%d legacy=%d",
-				inspections, native.nftChecks, native.nftCommits, native.applyCalls)
+			require.Equal(t, want, releases, "route was not released before rule writes: releases=%d checks=%d commits=%d legacy=%d",
+				releases, native.nftChecks, native.nftCommits, native.applyCalls)
 			require.Zero(t, native.nftChecks, "nftChecks")
 			require.Zero(t, native.nftCommits, "nftCommits")
 			require.Zero(t, native.applyCalls, "applyCalls")
@@ -580,7 +585,7 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 		guard = "check pool guard"
 		write = "write plan"
 		check = "verify plan"
-		route = "check route"
+		route = "acquire route"
 		probe = "read nft inventory"
 		dry   = "validate nft plan"
 	)
@@ -683,20 +688,16 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 			var calls []string
 			var written, applyJumpChecked, verificationFailed, poolVerified bool
 			unexpected := errors.New("unexpected synthetic firewall operation")
-			d.checkTProxyRoute = func(r netfilter.TProxyRoute) (bool, error) {
+			d.acquireTProxyRoute = func(r netfilter.TProxyRoute) (func() error, error) {
 				calls = append(calls, route)
 				if tt.failure != "route" || r.Mark != 0x100 || r.Table != 123 {
-					assert.Failf(t, "unexpected route inspection", "%+v", r)
-					return false, unexpected
+					assert.Failf(t, "unexpected route acquisition", "%+v", r)
+					return nil, unexpected
 				}
-				return false, errors.Join(
+				return nil, errors.Join(
 					&netfilter.RestoreFailure{Wait: true, ExitCode: 2, Line: 7, Table: "nat", Operation: "append_rule", Chain: "SYNTHETIC", Target: "RETURN", Err: errors.New("synthetic route detail")},
 					&netfilter.JumpInsertFailure{Jump: netfilter.Jump{Table: "filter", From: "FORWARD", To: "SYNTHETIC"}, ExitCode: 5, Reason: "synthetic_route_detail", Err: errors.New("synthetic jump detail")},
 				)
-			}
-			d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
-				assert.Fail(t, "attempted to acquire a route after failed inspection")
-				return nil, unexpected
 			}
 			d.opt.Firewall = &netfilter.Firewall{IPTables: "fake-iptables", Restore: "fake-restore", Run: firewallPlanRunner{
 				run: func(gotCtx context.Context, input, name string, args ...string) error {
@@ -840,7 +841,7 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	const list = "nft list tables"
 	initial := &model.Config{Firewall: model.Firewall{Backend: "nftables"}}
 	current := &model.Config{}
-	rollback := &model.Config{Firewall: model.Firewall{Backend: "nftables"}}
+	rollback := &model.Config{LAN: model.LAN{Interface: "br-lan"}, Firewall: model.Firewall{Backend: "nftables"}}
 	rollback.Intercept.Mode, rollback.Intercept.FWMark, rollback.Intercept.RouteTable = model.InterceptTProxy, 0x4000, 121
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	probe := &statusProbe{t: t, nft: map[string]string{list: "table inet fw4\n"}}
@@ -852,7 +853,7 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	}
 	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 		probe.calls = append(probe.calls, "route")
-		assert.Equal(t, netfilter.TProxyRoute{Mark: 0x4000, Table: 121}, route, "route probe")
+		assert.Equal(t, netfilter.TProxyRoute{Mark: 0x4000, Table: 121, Interfaces: []string{"br-lan"}}, route, "route probe")
 		return true, nil
 	}
 
@@ -917,7 +918,8 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 		{name: "no evidence", state: "unknown", route: new(true)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &model.Config{}
+			// Only the eligible interface may appear in the route probe.
+			cfg := &model.Config{LAN: model.LAN{Interface: "br-lan", AdditionalInterfaces: []string{"br-wan"}}}
 			cfg.Intercept.Mode, cfg.Intercept.FWMark, cfg.Intercept.RouteTable = model.InterceptTProxy, 0x2000, 120
 			probe := &statusProbe{t: t}
 			if tt.missingJump {
@@ -939,7 +941,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 				runCtx: runCtx,
 				closed: tt.closed,
 				interceptionRuntime: interceptionRuntime{
-					plan:              netfilter.Plan{Mode: model.InterceptTProxy},
+					plan:              netfilter.Plan{Mode: model.InterceptTProxy, Interfaces: []string{"br-lan"}},
 					planOn:            tt.planOn,
 					planPending:       tt.pending,
 					planDetachPending: tt.detaching,
@@ -950,7 +952,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 			}
 			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 				probe.calls = append(probe.calls, "route")
-				assert.Equal(t, netfilter.TProxyRoute{Mark: 0x2000, Table: 120}, route, "route probe")
+				assert.Equal(t, netfilter.TProxyRoute{Mark: 0x2000, Table: 120, Interfaces: []string{"br-lan"}}, route, "route probe")
 				if tt.route == nil {
 					return false, failure
 				}
@@ -973,6 +975,26 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 			assert.Equal(t, wantCalls, probe.calls)
 		})
 	}
+}
+
+func TestFirewallStatusWithoutIngressNeedsNoPolicyRoute(t *testing.T) {
+	cfg := &model.Config{LAN: model.LAN{Interface: "br-wan"}}
+	cfg.Intercept.Mode, cfg.Intercept.FWMark, cfg.Intercept.RouteTable = model.InterceptTProxy, 0x2000, 120
+	d := &Daemon{
+		opt:    Options{Firewall: &netfilter.Firewall{Run: &statusProbe{t: t}, IPTables: "iptables"}},
+		cfg:    cfg,
+		runCtx: t.Context(),
+		interceptionRuntime: interceptionRuntime{
+			plan: netfilter.Plan{Mode: model.InterceptTProxy}, planOn: true,
+		},
+	}
+	d.checkTProxyRoute = func(netfilter.TProxyRoute) (bool, error) {
+		assert.Fail(t, "inspected a route for a plan without ingress")
+		return false, nil
+	}
+	got := d.FirewallStatus(t.Context())
+	assert.Equal(t, "active", got.State)
+	assert.Nil(t, got.TProxyRoute)
 }
 
 func TestFirewallStatusNativeInspectionEvidence(t *testing.T) {

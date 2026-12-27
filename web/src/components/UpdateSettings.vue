@@ -6,6 +6,7 @@ import { Download } from '@lucide/vue'
 import { api } from '../api'
 import { ApiError } from '../apiError'
 import { formatBuild } from '../utils/buildIdentity'
+import { copyToClipboard } from '../utils/clipboard'
 import { store } from '../composables/store'
 import type { EntwarePackageDiagnostics, UpdateInstallerLog, UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
 import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationPrereqIssue, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../domain/updateConfirmation'
@@ -143,28 +144,8 @@ function toggleLog() {
 async function copyLog() {
   const text = installerLog.value?.content
   if (!text) return
-  try {
-    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
-    await navigator.clipboard.writeText(text)
-    message.success(t('updates.logCopied'))
-  } catch {
-    // Fallback for HTTP router panels where the Clipboard API is unavailable.
-    const textarea = document.createElement('textarea')
-    textarea.value = text
-    textarea.setAttribute('readonly', '')
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    document.body.appendChild(textarea)
-    textarea.select()
-    let copied = false
-    try {
-      copied = document.execCommand('copy')
-    } finally {
-      document.body.removeChild(textarea)
-    }
-    if (copied) message.success(t('updates.logCopied'))
-    else message.warning(t('updates.logCopyFailed'))
-  }
+  if (await copyToClipboard(text)) message.success(t('updates.logCopied'))
+  else message.warning(t('updates.logCopyFailed'))
 }
 
 watch(

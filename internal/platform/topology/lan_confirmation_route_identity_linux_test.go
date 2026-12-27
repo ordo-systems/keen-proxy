@@ -27,7 +27,7 @@ func TestLANConfirmationBindsEligibleRouteIdentity(t *testing.T) {
 	lan := model.LAN{Interface: name, StrictIngress: true}
 	read := func(t *testing.T, route netlink.Route) Topology {
 		t.Helper()
-		got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
+		got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, false, false, "")
 		require.NoError(t, err)
 		return got
 	}

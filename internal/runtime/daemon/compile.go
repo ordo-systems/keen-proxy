@@ -144,19 +144,23 @@ func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
 }
 
 // pruneRuleSetFiles works relative to a pinned directory and only unlinks
-// regular, recognized children. Unlink cannot delete a directory.
-func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
+// regular, recognized children. Unlink cannot delete a directory. It reports
+// whether the directory scan and every required removal succeeded.
+func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) bool {
 	path := d.opt.RuleSetDir
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return
+		d.log.Warn("open rule set dir for pruning", "dir", path, "err", err)
+		return false
 	}
 	dir := os.NewFile(uintptr(fd), path)
 	defer dir.Close()
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
-		return
+		d.log.Warn("read rule set dir for pruning", "dir", path, "err", err)
+		return false
 	}
+	ok := true
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.Type().IsRegular() || !remove(fd, name) {
@@ -164,6 +168,8 @@ func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
 		}
 		if err := unix.Unlinkat(fd, name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 			d.log.Warn("remove stale rule set", "file", name, "err", err)
+			ok = false
 		}
 	}
+	return ok
 }

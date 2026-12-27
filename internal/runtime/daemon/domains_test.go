@@ -97,20 +97,19 @@ func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 
 func TestDomainRefreshDue(t *testing.T) {
 	now := time.Unix(1000, 0)
-	live := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
 	for _, tc := range []struct {
 		name string
-		r    domaincache.Record
+		r    domaincache.ScheduleEntry
 		want bool
 	}{
-		{"recent error with live addresses", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-29 * time.Second)}, false},
-		{"error retry at floor with live addresses", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-30 * time.Second)}, true},
-		{"recent empty answer", domaincache.Record{AttemptedAt: now.Add(-29 * time.Second)}, false},
-		{"empty answer at floor", domaincache.Record{AttemptedAt: now.Add(-30 * time.Second)}, true},
-		{"known positive before renewal", domaincache.Record{HadAddresses: true, Addresses: live, RenewAt: now.Add(5 * time.Second)}, false},
-		{"known positive at renewal", domaincache.Record{HadAddresses: true, Addresses: live, RenewAt: now}, true},
-		{"positive without renewal metadata", domaincache.Record{HadAddresses: true, Addresses: live}, true},
-		{"never attempted", domaincache.Record{}, true},
+		{"recent error with live addresses", domaincache.ScheduleEntry{Error: "DNS failure", HadAddresses: true, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-29 * time.Second)}, false},
+		{"error retry at floor with live addresses", domaincache.ScheduleEntry{Error: "DNS failure", HadAddresses: true, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"recent empty answer", domaincache.ScheduleEntry{AttemptedAt: now.Add(-29 * time.Second)}, false},
+		{"empty answer at floor", domaincache.ScheduleEntry{AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"known positive before renewal", domaincache.ScheduleEntry{HadAddresses: true, RenewAt: now.Add(5 * time.Second)}, false},
+		{"known positive at renewal", domaincache.ScheduleEntry{HadAddresses: true, RenewAt: now}, true},
+		{"positive without renewal metadata", domaincache.ScheduleEntry{HadAddresses: true}, true},
+		{"never attempted", domaincache.ScheduleEntry{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, domainRefreshDue(tc.r, now), "due")
@@ -120,12 +119,11 @@ func TestDomainRefreshDue(t *testing.T) {
 
 func TestDomainRefreshQueueOrdersByDeadlineAndReservesRetry(t *testing.T) {
 	now := time.Unix(1000, 0)
-	live := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
-	existing := map[string]domaincache.Record{
+	existing := map[string]domaincache.ScheduleEntry{
 		"short.test":       {HadAddresses: true, RenewAt: now, AnswerExpiresAt: now.Add(500 * time.Millisecond)},
 		"earlier.test":     {HadAddresses: true, RenewAt: now.Add(-time.Second), AnswerExpiresAt: now.Add(4 * time.Second)},
 		"long.test":        {HadAddresses: true, RenewAt: now.Add(time.Minute)},
-		"error.test":       {Error: "DNS: SERVFAIL", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-31 * time.Second)},
+		"error.test":       {Error: "DNS: SERVFAIL", HadAddresses: true, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-31 * time.Second)},
 		"empty.test":       {HadAddresses: false, AttemptedAt: now.Add(-31 * time.Second)},
 		"fresh-empty.test": {HadAddresses: false, AttemptedAt: now.Add(-10 * time.Second)},
 		"never.test":       {},
@@ -432,7 +430,7 @@ func TestCommitDomainStartsTTLAtReceipt(t *testing.T) {
 }
 
 func TestPickSaturatedRefreshes(t *testing.T) {
-	existing := map[string]domaincache.Record{"kept.test": {HadAddresses: true, RenewAt: time.Unix(999, 0)}}
+	existing := map[string]domaincache.ScheduleEntry{"kept.test": {HadAddresses: true, RenewAt: time.Unix(999, 0)}}
 	due := []string{"kept.test", "new.test", "other.test"}
 	for _, tc := range []struct {
 		name      string
@@ -745,7 +743,7 @@ func TestRetainScheduledKeepsRecentlyObservedChildren(t *testing.T) {
 	d.domains.ObserveAt("stale.test", dnsAnswer("stale.test.", 60, "203.0.113.5"), "resolved", now)
 	gen := d.domainGeneration.Load()
 	require.NotNil(t, gen, "missing domain generation")
-	require.True(t, d.retainScheduled(gen, cfg), "retention skipped for the current generation")
+	require.True(t, d.retainScheduled(gen, d.domainIndexFor(cfg)), "retention skipped for the current generation")
 	var names []string
 	for _, r := range d.domains.Snapshot(nil) {
 		names = append(names, r.Name)
@@ -1066,8 +1064,8 @@ func TestFailedScheduledProbeIsPaced(t *testing.T) {
 	require.Len(t, records, 1, "scheduled DNS failure or attempt time was not stored: %+v", records)
 	require.Equal(t, failure, records[0].Error, "scheduled DNS failure or attempt time was not stored: %+v", records)
 	require.True(t, records[0].AttemptedAt.Equal(at), "scheduled DNS failure or attempt time was not stored: %+v", records)
-	require.False(t, domainRefreshDue(records[0], at.Add(29*time.Second)), "failed probe became eligible before the 30-second retry floor")
-	require.True(t, domainRefreshDue(records[0], at.Add(30*time.Second)), "failed probe was not eligible at the 30-second retry floor")
+	require.False(t, domainRefreshDue(records[0].ScheduleEntry(), at.Add(29*time.Second)), "failed probe became eligible before the 30-second retry floor")
+	require.True(t, domainRefreshDue(records[0].ScheduleEntry(), at.Add(30*time.Second)), "failed probe was not eligible at the 30-second retry floor")
 }
 
 // A result from a replaced configuration generation must release its promise
@@ -1298,4 +1296,259 @@ func TestObservedReplyDoesNotWaitForOverLimitOrScope(t *testing.T) {
 	require.Nil(t, route.Publish, "an over-limit answer was admitted or would wait for publication")
 	route = d.observeDomainReply("isolated.test.", dnsAnswer("isolated.test.", 300, "198.51.100.1"), time.Now())
 	require.Nil(t, route.Check, "the dedicated scope name acquired an ordinary route check")
+}
+
+func TestDomainRetryExponentialBackoff(t *testing.T) {
+	now := time.Unix(1000, 0)
+	wantDelays := []struct {
+		failures int
+		delay    time.Duration
+	}{
+		{0, 30 * time.Second},
+		{1, 30 * time.Second},
+		{2, 60 * time.Second},
+		{3, 120 * time.Second},
+		{4, 240 * time.Second},
+		{5, 300 * time.Second},
+		{8, 300 * time.Second},
+	}
+	for _, tc := range wantDelays {
+		errEntry := domaincache.ScheduleEntry{
+			Error:               "DNS: SERVFAIL",
+			AttemptedAt:         now,
+			ConsecutiveFailures: tc.failures,
+		}
+		require.Equal(t, now.Add(tc.delay), domainRefreshAt(errEntry), "error backoff for failures=%d", tc.failures)
+		require.False(t, domainRefreshDue(errEntry, now.Add(tc.delay-time.Second)), "error due early for failures=%d", tc.failures)
+		require.True(t, domainRefreshDue(errEntry, now.Add(tc.delay)), "error not due at deadline for failures=%d", tc.failures)
+
+		emptyEntry := domaincache.ScheduleEntry{
+			HadAddresses:        false,
+			AttemptedAt:         now,
+			ConsecutiveFailures: tc.failures,
+		}
+		require.Equal(t, now.Add(tc.delay), domainRefreshAt(emptyEntry), "empty backoff for failures=%d", tc.failures)
+	}
+
+	// End-to-end cache transition: errors and empty answers back off, then a
+	// positive answer resets backoff back to 30s on the next failure.
+	clock := now
+	cache := domaincache.New(func() time.Time { return clock })
+	cache.SetErrorAt("retry.test", "DNS: SERVFAIL", clock)
+	meta, _ := cache.ScheduleMetadata(nil)
+	require.Equal(t, clock.Add(30*time.Second), domainRefreshAt(meta["retry.test"]))
+
+	clock = clock.Add(30 * time.Second)
+	cache.ObserveAt("retry.test", new(dns.Msg), "resolved", clock)
+	meta, _ = cache.ScheduleMetadata(nil)
+	require.Equal(t, clock.Add(60*time.Second), domainRefreshAt(meta["retry.test"]))
+
+	clock = clock.Add(60 * time.Second)
+	cache.ObserveAt("retry.test", dnsAnswer("retry.test.", 120, "203.0.113.1"), "resolved", clock)
+	meta, _ = cache.ScheduleMetadata(nil)
+	require.Zero(t, meta["retry.test"].ConsecutiveFailures)
+
+	clock = clock.Add(10 * time.Second)
+	cache.SetErrorAt("retry.test", "DNS: SERVFAIL", clock)
+	meta, _ = cache.ScheduleMetadata(nil)
+	require.Equal(t, 1, meta["retry.test"].ConsecutiveFailures)
+	require.Equal(t, clock.Add(30*time.Second), domainRefreshAt(meta["retry.test"]))
+}
+
+func TestFlushDomainsFastPathAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(2000, 0)
+	d := New(Options{RuleSetDir: dir})
+	d.domains = domaincache.New(func() time.Time { return now })
+
+	cfg1 := &model.Config{Groups: []model.Group{{Name: "g1", Target: "direct", Entries: []string{"alpha.test"}}}}
+	d.cfg = cfg1
+	d.live.Store(cfg1)
+
+	d.domains.ObserveAt("alpha.test", dnsAnswer("alpha.test.", 30, "203.0.113.1"), "resolved", now)
+	require.True(t, d.flushDomains(), "initial flush failed")
+	g1File := filepath.Join(dir, compile.DomainTag(cfg1.Groups[0])+".json")
+	raw, err := os.ReadFile(g1File)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.1/32")
+	written1 := d.Domains().WrittenAt
+	require.False(t, written1.IsZero())
+
+	// Fast-path: same cfg and unchanged revision skips rebuild and file cleanup.
+	staleFile := filepath.Join(dir, compile.DomainTag(model.Group{Name: "phantom", Target: "direct", Entries: []string{"phantom.test"}})+".json")
+	require.NoError(t, os.WriteFile(staleFile, []byte(`{"version":3,"rules":[]}`), 0o644))
+	require.True(t, d.flushDomains(), "idle fast-path flush failed")
+	require.True(t, d.Domains().WrittenAt.Equal(written1), "idle fast-path unexpectedly rewrote files")
+	_, err = os.Stat(staleFile)
+	require.NoError(t, err, "idle fast-path should not scan/clean rule-set dir when cfg is unchanged")
+
+	// New IP bumps revision and bypasses fast-path.
+	d.domains.ObserveAt("alpha.test", dnsAnswer("alpha.test.", 30, "203.0.113.2"), "resolved", now.Add(time.Second))
+	require.True(t, d.flushDomains(), "flush after new IP failed")
+	raw, err = os.ReadFile(g1File)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.2/32")
+	// Write occurred, so cleanup also ran.
+	_, err = os.Stat(staleFile)
+	require.ErrorIs(t, err, os.ErrNotExist, "stale file should be cleaned after a write")
+
+	// TTL expiry bumps revision inside PublicationState and bypasses fast-path.
+	now = now.Add(40 * time.Second)
+	require.True(t, d.flushDomains(), "flush after TTL expiry failed")
+	raw, err = os.ReadFile(g1File)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "203.0.113.2/32")
+
+	// Config pointer change bypasses fast-path, writes new group file, and cleans old group file.
+	cfg2 := &model.Config{Groups: []model.Group{{Name: "g2", Target: "direct", Entries: []string{"beta.test"}}}}
+	d.cfg = cfg2
+	d.live.Store(cfg2)
+	require.True(t, d.flushDomains(), "flush after cfg change failed")
+	g2File := filepath.Join(dir, compile.DomainTag(cfg2.Groups[0])+".json")
+	_, err = os.Stat(g2File)
+	require.NoError(t, err, "new group DNS rule-set file missing")
+	_, err = os.Stat(g1File)
+	require.ErrorIs(t, err, os.ErrNotExist, "removed group DNS rule-set file was not cleaned")
+
+	// Write error prevents fast-path until a subsequent write succeeds.
+	badPath := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(badPath, []byte("x"), 0o600))
+	d.opt.RuleSetDir = badPath
+	d.domains.ObserveAt("beta.test", dnsAnswer("beta.test.", 30, "203.0.113.9"), "resolved", now)
+	require.False(t, d.flushDomains(), "flush into non-directory should fail")
+	require.NotEmpty(t, d.Domains().Error)
+
+	// Restoring directory allows the next flush to retry and succeed even though revision did not change again.
+	d.opt.RuleSetDir = dir
+	require.True(t, d.flushDomains(), "flush retry after write error failed")
+	require.Empty(t, d.Domains().Error)
+	raw, err = os.ReadFile(g2File)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "203.0.113.9/32")
+}
+
+func TestDomainConfigIndexInvalidation(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg1 := &model.Config{Groups: []model.Group{{Name: "one", Target: "direct", Entries: []string{"one.test"}}}}
+	cfg2 := &model.Config{Groups: []model.Group{{Name: "two", Target: "direct", Entries: []string{"two.test"}}}}
+
+	idx1a := d.domainIndexFor(cfg1)
+	idx1b := d.domainIndexFor(cfg1)
+	require.Same(t, idx1a, idx1b, "same config pointer should reuse cached domainConfigIndex")
+	require.Equal(t, []string{"one.test"}, idx1a.names)
+	require.True(t, idx1a.dnsRuleFiles[compile.DomainTag(cfg1.Groups[0])+".json"])
+
+	idx2 := d.domainIndexFor(cfg2)
+	require.NotSame(t, idx1a, idx2, "new config pointer must invalidate cached domainConfigIndex")
+	require.Equal(t, []string{"two.test"}, idx2.names)
+	require.True(t, idx2.dnsRuleFiles[compile.DomainTag(cfg2.Groups[0])+".json"])
+	require.False(t, idx2.dnsRuleFiles[compile.DomainTag(cfg1.Groups[0])+".json"])
+}
+
+// refreshDomainNames adapts snapshot records to refreshScheduleNames for tests.
+func refreshDomainNames(cfg *model.Config, records []domaincache.Record, now time.Time) []string {
+	idx := buildDomainConfigIndex(cfg)
+	existing := make(map[string]domaincache.ScheduleEntry, len(records))
+	for _, r := range records {
+		existing[r.Name] = r.ScheduleEntry()
+	}
+	return refreshScheduleNames(idx, existing, now)
+}
+
+func TestFlushDomainsCleanupRollbackAndRetry(t *testing.T) {
+	t.Run("rollback invalidates cleanup watermark", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Unix(3000, 0)
+		d := New(Options{RuleSetDir: dir})
+		d.domains = domaincache.New(func() time.Time { return now })
+
+		cfgA := &model.Config{Groups: []model.Group{{Name: "a", Target: "direct", Entries: []string{"a.test"}}}}
+		cfgB := &model.Config{Groups: []model.Group{{Name: "b", Target: "direct", Entries: []string{"b.test"}}}}
+		fileA := filepath.Join(dir, compile.DomainTag(cfgA.Groups[0])+".json")
+		fileB := filepath.Join(dir, compile.DomainTag(cfgB.Groups[0])+".json")
+
+		// Publish and clean config A.
+		d.cfg = cfgA
+		d.live.Store(cfgA)
+		d.domains.ObserveAt("a.test", dnsAnswer("a.test.", 60, "203.0.113.1"), "resolved", now)
+		require.True(t, d.flushDomains(), "initial flush for config A failed")
+		require.FileExists(t, fileA)
+
+		// Apply publishes config B via writeDNSLocked (outside flushDomains), then rolls back to pointer A.
+		d.cfg = cfgB
+		require.True(t, d.writeDNSLocked(), "writeDNSLocked for config B failed")
+		require.FileExists(t, fileB)
+		d.cfg = cfgA
+		require.True(t, d.writeDNSLocked(), "rollback writeDNSLocked for config A failed")
+
+		// Next flushDomains must clean B's stale file while keeping A's file.
+		require.True(t, d.flushDomains(), "flushDomains after rollback failed")
+		require.FileExists(t, fileA)
+		_, err := os.Stat(fileB)
+		require.ErrorIs(t, err, os.ErrNotExist, "stale config B file must be removed after rollback")
+
+		// Subsequent idle flushDomains stays on the O(1) fast-path without rescanning the directory.
+		phantom := filepath.Join(dir, compile.DomainTag(model.Group{Name: "phantom", Target: "direct", Entries: []string{"phantom.test"}})+".json")
+		require.NoError(t, os.WriteFile(phantom, []byte(`{"version":3,"rules":[]}`), 0o644))
+		writtenAt := d.Domains().WrittenAt
+		require.True(t, d.flushDomains(), "idle fast-path flush after rollback cleanup failed")
+		require.True(t, d.Domains().WrittenAt.Equal(writtenAt), "idle fast-path unexpectedly rewrote files")
+		require.FileExists(t, phantom, "idle fast-path should not scan rule-set dir once cleaned")
+	})
+
+	t.Run("failed cleanup retries on next flush", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Unix(3100, 0)
+		d := New(Options{RuleSetDir: dir})
+		d.domains = domaincache.New(func() time.Time { return now })
+
+		cfgA := &model.Config{Groups: []model.Group{{Name: "a", Target: "direct", Entries: []string{"a.test"}}}}
+		fileA := filepath.Join(dir, compile.DomainTag(cfgA.Groups[0])+".json")
+		stale := filepath.Join(dir, compile.DomainTag(model.Group{Name: "stale", Target: "direct", Entries: []string{"stale.test"}})+".json")
+
+		d.cfg = cfgA
+		d.live.Store(cfgA)
+		require.True(t, d.writeDNSLocked(), "writeDNSLocked failed")
+		require.FileExists(t, fileA)
+		require.NoError(t, os.WriteFile(stale, []byte(`{"version":3,"rules":[]}`), 0o644))
+
+		// Point RuleSetDir to a missing directory while writeDNSFilesLocked hits its fast-path;
+		// cleanDNSFilesLocked fails and must leave domainCleanedCfg unset.
+		d.opt.RuleSetDir = filepath.Join(dir, "missing")
+		require.True(t, d.flushDomains(), "flushDomains with clean failure should still report published files ok")
+		d.domainMu.Lock()
+		cleaned := d.domainCleanedCfg
+		d.domainMu.Unlock()
+		require.Nil(t, cleaned, "failed cleanup must leave domainCleanedCfg unset for retry")
+
+		// Restore RuleSetDir; next flushDomains must retry cleanup and remove the stale file.
+		d.opt.RuleSetDir = dir
+		require.True(t, d.flushDomains(), "retry flushDomains failed")
+		_, err := os.Stat(stale)
+		require.ErrorIs(t, err, os.ErrNotExist, "stale file should be removed once cleanup succeeds")
+		require.FileExists(t, fileA)
+		d.domainMu.Lock()
+		cleaned = d.domainCleanedCfg
+		d.domainMu.Unlock()
+		require.Same(t, cfgA, cleaned, "successful cleanup should record domainCleanedCfg")
+	})
+}
+
+func TestResetDomainGenerationResetsBackoff(t *testing.T) {
+	now := time.Unix(4000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.domains = domaincache.New(func() time.Time { return now })
+
+	for i := range 5 {
+		d.domains.SetErrorAt("failing.test", "DNS: SERVFAIL", now.Add(time.Duration(i)*time.Second))
+	}
+	meta, _ := d.domains.ScheduleMetadata(nil)
+	require.Equal(t, 5, meta["failing.test"].ConsecutiveFailures)
+	require.Equal(t, now.Add(4*time.Second+domainRetryCap), domainRefreshAt(meta["failing.test"]))
+
+	d.resetDomainGeneration()
+
+	meta, _ = d.domains.ScheduleMetadata(nil)
+	require.Zero(t, meta["failing.test"].ConsecutiveFailures)
+	require.Equal(t, now.Add(4*time.Second+domainRetryFloor), domainRefreshAt(meta["failing.test"]))
 }

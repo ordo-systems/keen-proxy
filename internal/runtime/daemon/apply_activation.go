@@ -179,13 +179,14 @@ func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, c
 	if prev != nil && (d.apply.isStartupBlockedLocked() || d.apply.rollbackPendingLocked() != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 		d.reloadGeoLocked(cfg)
 	}
-	if dnsPoll.polled && d.ndmsDNS.generation == dnsPoll.generation {
+	switch {
+	case dnsPoll.polled && d.ndmsDNS.generation == dnsPoll.generation:
 		d.ndmsDNS.observe(dnsPoll.hosts, dnsPoll.reason)
-	} else if !cfg.DNS.NDMSRecords {
+	case !cfg.DNS.NDMSRecords:
 		if d.ndmsDNS.loaded || d.ndmsDNS.reason != "" || (prev != nil && prev.DNS.NDMSRecords) {
 			d.ndmsDNS.clear()
 		}
-	} else if prev != nil && prev.DNS.NDMSRecords != cfg.DNS.NDMSRecords {
+	case prev != nil && prev.DNS.NDMSRecords != cfg.DNS.NDMSRecords:
 		d.ndmsDNS.generation++
 	}
 	d.cfg = cfg

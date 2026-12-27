@@ -113,7 +113,10 @@ func TestIssue264FirmwarePolicyOmissionDoesNotGrantIngress(t *testing.T) {
 
 // #325: KeeneticOS copies non-default static routes via a LAN gateway into
 // policy tables. Only default routes (0.0.0.0/0 and ::/0) identify policy
-// egress; non-default routes through a LAN segment must not exclude that LAN.
+// egress; non-default gateway routes cannot be distinguished from LAN-gateway
+// routes, so an interface that appears in policies only via static non-default
+// routes (without global/defaultgw/backup firmware flags) is intentionally not
+// excluded by policy evidence — use lan.additional_wans for such uplinks.
 func TestIssue325NonDefaultPolicyRouteViaGatewayDoesNotExcludeLAN(t *testing.T) {
 	const interfaces = `Interface, name = Home:
              id: Bridge0

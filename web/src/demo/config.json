@@ -17,7 +17,11 @@
     "listen": "0.0.0.0:5354",
     "fallback": "",
     "route": "direct",
-    "bypass_sources": ["192.0.2.53"]
+    "bypass_sources": ["192.0.2.53"],
+    "records": [
+      {"name": "nas.home.arpa", "ip": "192.168.7.40"},
+      {"name": "*.apps.home.arpa", "ip": "192.168.7.41"}
+    ]
   },
   "intercept": {
     "mode": "tproxy",

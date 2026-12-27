@@ -39,3 +39,12 @@ test('draftReview runs purely with an injected translator without Vue or i18n gl
     { change: 'changed', name: '', details: ['review.fields.udp_fallback: review.off → review.on'] },
   ])
 })
+
+test('local DNS records are reviewed as names with their addresses', () => {
+  const saved = baseConfig()
+  const draft = baseConfig()
+  draft.dns.records = [{ name: '*.home.arpa', ip: '192.0.2.10' }, { name: 'nas.home.arpa', ip: '' }]
+  assert.deepEqual(draftReview(saved, draft, () => undefined, translate)[0]!.rows, [
+    { change: 'changed', name: '', details: ['review.fields.records: — → *.home.arpa (192.0.2.10), nas.home.arpa (—)'] },
+  ])
+})

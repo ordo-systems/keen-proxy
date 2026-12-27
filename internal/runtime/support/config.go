@@ -128,6 +128,7 @@ func (p configProjection) dns(d model.DNS) configFields {
 		"failure": configEnum(d.Failure, "", "direct", "strict"), "listen_port": listenPort(d.Listen),
 		"block_encrypted": d.BlockEncrypted, "firefox_canary": d.FirefoxCanary,
 		"system_fallback_configured": d.Fallback != "", "bootstrap_count": len(d.Bootstrap),
+		"local_record_count":   len(d.Records),
 		"client_ip_forwarding": d.ClientIPUpstream != "",
 		"upstreams":            projectList(d.Upstreams, p.upstream),
 	}

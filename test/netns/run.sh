@@ -310,6 +310,31 @@ for transport in +notcp +tcp; do
 done
 ok "clearing DNS bypass through Apply restores UDP/TCP interception"
 
+# Local records override a block group, own every record type, and leave other
+# names alone. Removing them through Apply restores the previous policy.
+api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin); c["dns"]["records"]=[{"name":"nas.home.arpa","ip":"192.168.77.1"},{"name":"*.ads.test","ip":"192.168.77.11"}]; print(json.dumps(c))' >/tmp/dns-records.json
+curl -fsS -m 10 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+	--data-binary @/tmp/dns-records.json http://127.0.0.1:8086/api/config >/dev/null || fail "apply local DNS records"
+for transport in +notcp +tcp; do
+	a=$(ip netns exec client dig "$transport" +short +time=2 +tries=1 @8.8.8.8 NAS.home.arpa A)
+	[ "$a" = "192.168.77.1" ] || fail "exact local DNS record ($transport): '$a'"
+	a=$(ip netns exec client dig "$transport" +short +time=2 +tries=1 @8.8.8.8 a.b.ads.test A)
+	[ "$a" = "192.168.77.11" ] || fail "wildcard local DNS record ($transport): '$a'"
+	a=$(ip netns exec client dig "$transport" +short +time=2 +tries=1 @8.8.8.8 ads.test A)
+	[ "$a" = "0.0.0.0" ] || fail "wildcard covered its own suffix ($transport): '$a'"
+	for type in AAAA TYPE65; do
+		a=$(ip netns exec client dig "$transport" +time=2 +tries=1 @8.8.8.8 nas.home.arpa "$type")
+		printf '%s\n' "$a" | grep -q 'status: NOERROR' && printf '%s\n' "$a" | grep -q 'ANSWER: 0' ||
+			fail "local DNS record $type ($transport): '$a'"
+	done
+done
+api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin); del c["dns"]["records"]; print(json.dumps(c))' >/tmp/dns-no-records.json
+curl -fsS -m 10 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+	--data-binary @/tmp/dns-no-records.json http://127.0.0.1:8086/api/config >/dev/null || fail "remove local DNS records"
+a=$(ip netns exec client dig +short +time=2 +tries=1 @8.8.8.8 a.b.ads.test A)
+[ "$a" = "0.0.0.0" ] || fail "removed local DNS record still answers: '$a'"
+ok "local DNS records answer LAN clients until removed through Apply"
+
 # The background resolver knows only cold.test, not either of these names.
 # Use a distinct fresh address per transport and make exactly one connection.
 first_dns_connection() {

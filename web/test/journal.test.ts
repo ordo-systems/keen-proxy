@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText } from '../src/domain/journal.ts'
+import { appendJournalPage, clientFilterLabel, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText } from '../src/domain/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -153,4 +153,13 @@ test('journal tab query accepts only known journals', () => {
   ] as const) {
     assert.equal(journalKindFromQuery(tab), want, String(tab))
   }
+})
+
+test('device filter labels an address with its names and keeps unnamed addresses bare', () => {
+  assert.equal(clientFilterLabel('192.168.7.4'), '192.168.7.4')
+  assert.equal(clientFilterLabel('192.168.7.4', ['Tablet', 'Desk phone']), '\u2068Tablet\u2069, \u2068Desk phone\u2069 · 192.168.7.4')
+})
+
+test('device filter label drops direction controls carried inside a name', () => {
+  assert.equal(clientFilterLabel('192.168.7.4', ['a\u2069\u202Eb']), '\u2068ab\u2069 · 192.168.7.4')
 })

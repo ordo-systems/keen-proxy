@@ -112,7 +112,13 @@ function journalPage(records: JournalEntry[], kind: JournalKind, query: Query, g
   const hide = kind === 'system' && query.hide_quic_cancel === '1'
   const found = records.filter(entry => entry.id < before && (!hide || !isRemoteQUICCancel(entry)) && matches(entry, keys, query, search)).reverse()
   const facets = Object.fromEntries(keys.map(key => [key, [...new Set(records.map(entry => String(entry[key] ?? '')).filter(Boolean))].sort()]))
-  return { generation, entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets }
+  const client_names: Record<string, string[]> = {}
+  for (const { client, client_name } of [...records].reverse()) {
+    if (!client || !client_name) continue
+    const names = client_names[client] ??= []
+    if (!names.includes(client_name)) names.push(client_name)
+  }
+  return { generation, entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets, client_names }
 }
 
 let nextDemoGeneration = 0

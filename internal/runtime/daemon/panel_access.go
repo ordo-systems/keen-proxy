@@ -40,6 +40,8 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 		!reflect.DeepEqual(current.API, next.API) ||
 		len(newLANConfirmations(current.LAN.ConfirmedLANs, next.LAN.ConfirmedLANs)) != 0 ||
 		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) ||
+		// Records can redirect any name, so they need the same authority.
+		!slices.Equal(current.DNS.Records, next.DNS.Records) ||
 		rawProfilesNeedToken(current, next) {
 		return ErrPanelAccess
 	}

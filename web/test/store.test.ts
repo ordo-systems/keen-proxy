@@ -2344,3 +2344,26 @@ test('a refusal is not queued when the draft was restored during that Apply', as
   assert.equal(store.state.config!.lan.wan, 'eth9')
   assert.equal(store.dirty.value, true)
 })
+
+test('Apply holds back invalid local DNS records without sending the draft', async (t) => {
+  const c = scopedConfig()
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => ({ ...snapshot, revision: 'applied' }))
+  t.mock.method(api, 'status', async () => status('applied'))
+  draft.dns.records = [{ name: 'nas.home.arpa', ip: '' }]
+  await assert.rejects(store.apply())
+  assert.equal(save.mock.callCount(), 0)
+  draft.dns.records[0]!.ip = '198.18.0.2'
+  draft.intercept.mode = 'tproxy'
+  draft.groups = [{ name: 'Work', target: 'direct', entries: ['work.example'], fake_ip: true }]
+  draft.dns.listen = '0.0.0.0:5354'
+  delete draft.openwrt_scope
+  assert.deepEqual(store.invalidDNSRecords.value, [{ index: 0, field: 'ip', reason: 'pool' }])
+  await assert.rejects(store.apply())
+  assert.equal(save.mock.callCount(), 0)
+  draft.dns.records[0]!.ip = '192.168.1.10'
+  await store.apply()
+  assert.deepEqual(save.mock.calls[0]!.arguments[0].dns.records, [{ name: 'nas.home.arpa', ip: '192.168.1.10' }])
+})

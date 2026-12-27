@@ -47,11 +47,15 @@ func (d *Demo) Domains() daemon.DomainStatus {
 // RefreshDomains resolves synthetic names; preview mode uses a separate cache.
 func (d *Demo) RefreshDomains(ctx context.Context, names []string, preview bool) (daemon.DomainStatus, error) {
 	cfg := d.Config()
+	local := cfg.DNS.LocalDNS()
 	clean := []string{}
 	for _, name := range names {
 		e, err := model.ParseEntry(name)
 		if err != nil || e.Kind != model.EntryDomain {
 			return daemon.DomainStatus{}, fmt.Errorf("invalid domain")
+		}
+		if _, ok := local.Lookup(e.Domain); ok {
+			continue
 		}
 		if !preview && !compile.MatchesDomain(cfg, e.Domain) {
 			return daemon.DomainStatus{}, fmt.Errorf("domain not applied")

@@ -46,19 +46,28 @@ func activeDomainRoots(g *model.Group) iter.Seq[string] {
 	}
 }
 
-// DomainNames returns sorted, unique domain roots from ordinary enabled routing groups.
-func DomainNames(c *model.Config) []string {
-	seen := map[string]bool{}
-	out := []string{}
+// groupDomainRoots returns unique domain roots from ordinary enabled routing groups.
+func groupDomainRoots(c *model.Config) map[string]bool {
+	roots := map[string]bool{}
 	for _, g := range ordinaryGroups(c) {
 		if !hasDNSFallback(g) {
 			continue
 		}
 		for root := range activeDomainRoots(g) {
-			if !seen[root] {
-				seen[root] = true
-				out = append(out, root)
-			}
+			roots[root] = true
+		}
+	}
+	return roots
+}
+
+// DomainNames returns the sorted group domain roots that need upstream DNS.
+// Names with a local record are omitted: clients never see an upstream address.
+func DomainNames(c *model.Config) []string {
+	local := c.DNS.LocalDNS()
+	out := []string{}
+	for root := range groupDomainRoots(c) {
+		if _, ok := local.Lookup(root); !ok {
+			out = append(out, root)
 		}
 	}
 	sort.Strings(out)
@@ -66,19 +75,22 @@ func DomainNames(c *model.Config) []string {
 }
 
 // DomainMatcher normalizes a configuration once, then matches by label suffix.
-type DomainMatcher struct{ names map[string]bool }
+// Names with a local record do not match, though their subdomains still can.
+type DomainMatcher struct {
+	names map[string]bool
+	local model.LocalDNS
+}
 
 // NewDomainMatcher indexes normalized group domains for repeated suffix checks.
 func NewDomainMatcher(c *model.Config) *DomainMatcher {
-	m := &DomainMatcher{names: map[string]bool{}}
-	for _, n := range DomainNames(c) {
-		m.names[n] = true
-	}
-	return m
+	return &DomainMatcher{names: groupDomainRoots(c), local: c.DNS.LocalDNS()}
 }
 
 // Match accepts an exact domain or any label-delimited subdomain.
 func (m *DomainMatcher) Match(name string) bool {
+	if _, ok := m.local.Lookup(name); ok {
+		return false
+	}
 	for suffix := range domainSuffixes(name) {
 		if m.names[suffix] {
 			return true

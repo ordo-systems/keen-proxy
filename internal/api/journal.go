@@ -84,8 +84,9 @@ func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, struct {
 		journal.Page
-		Entries []panelEntry `json:"entries"`
-	}{page, entries})
+		Entries     []panelEntry        `json:"entries"`
+		ClientNames map[string][]string `json:"client_names"`
+	}{page, entries, page.ClientNames})
 }
 
 // journalStream delivers new journal entries as server-sent events.

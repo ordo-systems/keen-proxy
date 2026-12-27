@@ -197,6 +197,8 @@ Journal pages and each SSE JSON payload expose an opaque `generation` for the jo
 
 `GET /api/devices` may return `router_label` separately from `hostname`. Routes pages and SSE messages may include `client_name` alongside `client` for connections and blocked DNS requests. The name belongs to that event only. Never resolve a missing name from the current IP owner; disk history, exports and support bundles omit it. Ownership follows ARP observations, not the DHCP transaction: a reassignment between polls may not be visible until the next check (normally every 30 seconds). Observations expire after two watchdog intervals.
 
+Routes pages also carry `client_names`: source IP to every name seen in the in-memory journal, newest first, regardless of search, filters or paging. It only labels the device filter; do not use it to fill in rows without a name.
+
 At the eight-stream limit, a new journal stream request returns HTTP 503; an EventSource closed by that response needs a new subscription. Fetch the latest journal page after reconnecting to recover retained records. Healthy streams have no maximum lifetime.
 
 On Linux, the panel uses [`TCP_USER_TIMEOUT`](https://man7.org/linux/man-pages/man7/tcp.7.html) (30 seconds) for HTTP and HTTPS connections, including HTTP/2. An idle journal stream sends a heartbeat every 20 seconds. The TCP timeout applies to data the peer does not acknowledge, not to the age of the stream. If the socket option cannot be set, KeenProxy logs a warning and uses the system TCP timeout. Non-Linux builds use the system timeout.

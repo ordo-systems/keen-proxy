@@ -33,7 +33,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 - Connections through a configured router interface, [provider subscriptions](https://ordo-systems.github.io/keen-proxy/user-guide/#subscriptions) (including Clash/Mihomo proxy lists), and standalone VLESS profiles that connect through AmneziaWG.
 - Connection failover with recovery hysteresis and explicit direct fallback where configured.
 - Optional [source address binding for Direct traffic](https://ordo-systems.github.io/keen-proxy/user-guide/#direct-source-address) per network or device.
-- A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, and DNS-only blocklists.
+- A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, DNS-only blocklists, and [local DNS records](docs/en/routing.md#dns-records) with wildcards.
 - Community domain and IP presets with preview and managed updates that preserve manual additions and exclusions.
 - YAML configuration, a shared draft/Apply workflow, import/export, and a previous-configuration backup.
 - Dark/light themes, responsive navigation, connection wizards, file import, and bulk group route changes.

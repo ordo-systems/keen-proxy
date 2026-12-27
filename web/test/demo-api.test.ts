@@ -972,6 +972,54 @@ test('demo Apply validates explicit DNS source bypasses without changing the sav
   assert.deepEqual((await api.previousConfig()).dns.bypass_sources, sources)
 })
 
+test('demo Apply validates local DNS records and keeps them out of support exports', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const records = [{ name: 'nas.home.arpa', ip: '192.168.7.50' }, { name: '*.home.arpa', ip: '192.168.7.51' }]
+  draft.dns.records = records
+  assert.deepEqual((await api.saveConfig(draft)).dns.records, records)
+  for (const redacted of [false, true]) {
+    assert.deepEqual((await readConfigExport(redacted)).dns.records, redacted ? undefined : records)
+  }
+  for (const [record, error] of [
+    [{ name: '*', ip: '192.168.7.52' }, /dns\.records\[2\]\.name: expected a DNS name or \*\.suffix/],
+    [{ name: 'tv.home.arpa', ip: '127.0.0.1' }, /dns\.records\[2\]\.ip: expected a unicast IPv4 address/],
+    [{ name: 'NAS.home.arpa.', ip: '192.168.7.52' }, /dns\.records\[2\]\.name: duplicates dns\.records\[0\]/],
+  ] as const) {
+    draft.dns.records = [...records, record]
+    await assert.rejects(api.saveConfig(draft), error)
+    assert.deepEqual((await api.config()).dns.records, records)
+  }
+  draft.dns.records = []
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).dns, 'records'), false)
+})
+
+test('demo domain lookups skip names with local DNS records', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  draft.groups = [{ name: 'Work', target: 'direct', entries: ['example.com', 'app.lab.example.com', 'remote.test'] }]
+  draft.dns.records = [{ name: 'example.com', ip: '192.168.7.50' }, { name: '*.lab.example.com', ip: '192.168.7.51' }]
+  await api.saveConfig(draft)
+  assert.deepEqual((await api.domains()).records.map(record => record.name), ['remote.test'])
+  assert.deepEqual((await api.resolveDomains(['example.com', 'app.lab.example.com', 'www.example.com'])).records.map(record => record.name), ['www.example.com'])
+})
+
+test('demo Apply rejects local DNS records inside the active FakeIP pool', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  draft.intercept.mode = 'tproxy'
+  draft.groups = [{ name: 'Work', target: 'direct', entries: ['work.example'] }]
+  draft.dns.records = [{ name: 'nas.home.arpa', ip: '198.18.0.2' }]
+  await api.saveConfig(draft)
+  draft.groups[0]!.fake_ip = true
+  await assert.rejects(api.saveConfig(draft), /dns\.records\[0\]\.ip: reserved FakeIP range/)
+  draft.dns.records[0]!.ip = '192.168.7.50'
+  await api.saveConfig(draft)
+})
+
 test('demo applies local presets without creating routes or exposing them in support exports', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

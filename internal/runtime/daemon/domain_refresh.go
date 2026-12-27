@@ -201,15 +201,20 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 }
 
 // prepareDomainRefreshNames rejects a whole batch before it can admit any work
-// and keeps the first occurrence of each canonical name.
+// and keeps the first occurrence of each canonical name. Names answered by an
+// applied local record are skipped, so they are never sent upstream.
 func prepareDomainRefreshNames(cfg *model.Config, names []string, preview bool) ([]string, error) {
 	matcher := compile.NewDomainMatcher(cfg)
+	local := cfg.DNS.LocalDNS()
 	clean := make([]string, 0, len(names))
 	seen := map[string]bool{}
 	for _, name := range names {
 		e, err := model.ParseEntry(name)
 		if err != nil || e.Kind != model.EntryDomain {
 			return nil, fmt.Errorf("invalid domain: %s", name)
+		}
+		if _, ok := local.Lookup(e.Domain); ok {
+			continue
 		}
 		if !preview && !matcher.Match(e.Domain) {
 			return nil, fmt.Errorf("domain is not in the applied list: %s", e.Domain)

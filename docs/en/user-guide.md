@@ -364,7 +364,7 @@ Click a column heading or use the sort menu to order devices within each network
 
 While focus is inside a device row, the row stays in place as long as its original section is still present. Network counts reflect current membership, not where the focused row is shown.
 
-In the routes journal, connections and blocked DNS requests show the source IP and, when known, the name at the time of the event. You can search by either. Only applied names and discovered metadata for a unique, recently observed address owner are used. Ambiguous entries and history restored from disk show only the address. Names are not added to journal files, exports or support bundles.
+In the routes journal, connections and blocked DNS requests show the source IP and, when known, the name at the time of the event. You can search by either. The **Device** column filter lists each address with those names, if any. Choosing an entry shows every row for that address, including rows without a name; an address that changed owners lists all its names. Only applied names and discovered metadata for a unique, recently observed address owner are used. Ambiguous entries and history restored from disk show only the address. Names are not added to journal files, exports or support bundles.
 
 For a manually configured network, use an IPv4 CIDR such as `192.168.7.0/24` (`networks[].cidr` in YAML). A static device IP set in YAML (`clients[].ip`) must be a single IPv4 address, such as `192.168.7.10`, without a prefix. Omit it to use discovery. These source fields do not accept IPv6, including addresses with interface zones or IPv4-mapped IPv6 addresses. This does not change the formats accepted for destination rules or DNS upstreams.
 
@@ -611,6 +611,8 @@ If you allow encrypted direct fallback, you can separately enable [unencrypted U
 **Check DNS** tests the draft DNS path from the router without applying it. In **Via connection**, the test uses the applied profile or subscription; apply edits to it first. If the draft enables UDP fallback and both encrypted paths fail, this check can send its fixed `example.com` query in plaintext to the draft UDP resolver even before **Apply**. This is one resolver probe, not a scan for client DNS leaks. **Advanced settings** can block IPv4 DoT/DoQ on port 853 and ask Firefox to use system DNS. These controls do not catch all application DoH or IPv6 traffic.
 
 If a LAN DNS forwarder's own queries are being redirected back to it, open **Advanced settings → Bypass DNS interception for source IPs**, add the forwarder's own IPv4 address (not its upstream's address), and choose **Apply**. To restore interception, remove the address and Apply again. See [DNS interception exceptions](routing.md#dns) for the YAML key and scope.
+
+To give a NAS, printer, or home server a name, add it under **Local DNS records** with its IPv4 address and choose **Apply**. Use `*.apps.home.arpa` to point every name below `apps.home.arpa` to one address. Avoid names under `.local`, which some devices resolve only through mDNS. See [local DNS records](routing.md#dns-records) for matching, precedence, and limits.
 
 ### Restrict panel access { #panel-access-settings }
 

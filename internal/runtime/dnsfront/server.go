@@ -25,6 +25,7 @@ import (
 
 const (
 	blockTTL     = 60
+	localTTL     = 60               // Short enough for clients to notice an edited record soon.
 	downDuration = 30 * time.Second // Cooldown before retrying a failed upstream.
 
 	routeWaitLimit = 500 * time.Millisecond
@@ -88,6 +89,9 @@ type Config struct {
 	ClientIPUpstream *model.Upstream
 	Fallback         string // Legacy system resolver host:port over UDP.
 	Timeout          time.Duration
+	// LocalRecord supplies the configured address for a name owned by the router.
+	// It overrides Blocked and BlockReason, except for the Firefox canary.
+	LocalRecord func(name string) (netip.Addr, bool)
 	// Blocked reports whether a domain should receive a local block response.
 	Blocked func(name string) bool
 	// DropAAAA returns empty AAAA answers when IPv6 tunneling is unsupported.
@@ -475,6 +479,11 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg, fallback fallbackPol
 	if s.cfg.BlockReason != nil && s.cfg.BlockReason(q.Name) == "firefox-canary" {
 		return reply(req, dns.RcodeNameError), time.Time{}
 	}
+	if s.cfg.LocalRecord != nil {
+		if ip, ok := s.cfg.LocalRecord(q.Name); ok {
+			return localAnswer(req, q, ip), time.Time{}
+		}
+	}
 	if s.cfg.Blocked(q.Name) {
 		reason = "manual"
 	}
@@ -738,6 +747,17 @@ func reply(req *dns.Msg, rcode int) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetRcode(req, rcode)
 	m.RecursionAvailable = true
+	return m
+}
+
+// localAnswer owns every record type of the name, so AAAA and HTTPS queries
+// get an empty answer instead of reaching an upstream.
+func localAnswer(req *dns.Msg, q dns.Question, ip netip.Addr) *dns.Msg {
+	m := reply(req, dns.RcodeSuccess)
+	if q.Qtype == dns.TypeA && q.Qclass == dns.ClassINET {
+		hdr := dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: localTTL}
+		m.Answer = []dns.RR{&dns.A{Hdr: hdr, A: ip.AsSlice()}}
+	}
 	return m
 }
 

@@ -4,6 +4,9 @@ lan: {interface: br0, wan: eth3}
 dns:
   upstreams: ["https://1.1.1.1/dns-query", "https://77.88.8.8/dns-query"]
   bypass_sources: ["192.0.2.53"]
+  records:
+    - {name: nas.home.arpa, ip: 192.168.7.40}
+    - {name: "*.apps.home.arpa", ip: 192.168.7.41}
 intercept: {mode: tproxy}
 connections:
   - id: fi

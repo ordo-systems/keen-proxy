@@ -80,6 +80,9 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 			forwardTo(c, "https://"+resolver+":443")
 			c.DNS.Bootstrap["unused.example"] = "10.20.0.44"
 		}},
+		{name: "add a local DNS record", applyOnlyToken: true, edit: func(c *model.Config) {
+			c.DNS.Records = []model.DNSRecord{{Name: "nas.home.arpa", IP: "192.168.1.10"}}
+		}},
 		{name: "disable client IP for an approved private resolver", setup: forwardPrivate, edit: func(c *model.Config) {
 			c.DNS.ClientIPUpstream = ""
 		}},

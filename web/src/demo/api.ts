@@ -280,6 +280,7 @@ export const api = {
     delete config.dns.client_ip_upstream
     delete config.dns.udp_fallback
     delete config.dns.bypass_sources
+    delete config.dns.records
     delete config.openwrt_scope
     delete config.interception_bypass
     // Browser saves do not migrate the legacy single-database URL.

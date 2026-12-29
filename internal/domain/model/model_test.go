@@ -462,7 +462,7 @@ func TestConfigDefaultsScalarsAndEmptyCollections(t *testing.T) {
 		Failover:      Failover{URL: "http://cp.cloudflare.com/generate_204", Interval: 15, DownAfter: 60, UpAfter: 120},
 		Intercept:     Intercept{Mode: "redirect", TCPPort: 7901, UDPPort: 7902, FWMark: 0x2000, RouteTable: 120},
 		GeoIP: GeoIP{Databases: []GeoIPDatabase{
-			{ID: "dbip", Enabled: true}, {ID: "ip-location-db"}, {ID: "loyalsoldier"},
+			{ID: "dbip", Enabled: true}, {ID: "ip-location-db"}, {ID: "loyalsoldier"}, {ID: "ip2location-lite"},
 			{ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
 		}},
 	}
@@ -546,7 +546,7 @@ func TestConfigDefaultsLegacyNormalizationAndOwnership(t *testing.T) {
 	}
 	wantGeo := GeoIP{DownloadVia: "direct", Databases: []GeoIPDatabase{
 		{ID: "custom", Name: "Custom", File: "/synthetic/legacy.mmdb", Enabled: true},
-		{ID: "dbip"}, {ID: "ip-location-db"}, {ID: "loyalsoldier"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
+		{ID: "dbip"}, {ID: "ip-location-db"}, {ID: "loyalsoldier"}, {ID: "ip2location-lite"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
 	}}
 	for pass := 1; pass <= 2; pass++ {
 		cfg.Defaults()
@@ -574,7 +574,7 @@ func TestConfigDefaultsDatabasePriorityAndIndependence(t *testing.T) {
 	existing := []GeoIPDatabase{{ID: "loyalsoldier", Enabled: true}, {ID: "dbip"}}
 	cfg := Config{GeoIP: GeoIP{Databases: existing, URL: legacyURL}}
 	want := GeoIP{URL: legacyURL, Databases: []GeoIPDatabase{
-		{ID: "loyalsoldier", Enabled: true}, {ID: "dbip"}, {ID: "ip-location-db"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
+		{ID: "loyalsoldier", Enabled: true}, {ID: "dbip"}, {ID: "ip-location-db"}, {ID: "ip2location-lite"}, {ID: "runetfreedom-ru"}, {ID: "runetfreedom-services"},
 	}}
 	for pass := 1; pass <= 2; pass++ {
 		cfg.Defaults()

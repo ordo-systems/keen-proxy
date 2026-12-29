@@ -1083,7 +1083,7 @@ const en: Messages = {
     demo: 'Demo: databases are not downloaded and test answers are synthetic.',
     done: 'Download finished',
     addTitle: 'Custom database',
-    addHint: "An HTTPS link to .mmdb, .mmdb.gz or .tar.gz ({'{'}month{'}'} becomes YYYY-MM, falling back to the previous month) or an absolute file path on the router. The MMDB must contain country.iso_code.",
+    addHint: "An HTTPS link to .mmdb, .mmdb.gz, .tar.gz or .zip ({'{'}month{'}'} becomes YYYY-MM, falling back to the previous month) or an absolute file path on the router. The MMDB must contain country.iso_code.",
     name: 'Name',
     source: 'https://… or /opt/…',
     add: 'Add',

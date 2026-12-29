@@ -200,6 +200,21 @@ var Builtins = []Builtin{
 			Asset: "Country-without-asn.mmdb",
 		},
 	},
+	{
+		ID:             "ip2location-lite",
+		Name:           "IP2Location LITE DB1",
+		Kind:           KindCountry,
+		Homepage:       "https://lite.ip2location.com",
+		License:        "CC BY-SA 4.0",
+		Attribution:    "KeenProxy uses the IP2Location LITE database for IP geolocation",
+		AttributionURL: "https://www.ip2location.com",
+		Updates:        "twice monthly",
+		Enabled:        false,
+		Origin:         "download.ip2location.com · IP2LOCATION-LITE-DB1.MMDB.ZIP",
+		Source: URLSource{
+			URL: "https://download.ip2location.com/lite/ip2location/db1/IP2LOCATION-LITE-DB1.MMDB.ZIP",
+		},
+	},
 	// runetfreedom publishes each network under a single label, so a network
 	// listed by several upstream lists appears in only one category.
 	{

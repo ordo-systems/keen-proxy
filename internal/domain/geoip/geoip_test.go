@@ -2,6 +2,7 @@ package geoip_test
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -521,4 +522,69 @@ func TestUpdatePublicationGuardKeepsLastGood(t *testing.T) {
 		require.ErrorIs(t, err, os.ErrNotExist, "staging file was not removed")
 	}
 	require.Equal(t, 2, srv.hits["/new.mmdb"], "stale candidates were not downloaded before publication")
+}
+
+func zipOf(t *testing.T, entries map[string][]byte) []byte {
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
+	for _, name := range []string{"LICENSE-CC-BY-SA-4.0.TXT", "README_LITE.TXT", "IP2LOCATION-LITE-DB1.MMDB"} {
+		data, ok := entries[name]
+		if !ok {
+			continue
+		}
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write(data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, zw.Close())
+	return b.Bytes()
+}
+
+// IP2Location LITE publishes its MMDB files inside ZIP archives.
+func TestUnpacksZip(t *testing.T) {
+	raw, _ := os.ReadFile(testDB(t))
+	srv := newServer(t)
+	srv.files["/db.mmdb.zip"] = zipOf(t, map[string][]byte{
+		"LICENSE-CC-BY-SA-4.0.TXT":  []byte("license"),
+		"README_LITE.TXT":           []byte("readme"),
+		"IP2LOCATION-LITE-DB1.MMDB": raw,
+	})
+	store := newStore(t, srv, time.Now())
+	_, err := store.Update(context.Background(), "zip", URLSource{URL: srv.URL + "/db.mmdb.zip"}, UpdateOptions{})
+	require.NoError(t, err)
+	got, err := os.ReadFile(store.Path("zip"))
+	require.NoError(t, err)
+	assert.Equal(t, raw, got, "installed file is the .mmdb entry")
+}
+
+func TestZipWithoutMMDBIsRejected(t *testing.T) {
+	srv := newServer(t)
+	srv.files["/nommdb.zip"] = zipOf(t, map[string][]byte{"README_LITE.TXT": []byte("readme")})
+	store := newStore(t, srv, time.Now())
+	_, err := store.Update(context.Background(), "nommdb", URLSource{URL: srv.URL + "/nommdb.zip"}, UpdateOptions{})
+	assert.ErrorContains(t, err, "no .mmdb file")
+	_, err = os.Stat(store.Path("nommdb"))
+	assert.Error(t, err, "database file must not be created")
+}
+
+func TestZipEntryIsBounded(t *testing.T) {
+	defer SetMaxDatabase(1 << 20)()
+	srv := newServer(t)
+	srv.files["/big.zip"] = zipOf(t, map[string][]byte{"IP2LOCATION-LITE-DB1.MMDB": make([]byte, 2<<20)})
+	store := newStore(t, srv, time.Now())
+	_, err := store.Update(context.Background(), "bigzip", URLSource{URL: srv.URL + "/big.zip"}, UpdateOptions{})
+	require.ErrorContains(t, err, "size limit")
+}
+
+func TestIP2LocationLiteBuiltin(t *testing.T) {
+	b, ok := FindBuiltin("ip2location-lite")
+	require.True(t, ok)
+	assert.Equal(t, KindCountry, b.Kind)
+	assert.False(t, b.Enabled, "new built-ins stay off until a user enables them")
+	assert.Equal(t, "CC BY-SA 4.0", b.License)
+	assert.Equal(t, "KeenProxy uses the IP2Location LITE database for IP geolocation", b.Attribution)
+	src, ok := b.Source.(URLSource)
+	require.True(t, ok)
+	assert.Equal(t, "https://download.ip2location.com/lite/ip2location/db1/IP2LOCATION-LITE-DB1.MMDB.ZIP", src.URL)
 }

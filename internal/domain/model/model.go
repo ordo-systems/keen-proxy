@@ -200,7 +200,7 @@ type GeoIPDatabase struct {
 	ID   string `yaml:"id" json:"id"`
 	Name string `yaml:"name,omitempty" json:"name,omitempty"` // custom databases only
 	// URL is downloaded daily; {month} expands to YYYY-MM with a fallback to
-	// the previous month. gzip and tar.gz archives are unpacked.
+	// the previous month. gzip, tar.gz and ZIP archives are unpacked.
 	URL string `yaml:"url,omitempty" json:"url,omitempty"`
 	// File is a local MMDB with country.iso_code that is never downloaded.
 	File string `yaml:"file,omitempty" json:"file,omitempty"`

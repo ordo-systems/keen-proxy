@@ -2,6 +2,7 @@ package geoip
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -343,7 +344,8 @@ func (r httpBodyReader) Read(p []byte) (int, error) {
 }
 
 // receive stores the body as a validated MMDB at path, verifying the digest of
-// the downloaded bytes and unpacking gzip or a tar.gz archive when present.
+// the downloaded bytes and unpacking gzip, a tar.gz archive or a ZIP archive
+// when present.
 func (s *Store) receive(ctx context.Context, body io.Reader, digest, path string) error {
 	raw := path + ".download"
 	defer os.Remove(raw)
@@ -387,13 +389,19 @@ func (s *Store) receive(ctx context.Context, body io.Reader, digest, path string
 }
 
 // unpack copies src to dst, decompressing gzip and extracting the first .mmdb
-// file from a tar archive. Plain files are copied unchanged.
+// file from a tar or ZIP archive. Plain files are copied unchanged.
 func unpack(ctx context.Context, src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	// ZIP archives are read from the end (central directory), so they need the
+	// file itself rather than the sequential reader below.
+	var magic [4]byte
+	if n, _ := in.ReadAt(magic[:], 0); n == 4 && bytes.Equal(magic[:], []byte("PK\x03\x04")) {
+		return unpackZip(ctx, src, dst)
+	}
 	var r io.Reader = bufio.NewReader(contextReader{ctx, in})
 	if head, _ := r.(*bufio.Reader).Peek(2); bytes.Equal(head, []byte{0x1f, 0x8b}) {
 		gz, err := gzip.NewReader(r)
@@ -432,6 +440,39 @@ func unpack(ctx context.Context, src, dst string) error {
 		err = errTooLarge
 	}
 	return err
+}
+
+// unpackZip extracts the first .mmdb file of a ZIP archive, such as the
+// IP2Location LITE MMDB downloads, bounded by maxDatabase.
+func unpackZip(ctx context.Context, src, dst string) error {
+	zr, err := zip.OpenReader(src)
+	if err != nil {
+		return fmt.Errorf("read ZIP archive: %w", err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if !f.Mode().IsRegular() || !strings.HasSuffix(strings.ToLower(f.Name), ".mmdb") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		out, err := os.Create(dst)
+		if err != nil {
+			return err
+		}
+		n, err := io.Copy(out, io.LimitReader(contextReader{ctx, rc}, maxDatabase+1))
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && n > maxDatabase {
+			err = errTooLarge
+		}
+		return err
+	}
+	return errors.New("archive contains no .mmdb file")
 }
 
 // contextReader stops copying or decompressing a superseded download.

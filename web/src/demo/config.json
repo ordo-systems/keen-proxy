@@ -187,6 +187,7 @@
       { "id": "dbip", "enabled": true },
       { "id": "ip-location-db", "enabled": false },
       { "id": "loyalsoldier", "enabled": false },
+      { "id": "ip2location-lite", "enabled": false },
       { "id": "runetfreedom-ru", "enabled": false },
       { "id": "runetfreedom-services", "enabled": false }
     ]

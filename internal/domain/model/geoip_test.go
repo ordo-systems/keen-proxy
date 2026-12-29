@@ -34,11 +34,11 @@ func TestGeoIPDefaultsAndMigration(t *testing.T) {
 		in   GeoIP
 		want string
 	}{
-		"fresh":        {GeoIP{}, "+dbip -ip-location-db -loyalsoldier -runetfreedom-ru -runetfreedom-services"},
-		"legacy file":  {GeoIP{File: "/opt/geo.mmdb", URL: "https://x.example/{month}"}, "+custom -dbip -ip-location-db -loyalsoldier -runetfreedom-ru -runetfreedom-services"},
-		"legacy url":   {GeoIP{URL: "https://mirror.example/db-{month}.mmdb.gz"}, "+custom -dbip -ip-location-db -loyalsoldier -runetfreedom-ru -runetfreedom-services"},
-		"legacy dbip":  {GeoIP{URL: "https://download.db-ip.com/free/dbip-country-lite-{month}.mmdb.gz"}, "+dbip -ip-location-db -loyalsoldier -runetfreedom-ru -runetfreedom-services"},
-		"new builtins": {GeoIP{Databases: []GeoIPDatabase{{ID: "loyalsoldier", Enabled: true}}}, "+loyalsoldier -dbip -ip-location-db -runetfreedom-ru -runetfreedom-services"},
+		"fresh":        {GeoIP{}, "+dbip -ip-location-db -loyalsoldier -ip2location-lite -runetfreedom-ru -runetfreedom-services"},
+		"legacy file":  {GeoIP{File: "/opt/geo.mmdb", URL: "https://x.example/{month}"}, "+custom -dbip -ip-location-db -loyalsoldier -ip2location-lite -runetfreedom-ru -runetfreedom-services"},
+		"legacy url":   {GeoIP{URL: "https://mirror.example/db-{month}.mmdb.gz"}, "+custom -dbip -ip-location-db -loyalsoldier -ip2location-lite -runetfreedom-ru -runetfreedom-services"},
+		"legacy dbip":  {GeoIP{URL: "https://download.db-ip.com/free/dbip-country-lite-{month}.mmdb.gz"}, "+dbip -ip-location-db -loyalsoldier -ip2location-lite -runetfreedom-ru -runetfreedom-services"},
+		"new builtins": {GeoIP{Databases: []GeoIPDatabase{{ID: "loyalsoldier", Enabled: true}}}, "+loyalsoldier -dbip -ip-location-db -ip2location-lite -runetfreedom-ru -runetfreedom-services"},
 	} {
 		g := tc.in
 		g.defaults()
@@ -89,7 +89,7 @@ func TestGeoIPValidation(t *testing.T) {
 func TestGeoIPRoundTripsThroughYAML(t *testing.T) {
 	c, err := Parse([]byte(validYAML + "geoip:\n  databases:\n    - {id: loyalsoldier, enabled: true}\n    - {id: own, name: Own, url: \"https://geo.example/c.mmdb\", enabled: true}\n"))
 	require.NoError(t, err)
-	require.Equal(t, "+loyalsoldier +own -dbip -ip-location-db -runetfreedom-ru -runetfreedom-services", geoIDs(c.GeoIP))
+	require.Equal(t, "+loyalsoldier +own -dbip -ip-location-db -ip2location-lite -runetfreedom-ru -runetfreedom-services", geoIDs(c.GeoIP))
 	require.Equal(t, geoIDs(c.GeoIP), geoIDs(c.Clone().GeoIP))
 }
 
@@ -226,6 +226,7 @@ func TestGeoIPDefaultsPreserveSourcePriority(t *testing.T) {
 	disabledTail := []GeoIPDatabase{
 		{ID: "ip-location-db"},
 		{ID: "loyalsoldier"},
+		{ID: "ip2location-lite"},
 		{ID: "runetfreedom-ru"},
 		{ID: "runetfreedom-services"},
 	}
@@ -272,6 +273,7 @@ func TestGeoIPDefaultsPreserveSourcePriority(t *testing.T) {
 				{ID: "dbip"},
 				{ID: "ip-location-db"},
 				{ID: "loyalsoldier"},
+				{ID: "ip2location-lite"},
 				{ID: "runetfreedom-ru"},
 			}},
 		},
